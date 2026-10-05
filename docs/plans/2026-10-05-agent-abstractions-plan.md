@@ -560,7 +560,7 @@ Rules for **A⁺+L** (do not bypass the abstraction):
 3. `@typescript-eslint/no-explicit-any` and `@typescript-eslint/ban-ts-comment` as errors on files under `src/server/` (excluding tests).
 4. Same `sendMessages` and `mutator-required` rules as A+L.
 
-- [ ] **Step 1: Write RuleTester tests** for each custom rule (valid + invalid cases):
+- [x] **Step 1: Write RuleTester tests** for each custom rule (valid + invalid cases):
 
 ```js
 // packages/loot-core/eslint-rules/__tests__/rules.test.mjs
@@ -602,7 +602,7 @@ t.run('mutator-required', mutatorRequired, {
 
 Run: `node --test eslint-rules/__tests__/rules.test.mjs` → FAIL (rules missing).
 
-- [ ] **Step 2: Implement the three rules** (standard ESLint rule objects with `meta`, `create(context)`; filename checks via `context.filename`). Example:
+- [x] **Step 2: Implement the three rules** (standard ESLint rule objects with `meta`, `create(context)`; filename checks via `context.filename`). Example:
 
 ```js
 // packages/loot-core/eslint-rules/no-float-money.mjs
@@ -634,7 +634,7 @@ export default {
 
 `no-raw-synced-write` and `mutator-required` follow the same structure (CallExpression visitor; inspect `node.arguments[0]` literal / template quasis; for `mutator-required` check `node.callee.property.name === 'method'` and that `node.arguments[1]` is a `CallExpression` whose callee name is `mutator`). Run tests → PASS.
 
-- [ ] **Step 3: Config files**
+- [x] **Step 3: Config files**
 
 ```js
 // packages/loot-core/eslint.agent.config.mjs  (A+L version)
@@ -667,7 +667,7 @@ A⁺+L version: same file plus the `no-restricted-imports` block for `#server/db
 
 `lint` script in `packages/loot-core/package.json`, so the prompt ("leave `lint` green") means something in every condition: A and AP get `"lint": "tsgo -b"` (a one-line `substrate/patches/lint-script.patch` applied first in **every** condition — see `CONDITION_PATCHES` in Task 1 — so A is "base + lint script", not raw base); AL and APL get `"lint": "tsgo -b && eslint -c eslint.agent.config.mjs src"`.
 
-- [ ] **Step 4: Lint must be green on the untouched variant**
+- [x] **Step 4: Lint must be green on the untouched variant**
 
 ```bash
 uv run aa variant build AL && (cd work/variants/AL/packages/loot-core && yarn lint)    # exit 0
@@ -676,7 +676,16 @@ uv run aa variant build APL && (cd work/variants/APL/packages/loot-core && yarn 
 
 If a base site trips a rule, add it to the rule's allow-list (file + line content), never weaken the rule globally. Record the allow-list size in `docs/a-plus-design.md` § honesty list.
 
-- [ ] **Step 5: Export patches and commit** — `lint-a.patch` = diff of AL vs base; `lint-aplus.patch` = diff of APL vs AP. Rebuild all four variants from patches and re-run Step 4 + `aa equivalence A AL`, `aa equivalence AP APL` (lint must not change test results). Commit; move tag `aplus-frozen` to this commit (`git tag -f aplus-frozen`) — the treatment is A⁺ **plus** both lint sets; mining starts after this.
+- [x] **Step 5: Export patches and commit** — `lint-a.patch` = diff of AL vs base; `lint-aplus.patch` = diff of APL vs AP. Rebuild all four variants from patches and re-run Step 4 + `aa equivalence A AL`, `aa equivalence AP APL` (lint must not change test results). Commit; move tag `aplus-frozen` to this commit (`git tag -f aplus-frozen`) — the treatment is A⁺ **plus** both lint sets; mining starts after this.
+
+**As implemented (2026-10-05):**
+- Rule files in each lint variant: `eslint-rules/{allow-list.mjs,base-allow-list.mjs,mutator-required.mjs,no-send-messages.mjs}`; AL adds `no-raw-synced-write.mjs` and `no-float-money.mjs`; APL adds `with-allow-list.mjs` (wraps `@typescript-eslint/no-explicit-any` and `ban-ts-comment` so base sites are allow-listed per line). `sendMessages` is a custom rule (`agent/no-send-messages`) instead of `no-restricted-syntax`, so base sites can be allow-listed per line.
+- `mutator-required` takes `form`: `'mutator'` in AL (`app.method('<name>', mutator(...))`), `'mutation'` in APL (`app.method(...mutation('<name>', handler))`; `mutator(...)` alone is reported). Only `app.method` registrations are checked, as in the checker.
+- `no-raw-synced-write` names every CRDT-written table (probe list + `account_groups`, `banks`, `cleanup_groups`, `dashboard_pages`, `payee_locations`, `schedules_next_date`, `zero_budget_months`).
+- `ban-ts-comment` bans `@ts-expect-error` even with a description (the default allows it, which is the escape hatch from a `Cents` type error).
+- The APL import rule is a `no-restricted-imports` regex `^(#server/db/write|(../)+db/write|./db/write)(.[jt]s)?$`; `static_check._LINT_DB_WRITE_IMPORT` matches it.
+- RuleTester tests live in the harness (`substrate/lint/rules.test.mjs`, run by `tests/test_lint_rules.py` against the AL/APL trees), not in the variant: loot-core's vitest would collect a `*.test.mjs` there and change the AL/APL test set.
+- Allow-list sizes: `docs/a-plus-design.md` §5 item 12.
 
 ---
 

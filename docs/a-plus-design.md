@@ -465,8 +465,30 @@ After migration, no `mutator(undoable(` remains outside `domain/mutation.ts`.
 11. **Leaf module for template prefixes.** `TEMPLATE_PREFIX`/`GOAL_PREFIX`
     move to `budget/template-prefixes.ts` (re-exported by `template-notes.ts`)
     so `domain/categories.ts` does not load the template engine.
-12. **Lint allow-list size:** recorded here once the lint rule sets are frozen (base sites that
-    trip a rule are allow-listed individually, never by weakening a rule).
+12. **Lint allow-list size** (frozen with the rule sets, `eslint-rules/base-allow-list.mjs`
+    in each lint variant). Base sites that trip a rule are allow-listed individually
+    (file + SQL prefix, trimmed source line or method name; an entry covers at most
+    `count` identical sites, default 1), never by weakening a rule or turning it off
+    for a file.
+    - **A+L: 115 sites, 115 entries.** `no-raw-synced-write` 4: `api.ts`
+      `DELETE FROM categories|category_groups WHERE is_income = 0`,
+      `budget/statements.ts` `UPDATE categories SET goal_def = NULL`,
+      `budget/cleanup-groups.ts` `UPDATE cleanup_groups SET tombstone = 1`.
+      `no-send-messages` 4 (`prefs.ts`, `undo.ts`: import + call each).
+      `no-float-money` 1 (`accounts/sync.ts`, pluggyai starting balance).
+      `mutator-required` 106: registrations whose name does not start with
+      `get`/`query`/`list` and are not wrapped in `mutator(`; mostly reads named
+      `*-get` and handlers outside the CRDT (budget files, auth, sync, bank links).
+    - **A⁺+L: 140 sites, 135 entries.** `no-send-messages` 4 (same sites).
+      `mutator-required` (form `mutation()`) 125: the same 106 plus the 19
+      `app.method` registrations that keep `mutator(handler)` (§4.12).
+      `no-explicit-any` 3 (`aql/exec.ts`, `db/index.ts` x2). `ban-ts-comment`
+      (every `@ts-expect-error`/`@ts-ignore`/`@ts-nocheck`, with or without a
+      description) 8 sites in 3 entries (`api.ts` x5, `encryption-internals.electron.ts`
+      x2, `spreadsheet/spreadsheet.ts`). `#server/db/write` imports and `as Cents`
+      casts: 0 base sites. A⁺+L has no raw-write rule (its rules forbid bypassing
+      the abstraction); the four raw writes listed for A+L sit behind the domain
+      commands of §4.4/§4.5 in A⁺.
 
 ## 6. Why this is "more than usual"
 
