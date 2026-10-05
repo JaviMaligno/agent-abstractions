@@ -3,6 +3,11 @@
 Pipeline: ``list_candidates`` (git log on the base clone) -> ``filter_reason`` ->
 ``materialise`` (revert the commit on every variant tree, write ``tasks/<id>/``).
 
+``sanity_check`` (plan Task 6 Step 4) runs the hidden tests in the condition images:
+the untouched variant (= reference solution) must pass them on every condition,
+with the hidden tests rewritten for A+ on AP/APL (``aa.hidden_tests``), and the
+start tree must fail them. ``check_and_record`` writes the verdict to the ledger.
+
 ``mine`` and ``materialise`` refuse to run until the harness repo carries the
 ``aplus-frozen`` tag (spec 3, integrity rule 1: A+ is frozen before any task is
 mined). ``preview`` only lists and filters candidates on the base clone; it never
@@ -13,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -20,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from aa.config import CONDITIONS, LOOT, ROOT, TASKS, WORK
+from aa.hidden_tests import REWRITTEN_CONDS
 
 FROZEN_TAG = "aplus-frozen"
 SINCE = "2024-10-01"
@@ -593,6 +600,12 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         (d / f"revert.{cond}.patch").write_text(p, encoding="utf-8", errors="surrogateescape")
     (d / "reference.patch").write_text(reference_patch(base, c), encoding="utf-8",
                                        errors="surrogateescape")
+    # Hidden tests as they are at base: the evaluator rewrites these per condition.
+    for f in hidden:
+        dst = d / HIDDEN_DIR / f
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(subprocess.run(["git", "show", f"HEAD:{f}"], cwd=base, check=True,
+                                       capture_output=True).stdout)
     meta = {
         "id": task_id(c), "sha": c.sha, "date": c.date, "subject": c.subject,
         "hidden_tests": hidden,
@@ -600,10 +613,128 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         "statement_path": "statement.md",
         "per_condition": {cond: {"revert_patch": f"revert.{cond}.patch"} for cond in patches},
         "reference_patch": "reference.patch",
+        "hidden_dir": HIDDEN_DIR,
         "selected": False,
     }
     (d / "task.json").write_text(json.dumps(meta, indent=2) + "\n")
     return d
+
+
+# --- sanity check (plan Task 6 Step 4) ------------------------------------------
+
+HIDDEN_DIR = "hidden"  # tasks/<id>/hidden/<path>: hidden tests at base (= aa.evaluate.TASK_HIDDEN)
+NOT_PORTABLE = "hidden_tests_not_portable"
+
+
+def run_hidden(task_dir: Path, cond: str, mode: str, *, execute=None,
+               checker_dir: Path | None = None, work_root: Path | None = None) -> dict:
+    """Run the task's hidden tests (rewritten for ``cond``) in the ``cond`` image on
+    the start tree (``mode="start"``: revert applied) or on the untouched variant
+    (``mode="reference"``: the reference solution). Lint and typecheck are skipped.
+    Returns ``aa.evaluate.hidden_outcome`` plus ``eval_error``."""
+    from aa import evaluate as ev
+
+    if mode not in ("start", "reference"):
+        raise ValueError(mode)
+    task_dir = Path(task_dir).resolve()
+    meta = json.loads((task_dir / "task.json").read_text())
+    hidden = meta["hidden_tests"]
+    base = (work_root or WORK / "sanity") / meta["id"] / cond
+    run_dir, out = base / mode, base / f"{mode}-out"
+    for d in (run_dir, out):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True)
+    (run_dir / "diff.patch").write_text("")
+    ev.stage_hidden_tests(task_dir, hidden, cond, out)
+    revert = meta["per_condition"][cond]["revert_patch"] if mode == "start" else None
+    script = ev.eval_script(revert, hidden, static_checks=False)
+    argv = ev.eval_docker_argv(cond, run_dir, task_dir, out, script,
+                               checker_dir or ev.PROBE_SRC.parent)
+    eval_error = None
+    try:
+        (execute or ev.docker_execute)(argv, ev.HOST_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        eval_error = "eval_timeout"
+    if eval_error is None:
+        e = (out / "eval_error").read_text().strip() if (out / "eval_error").exists() else ""
+        eval_error = e or (None if (out / "eval_done").exists() else "container")
+    report = None
+    if (out / "report.json").exists():
+        try:
+            report = json.loads((out / "report.json").read_text())
+        except json.JSONDecodeError:
+            pass
+    return {**ev.hidden_outcome(report, hidden), "eval_error": eval_error}
+
+
+def sanity_check(task_dir: Path, *, conds: tuple[str, ...] = CONDITIONS,
+                 details: dict | None = None, **kw) -> DropReason | None:
+    """None if the task is usable on every condition, else why it is dropped (for all).
+
+    1. Reference (untouched variant + hidden tests) must pass on every condition.
+       A failure on A/AL -> ``reference_fails:<cond>``; A/AL pass but AP/APL fail
+       with the rewritten tests -> ``hidden_tests_not_portable``.
+    2. Start tree + hidden tests must fail on every condition -> ``not_discriminating``.
+    An eval error (revert does not apply, container died) -> ``sanity_error:<cond>:<err>``.
+    ``details`` (if given) receives every run's outcome.
+    """
+    details = {} if details is None else details
+    for mode in ("reference", "start"):
+        for cond in conds:
+            res = run_hidden(task_dir, cond, mode, **kw)
+            details[f"{cond}:{mode}"] = res
+            if res["eval_error"]:
+                return DropReason(f"sanity_error:{cond}:{res['eval_error']}")
+        if mode == "reference":
+            failing = [c for c in conds if not details[f"{c}:reference"]["correct"]]
+            plain = [c for c in failing if c not in REWRITTEN_CONDS]
+            if plain:
+                return DropReason(f"reference_fails:{plain[0]}")
+            if failing:
+                return DropReason(NOT_PORTABLE)
+    if any(details[f"{c}:start"]["correct"] for c in conds):
+        return DropReason("not_discriminating")
+    return None
+
+
+def update_ledger(root: Path, tid: str, **fields) -> None:
+    """Merge ``fields`` into the ledger entry of ``tid`` (same shapes as ``read_ledger``)."""
+    p = root / "_ledger.json"
+    raw = json.loads(p.read_text()) if p.exists() else {}
+    if isinstance(raw, list):
+        entry = next((e for e in raw if isinstance(e, dict) and e.get("id") == tid), None)
+        if entry is None:
+            entry = {"id": tid}
+            raw.append(entry)
+    else:
+        entries = raw["tasks"] if isinstance(raw.get("tasks"), dict) else raw
+        entry = entries.setdefault(tid, {})
+    entry.update(fields)
+    p.write_text(json.dumps(raw, indent=2) + "\n")
+
+
+def check_and_record(task_dir: Path, root: Path | None = None, **kw) -> DropReason | None:
+    """``sanity_check`` + bookkeeping: ``tasks/<id>/sanity.json`` with every run's
+    outcome; the ledger entry gets ``sanity: "ok"`` or ``dropped: <reason>``; a
+    dropped task is unselected in its task.json (for every condition)."""
+    root = root or TASKS
+    task_dir = Path(task_dir)
+    tj = task_dir / "task.json"
+    meta = json.loads(tj.read_text())
+    details: dict = {}
+    reason = sanity_check(task_dir, details=details, **kw)
+    (task_dir / "sanity.json").write_text(json.dumps(
+        {"reason": reason.reason if reason else None, "runs": details}, indent=2) + "\n")
+    if reason is None:
+        update_ledger(root, meta["id"], sanity="ok", dropped=None)
+        meta.pop("dropped", None)
+    else:
+        update_ledger(root, meta["id"], sanity="dropped", dropped=reason.reason)
+        meta["dropped"] = reason.reason
+        meta["selected"] = False
+    tj.write_text(json.dumps(meta, indent=2) + "\n")
+    return reason
 
 
 def read_ledger(root: Path) -> dict[str, dict]:
@@ -624,10 +755,15 @@ def is_memorised(ledger: dict[str, dict], tid: str) -> bool:
     return ledger.get(tid, {}).get("memorised") is True
 
 
+def is_dropped(ledger: dict[str, dict], tid: str) -> bool:
+    return bool(ledger.get(tid, {}).get("dropped"))
+
+
 def load_tasks(selected_only: bool = True, root: Path | None = None) -> list[Task]:
     """Materialised tasks. ``selected_only`` keeps tasks marked ``selected`` and never
-    returns one the memorisation probe flagged (``memorised: true`` in the ledger),
-    even if its task.json says selected."""
+    returns one the memorisation probe flagged (``memorised: true`` in the ledger) or
+    the sanity check dropped (``dropped`` in the ledger or task.json), even if its
+    task.json says selected."""
     root = root or TASKS
     ledger = read_ledger(root)
     out = []
@@ -636,6 +772,7 @@ def load_tasks(selected_only: bool = True, root: Path | None = None) -> list[Tas
         t = Task(**{k: meta[k] for k in ("id", "sha", "date", "subject", "hidden_tests",
                                           "touched_files", "statement_path", "per_condition")},
                  selected=bool(meta.get("selected", False)), dir=tj.parent)
-        if not selected_only or (t.selected and not is_memorised(ledger, t.id)):
+        if not selected_only or (t.selected and not is_memorised(ledger, t.id)
+                                 and not is_dropped(ledger, t.id) and not meta.get("dropped")):
             out.append(t)
     return out

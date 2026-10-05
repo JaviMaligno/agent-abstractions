@@ -5,7 +5,10 @@ In a fresh container of the run's condition image (network off):
 1. apply the task's ``revert.<cond>.patch`` (from ``task.json``) -> start tree;
 2. apply the agent's ``diff.patch`` (failure -> ``eval_error="diff_apply"``);
 3. restore the hidden test files from the image's HEAD (the untouched variant), so
-   an agent that edited or deleted them changes nothing (Review Focus #2);
+   an agent that edited or deleted them changes nothing (Review Focus #2), then
+   overwrite them with the task's base copies (``tasks/<id>/hidden/``) rewritten
+   for the condition by ``aa.hidden_tests`` (identity on A/AL, the A+ import
+   rewrite on AP/APL), staged on the host under ``eval/hidden_src/``;
 4. ``yarn lint`` (-> ``lint_ok``) and ``yarn tsgo -b`` (-> ``typecheck_ok``), *before*
    the probe files are copied in, so they never affect lint or typecheck;
 5. copy the probe + wrapper config, run vitest on the hidden tests only.
@@ -34,6 +37,7 @@ from typing import Any
 
 from aa import config
 from aa.checker import CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, vitest_probe_cmd
+from aa.hidden_tests import rewrite_for_condition
 from aa.static_check import Violation, check_diff, probe_violations, read_probe_events
 from aa.suite import parse_vitest_json
 
@@ -43,6 +47,8 @@ EVAL_DIR = "eval"
 CONTAINER_LOOT = f"/work/actual/{config.LOOT}"
 STEP_TIMEOUT_S = 900
 HOST_TIMEOUT_S = 4 * STEP_TIMEOUT_S
+HIDDEN_SRC = "hidden_src"  # under the eval dir (mounted at /out): staged hidden tests
+TASK_HIDDEN = "hidden"  # under tasks/<id>/: hidden tests as they are at base
 # Kinds that mean "re-implemented something an existing helper already does"
 # (plan Task 9: sendMessages / *100 rounding / raw SQL write). Reported separately,
 # not part of bad_decision.
@@ -53,28 +59,43 @@ Executor = Callable[[list[str], int], int]
 
 # --------------------------------------------------------------------------- container
 
-def eval_script(revert_patch: str, hidden_tests: list[str]) -> str:
+def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
+                static_checks: bool = True) -> str:
     """Bash run inside the eval container. Mounts: /task (ro, tasks/<id>), /agentrun
-    (ro, the run dir), /checker (ro, substrate/checker), /out (rw)."""
+    (ro, the run dir), /checker (ro, substrate/checker), /out (rw).
+
+    ``revert_patch=None`` skips the revert (the untouched variant = the reference
+    solution, used by the task sanity check); ``static_checks=False`` skips lint
+    and typecheck."""
     q = shlex.quote
     rel_hidden = [t[len(config.LOOT) + 1:] if t.startswith(config.LOOT + "/") else t
                   for t in hidden_tests]
     vitest = " ".join(q(a) for a in vitest_probe_cmd("/out/report.json", rel_hidden))
     restore = " ".join(q(t) for t in hidden_tests)
-    return "\n".join([
-        "set -u",
-        "cd /work/actual",
-        f"git apply --whitespace=nowarn /task/{q(revert_patch)} 2> /out/apply.log "
-        "|| { echo revert > /out/eval_error; exit 0; }",
+    lines = ["set -u", "cd /work/actual"]
+    if revert_patch is not None:
+        lines.append(f"git apply --whitespace=nowarn /task/{q(revert_patch)} 2> /out/apply.log "
+                     "|| { echo revert > /out/eval_error; exit 0; }")
+    lines += [
         "if [ -s /agentrun/diff.patch ]; then "
         "git apply --whitespace=nowarn /agentrun/diff.patch 2>> /out/apply.log "
         "|| { echo diff_apply > /out/eval_error; exit 0; }; fi",
-        # hidden tests always come from the untouched variant (image HEAD)
+        # hidden tests always come from the untouched variant (image HEAD) ...
         f"git checkout HEAD -- {restore} 2>> /out/apply.log "
         "|| { echo hidden_restore > /out/eval_error; exit 0; }",
+        # ... overwritten by the task's base copy rewritten for this condition, if staged
+        f"for t in {restore}; do if [ -f /out/{HIDDEN_SRC}/\"$t\" ]; then "
+        f"cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" 2>> /out/apply.log "
+        "|| { echo hidden_restore > /out/eval_error; exit 0; }; fi; done",
         f"cd {config.LOOT}",
-        f"timeout {STEP_TIMEOUT_S} yarn lint > /out/lint.log 2>&1; echo $? > /out/lint_rc",
-        f"timeout {STEP_TIMEOUT_S} yarn tsgo -b > /out/typecheck.log 2>&1; echo $? > /out/typecheck_rc",
+    ]
+    if static_checks:
+        lines += [
+            f"timeout {STEP_TIMEOUT_S} yarn lint > /out/lint.log 2>&1; echo $? > /out/lint_rc",
+            f"timeout {STEP_TIMEOUT_S} yarn tsgo -b > /out/typecheck.log 2>&1; "
+            "echo $? > /out/typecheck_rc",
+        ]
+    return "\n".join(lines + [
         f"cp /checker/{PROBE_SRC.name} {PROBE_DST} && cp /checker/{CONFIG_SRC.name} {CONFIG_DST}",
         f"ENV=node AA_PROBE_OUT=/out/probe.jsonl timeout {STEP_TIMEOUT_S} {vitest} "
         "> /out/vitest.log 2>&1; echo $? > /out/vitest_rc",
@@ -90,6 +111,26 @@ def eval_docker_argv(cond: str, run_dir: Path, task_dir: Path, out_dir: Path,
             "-v", f"{task_dir}:/task:ro", "-v", f"{run_dir}:/agentrun:ro",
             "-v", f"{checker_dir}:/checker:ro", "-v", f"{out_dir}:/out",
             f"aa-actual:{cond}", "bash", "-c", script]
+
+
+def stage_hidden_tests(task_dir: Path, hidden_tests: list[str], cond: str,
+                       eval_dir: Path) -> list[str]:
+    """Write each hidden test's base copy (``tasks/<id>/hidden/<path>``), rewritten for
+    ``cond``, to ``<eval_dir>/hidden_src/<path>``; the eval script copies it over the
+    restored file. Returns the staged paths; a test without a base copy is left to
+    the image HEAD restore (older task dirs)."""
+    staged = []
+    for t in hidden_tests:
+        src = task_dir / TASK_HIDDEN / t
+        if not src.is_file():
+            continue
+        text = src.read_text(encoding="utf-8", errors="surrogateescape")
+        dst = eval_dir / HIDDEN_SRC / t
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(rewrite_for_condition(text, cond, t), encoding="utf-8",
+                       errors="surrogateescape")
+        staged.append(t)
+    return staged
 
 
 def docker_execute(argv: list[str], timeout: int) -> int:
@@ -394,6 +435,7 @@ def evaluate_run(run_dir: Path, *, tasks_root: Path | None = None,
         if eval_dir.exists():
             shutil.rmtree(eval_dir)
         eval_dir.mkdir()
+        stage_hidden_tests(task_dir, task["hidden_tests"], meta["cond"], eval_dir)
         script = eval_script(revert, task.get("hidden_tests") or [])
         argv = eval_docker_argv(meta["cond"], run_dir, task_dir.resolve(), eval_dir, script,
                                 checker_dir)

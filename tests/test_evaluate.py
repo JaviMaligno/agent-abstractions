@@ -428,3 +428,87 @@ def test_evaluate_all_skips_done_and_infra(env):
     res = evaluate_all(env / "runs", force=True, tasks_root=env / "tasks",
                        execute=fake_executor(rep=report()), log=lambda s: None)
     assert set(res) == {done, todo}
+
+
+# --- hidden tests rewritten per condition (aa.hidden_tests) -----------------------------------
+
+HIDDEN_DB = "packages/loot-core/src/server/budget/a.test.ts"
+BASE_TEST = ("import * as db from '#server/db';\n\n"
+             "test('a', async () => { await db.insertAccount({ id: 'x' }); });\n")
+
+
+def _task_with_base_copy(root: Path) -> Path:
+    d = make_task(root / "tasks", hidden=(HIDDEN_DB,))
+    (d / "hidden" / HIDDEN_DB).parent.mkdir(parents=True)
+    (d / "hidden" / HIDDEN_DB).write_text(BASE_TEST)
+    return d
+
+
+@pytest.mark.parametrize("cond,rewritten", [("A", False), ("AL", False), ("AP", True), ("APL", True)])
+def test_stage_hidden_tests_rewrites_for_aplus_only(tmp_path, cond, rewritten):
+    d = _task_with_base_copy(tmp_path)
+    out = tmp_path / "out"
+    assert evaluate.stage_hidden_tests(d, [HIDDEN_DB], cond, out) == [HIDDEN_DB]
+    staged = (out / "hidden_src" / HIDDEN_DB).read_text()
+    if rewritten:
+        assert "await dbWrite.insertAccount(" in staged
+        assert "import * as dbWrite from '#server/db/write';" in staged
+        assert "import * as db from" not in staged
+    else:
+        assert staged == BASE_TEST
+
+
+def test_stage_hidden_tests_without_base_copy_falls_back(tmp_path):
+    d = make_task(tmp_path / "tasks")
+    assert evaluate.stage_hidden_tests(d, [HIDDEN], "AP", tmp_path / "out") == []
+
+
+def test_evaluate_run_stages_rewritten_hidden_tests(tmp_path):
+    _task_with_base_copy(tmp_path)
+    run = make_run(tmp_path, cond="APL")
+    calls: list = []
+    rep = report(name="src/server/budget/a.test.ts")
+    r = evaluate_run(run, tasks_root=tmp_path / "tasks", execute=fake_executor(rep=rep, calls=calls))
+    assert r["correct"] is True
+    assert "dbWrite.insertAccount" in (run / "eval" / "hidden_src" / HIDDEN_DB).read_text()
+    script = calls[0][-1]
+    assert script.index("git checkout HEAD --") < script.index("/out/hidden_src/") < script.index("yarn lint")
+
+
+def test_eval_script_reference_mode_has_no_revert_or_static_checks():
+    s = eval_script(None, [HIDDEN], static_checks=False)
+    assert "/task/" not in s and "yarn lint" not in s and "yarn tsgo" not in s
+    assert "git checkout HEAD --" in s and "yarn vitest" in s
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_real_script_uses_staged_hidden_test(tmp_path):
+    """The staged (rewritten) copy wins over the image HEAD version."""
+    repo = tmp_path / "actual"
+    loot = repo / "packages/loot-core"
+    (loot / "src/server/budget").mkdir(parents=True)
+    (loot / "src/mocks").mkdir(parents=True)
+    (loot / "src/server/budget/a.test.ts").write_text("// HEAD version\n")
+    (loot / "src/mocks/.keep").write_text("")
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "v"]):
+        subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+    run_dir, out = tmp_path / "run", tmp_path / "out"
+    run_dir.mkdir()
+    (run_dir / "diff.patch").write_text("")
+    (out / "hidden_src" / HIDDEN).parent.mkdir(parents=True)
+    (out / "hidden_src" / HIDDEN).write_text("// ORIGINAL rewritten for the condition\n")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _exe(bin_dir / "yarn", FAKE_YARN)
+    _exe(bin_dir / "timeout", '#!/bin/bash\nshift\nexec "$@"\n')
+    mounts = {"/work/actual": str(repo), "/agentrun/": f"{run_dir}/",
+              "/checker/": f"{evaluate.PROBE_SRC.parent}/", "/out/": f"{out}/"}
+    script = re.sub("|".join(re.escape(k) for k in mounts), lambda m: mounts[m.group(0)],
+                    eval_script(None, [HIDDEN], static_checks=False))
+    proc = subprocess.run(["bash", "-c", script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert not (out / "eval_error").exists(), (out / "apply.log").read_text()
+    assert (loot / "src/server/budget/a.test.ts").read_text().startswith("// ORIGINAL")
+    assert json.loads((out / "report.json").read_text())["testResults"][0]["status"] == "passed"

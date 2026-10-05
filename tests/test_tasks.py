@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 import aa.tasks as tasks
+from aa.config import CONDITIONS
 from aa.tasks import Candidate, DropReason, filter_reason
 
 
@@ -490,3 +491,99 @@ def test_non_utf8_content_round_trips(mat_env, tmp_path):
     res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks", conds=("A",))
     assert isinstance(res, Path)
     assert b"+export const s = 'caf\xe9';" in (res / "revert.A.patch").read_bytes()
+
+
+def test_materialise_keeps_base_copy_of_hidden_tests(mat_env, tmp_path):
+    repo, shas, variants, _ = mat_env
+    cand = next(x for x in tasks.list_candidates(repo) if x.sha == shas["fix26"])
+    res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks", conds=("A", "AP"))
+    meta = json.loads((res / "task.json").read_text())
+    assert meta["hidden_dir"] == "hidden"
+    for f in meta["hidden_tests"]:
+        assert (res / "hidden" / f).read_bytes() == subprocess.run(
+            ["git", "show", f"HEAD:{f}"], cwd=repo, capture_output=True, check=True).stdout
+
+
+# --- Step 4: sanity check (reference passes everywhere, start tree fails) ----------
+
+S_HIDDEN = "packages/loot-core/src/server/budget/a.test.ts"
+S_BASE = "import * as db from '#server/db';\n\ntest('a', () => db.insertAccount({}));\n"
+
+
+def _sanity_task(root: Path, tid: str = "t01") -> Path:
+    d = root / tid
+    (d / "hidden" / S_HIDDEN).parent.mkdir(parents=True)
+    (d / "hidden" / S_HIDDEN).write_text(S_BASE)
+    (d / "task.json").write_text(json.dumps({
+        "id": tid, "sha": "s" * 40, "date": "2026-01-01", "subject": "s", "hidden_tests": [S_HIDDEN],
+        "touched_files": [], "statement_path": "statement.md", "selected": True,
+        "per_condition": {c: {"revert_patch": f"revert.{c}.patch"} for c in CONDITIONS}}))
+    return d
+
+
+def sanity_executor(passes: dict[tuple[str, str], bool], seen: list | None = None):
+    """passes[(cond, mode)] -> do the hidden tests pass in that run (default: reference
+    passes, start fails)."""
+    def run(argv, timeout):
+        cond = next(a for a in argv if a.startswith("aa-actual:")).split(":", 1)[1]
+        script = argv[-1]
+        mode = "start" if "/task/revert" in script else "reference"
+        out = Path(next(a.split(":")[0] for a in argv if a.endswith(":/out")))
+        if seen is not None:
+            seen.append((cond, mode, (out / "hidden_src" / S_HIDDEN).read_text()))
+        ok = passes.get((cond, mode), mode == "reference")
+        st = "passed" if ok else "failed"
+        (out / "report.json").write_text(json.dumps({"testResults": [{
+            "name": "/work/actual/packages/loot-core/src/server/budget/a.test.ts", "status": st,
+            "assertionResults": [{"fullName": "a", "status": st}]}]}))
+        (out / "eval_done").write_text("done\n")
+        return 0
+    return run
+
+
+def test_sanity_ok_and_rewritten_tests_reach_aplus(tmp_path):
+    d = _sanity_task(tmp_path / "tasks")
+    seen: list = []
+    assert tasks.check_and_record(d, root=tmp_path / "tasks", execute=sanity_executor({}, seen),
+                                  work_root=tmp_path / "work") is None
+    assert {(c, m) for c, m, _ in seen} == {(c, m) for c in CONDITIONS for m in ("start", "reference")}
+    for cond, _m, text in seen:
+        assert ("dbWrite.insertAccount" in text) == (cond in ("AP", "APL"))
+    assert tasks.read_ledger(tmp_path / "tasks")["t01"]["sanity"] == "ok"
+    assert [t.id for t in tasks.load_tasks(root=tmp_path / "tasks")] == ["t01"]
+
+
+@pytest.mark.parametrize("passes,reason", [
+    ({("AP", "reference"): False}, "hidden_tests_not_portable"),
+    ({("APL", "reference"): False}, "hidden_tests_not_portable"),
+    ({("AL", "reference"): False, ("AP", "reference"): False}, "reference_fails:AL"),
+    ({("A", "start"): True}, "not_discriminating"),
+])
+def test_sanity_drop_for_all_conditions(tmp_path, passes, reason):
+    root = tmp_path / "tasks"
+    d = _sanity_task(root)
+    got = tasks.check_and_record(d, root=root, execute=sanity_executor(passes), work_root=tmp_path / "w")
+    assert got == DropReason(reason)
+    assert tasks.read_ledger(root)["t01"]["dropped"] == reason
+    meta = json.loads((d / "task.json").read_text())
+    assert meta["dropped"] == reason and meta["selected"] is False
+    assert json.loads((d / "sanity.json").read_text())["reason"] == reason
+    assert tasks.load_tasks(root=root) == []  # dropped on every condition
+    assert [t.id for t in tasks.load_tasks(selected_only=False, root=root)] == ["t01"]
+
+
+def test_sanity_eval_error_is_reported(tmp_path):
+    d = _sanity_task(tmp_path / "tasks")
+
+    def dead(argv, timeout):
+        return 1
+    assert tasks.sanity_check(d, execute=dead, work_root=tmp_path / "w") == \
+        DropReason("sanity_error:A:container")
+
+
+def test_ledger_drop_keeps_memorised_flag(tmp_path):
+    root = tmp_path / "tasks"
+    _sanity_task(root)
+    (root / "_ledger.json").write_text(json.dumps({"tasks": {"t01": {"memorised": False}}}))
+    tasks.update_ledger(root, "t01", dropped="hidden_tests_not_portable")
+    assert tasks.read_ledger(root)["t01"] == {"memorised": False, "dropped": "hidden_tests_not_portable"}
