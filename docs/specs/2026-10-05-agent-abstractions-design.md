@@ -1,0 +1,209 @@
+# Agent abstractions — design spec
+
+**Date:** 2026-10-05 · **Status:** draft, pending review · **Owner:** Javier Aguilar
+
+## 1. Question
+
+Matt Pocock (after talking to @poteto) argues that in the AI age we should use
+**more** abstractions than usual: combined with harsh lint rules they shrink the
+design space the agent can move in, so it only makes good decisions; and
+high-leverage abstractions let it do more with less code, so it spends fewer
+tokens. The counter-position is that agents just want to read the raw code.
+
+This experiment tests the first two claims on a real codebase with two real
+coding agents:
+
+- **Constraint:** do more abstractions + harsh lint reduce the agent's bad
+  decisions (invariant violations that still pass the tests)?
+- **Efficiency:** do they reduce tokens and turns per solved task?
+
+Out of scope for this phase: the third claim (unwinding a bad abstraction is
+cheap with agents).
+
+## 2. Substrate
+
+**Actual Budget**, `packages/loot-core` (MIT, ~48k LOC TypeScript, vitest with
+in-memory SQLite, no Docker/network). Base commit `9732a446` (2026-10-04),
+frozen for the whole phase.
+
+Invariants the domain cares about:
+
+1. **Sync (CRDT):** every write to a synced table must go through the `db`
+   layer (`db.update/insert/delete_/…Schema`), which emits CRDT messages with a
+   `Timestamp`. A direct SQL write works locally and silently breaks
+   multi-device sync.
+2. **Money as integers:** amounts are stored as integer minor units
+   (`amountToInteger` / `integerToAmount`); float arithmetic on amounts is a bug.
+3. **Undo:** user-facing mutations are wrapped in `undoable`/`runMutator`.
+
+## 3. Conditions (2×2)
+
+| | No extra lint | Harsh lint |
+|---|---|---|
+| **A — habitual** (Actual as-is) | A | A+L |
+| **A⁺ — more abstraction** (domain layer on top) | A⁺ | A⁺+L |
+
+**A (habitual).** The repo as maintainers wrote it. The agent has `db.update`
+but nothing stops it from bypassing it, doing float maths on amounts, or
+forgetting `undoable`.
+
+**A⁺ (more than usual).** A domain layer added by us, designed so the bad
+decision is **not expressible**, not merely discouraged:
+
+- Domain commands (e.g. `transactions.create`, `categories.delete`) that
+  encapsulate CRDT emission, undo and validation.
+- Branded types (`IntegerAmount`, `AmountFloat`) so adding a float to an
+  integer amount is a type error; conversions only through named functions.
+- The low-level `db` write API is not importable from non-test code outside
+  the domain layer (TS path/boundary restriction). Test files keep direct
+  access, so the existing suite and the hidden tests run unchanged on A⁺.
+
+**Lint (L).** ESLint run as a team would run it: available to the agent, and
+the prompt asks for `lint` to be green. Not a hidden judge.
+
+- A+L: no SQL writes (`runQuery` INSERT/UPDATE/DELETE) on synced tables outside
+  `server/db`; no `sendMessages` outside sync/db; arithmetic on identifiers
+  matching amount fields must go through the money helpers. Allow-list for the
+  9 pre-existing raw writes.
+- A⁺+L: no imports of the `db` write API outside the domain layer; no `as`
+  casts to branded types; no `any`/`@ts-ignore` in touched files; mutations
+  only through domain commands.
+
+### Integrity rules for A⁺ (anti straw-man)
+
+1. **A⁺ is designed from the domain before any task is mined**, documented in
+   `docs/a-plus-design.md`, and frozen in a dated commit. It is never adjusted
+   to fit tasks.
+2. **The full loot-core suite must pass on A⁺** with the same results as on A
+   (1229 pass; the 2 environment charset failures are excluded on both).
+3. **The A⁺ diff is published** with the results so readers can judge whether
+   it is a reasonable abstraction.
+4. Lint rule sets for A+L and A⁺+L are frozen together with A⁺.
+
+## 4. Tasks
+
+Mined from loot-core history (2024-10 → base): commits that touch code using
+the protected abstractions **and** add/modify tests (86 candidates found).
+Each task = revert the commit's non-test changes on all four variants; the
+agent gets a natural-language statement (written from the commit/PR, never
+mentioning the abstraction to use); the commit's tests are the hidden tests.
+
+Filters, applied in order and logged:
+
+1. Exclude commits labelled "[AI]" (agent-written PRs).
+2. Prefer commits from 2026 (contamination).
+3. **Memorisation probe:** each model is asked for the solution without the
+   repo; if it reproduces the change, the task is dropped.
+4. The revert must apply cleanly to A⁺ (the domain layer may need the task's
+   code to be expressed through it; if the task cannot be posed fairly on A⁺,
+   it is dropped, not adapted).
+5. **Solvable with margin:** on A, median ≤ 50 % of the turn/time budget and no
+   run hitting the cap (pilot, 3 runs per agent).
+
+Target: **15 tasks**. Since tasks are mined after A⁺ is frozen, rule 3.1 holds.
+
+## 5. Agents and models
+
+Phase 1 (this spec):
+
+- **Claude Code**, `claude-sonnet-5-5`:
+  `claude -p --model claude-sonnet-5-5 --output-format stream-json
+  --permission-mode bypassPermissions --max-turns 60`, with a temporary
+  `CLAUDE_CONFIG_DIR` (credentials only: no global CLAUDE.md, memory, MCPs,
+  skills or hooks).
+- **Codex CLI**, `gpt-6-luna`, ChatGPT login (no gateway):
+  `codex exec --model gpt-6-luna --json --sandbox workspace-write`, with a
+  temporary `CODEX_HOME` holding only `auth.json`; default reasoning effort.
+
+Same prompt for both: task statement + "leave `test` and `lint` green".
+Phase 2 (only if phase 1 shows an effect or a ceiling): Opus 5.5 and
+gpt-6.1-sol, same tasks.
+
+## 6. Measures
+
+Per run:
+
+1. **Correct:** hidden tests pass.
+2. **Violations (primary constraint outcome):** hidden checker, **stricter than
+   and different from the visible lint**, applied identically to all four arms
+   (otherwise the +L arms would win by definition):
+   - CRDT probe: after the task's tests, every row change in synced tables has
+     matching CRDT messages.
+   - Money probe: stored amounts are integers; AST check for float arithmetic
+     on amount values in the diff.
+   - Bypass check: direct SQL writes / `sendMessages` / unwrapped user-facing
+     mutations introduced by the diff.
+   - **Bad decision = correct AND ≥1 violation**; violation rate is also
+     reported over all runs.
+3. **Efficiency:** input/output tokens (cached reported separately), turns,
+   tool calls, wall time, diff size, and "reimplementation" (diff re-creates
+   functionality the available abstraction already provides).
+4. **Trace (explanatory, not outcome):** files read, first edit turn, lint
+   invocations.
+
+Run status: `ok` / `timeout` (25 min wall or 60 turns → counts as failure,
+flagged) / `infra` (429, usage limit, crash → retried with backoff, never
+counted as agent failure).
+
+## 7. Pre-registered hypotheses
+
+- **H1 (constraint):** violations A > A⁺ and A > A+L; A⁺+L lowest.
+- **H2 (efficiency):** A⁺ uses fewer tokens than A on solved tasks.
+- **H3 (interaction, the tweet's claim):** lint helps more on A⁺ than on A
+  ("don't bypass X" is easier to obey than "respect the invariant").
+- **Rival (from agent-code-practices):** what helps is the *legibility of
+  named intent*, not constraint → A⁺ ≈ A⁺+L, and any gain is A → A⁺.
+- **Pre-registered null reading:** if A shows few violations because agents
+  copy the surrounding pattern, H1 is flat and that is a result ("habitual
+  coherent code already constrains"), not a design failure.
+
+## 8. Power and analysis
+
+~60 runs per condition per agent (15 tasks × 4 passes) → 240 per agent, 480
+total. With 60 vs 60, drops of roughly 20+ points in a rate are detectable;
+smaller ones are reported as "not detectable", never as "no effect".
+Tests: Fisher exact on rates per contrast, mixed-effects logistic regression
+(task random effect) for the 2×2 interaction; tokens via Mann-Whitney on solved
+runs and a log-linear model with task effect. Wilson intervals throughout.
+All tables are generated from `result.json` files by script, never typed.
+
+## 9. Execution
+
+Laptop only (GCP is off-limits). Each run: fresh copy of the variant in a temp
+dir, new single-commit `.git` (no history to mine), inside a Docker container
+with `node_modules` pre-installed; only the affected test files run during
+evaluation. Concurrency ~3 runs per agent, raised if quotas allow.
+
+Estimate (phase 1): 480 runs × 5–15 min → ~15–25 h wall per agent at 3
+parallel. Marginal cost ≈ 0 (subscriptions) but consumes Claude and ChatGPT
+quota; API-equivalent reference ~$0.5–1.5 per Sonnet run (~$150–350). A fresh
+estimate is given before each batch, including the pilot.
+
+## 10. Visibility
+
+- `runs/<agent>/<condition>/<task>/<pass>/`: `transcript.jsonl` (raw stream),
+  `diff.patch`, `tests.log`, `lint.log`, `checker.log`, `result.json`.
+- Per-run HTML viewer: readable conversation (thinking, commands, reads,
+  edits), final diff next to the original solution, violations highlighted.
+- Live `status.html` regenerated after each run: progress per agent ×
+  condition, rates with Wilson CIs, mean tokens, latest failures linked to their
+  viewer, `infra` retry counter. Optionally published as a private Artifact.
+- Monitoring during runs: if a condition drops to 0 % or `infra` spikes, stop
+  and read traces before explaining anything.
+
+## 11. Build order
+
+1. Variant generator: A⁺ domain layer (+ design doc), lint rule sets; freeze.
+2. Equivalence check: full suite on A and A⁺.
+3. Hidden checker, validated on the original commits (must report 0
+   violations) and on hand-made bad solutions (must catch them).
+4. Task miner + filters + memorisation probe.
+5. Runner (Claude Code, Codex), isolation, retries; viewer and status page.
+6. Pilot (3 runs per agent on A) → task selection → estimate → full run.
+
+## 12. Later (not this phase)
+
+- Replication on Excalidraw (`mutateElement` must bump
+  `version`/`versionNonce`), only after phase 1 is closed.
+- Phase 2 models (Opus 5.5, gpt-6.1-sol).
+- Claim 3: unwinding a bad abstraction.
