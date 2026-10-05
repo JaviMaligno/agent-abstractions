@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -88,3 +89,21 @@ def test_canary_on_base_tree():
         pytest.skip(f"node {node} is not the pinned version")
     r = checker.run_canary(tree)
     assert r.ok, r.problems
+
+
+def test_money_events_exclude_canary():
+    base_money = {"kind": "non_integer_money", "table": "zero_budgets", "column": "amount",
+                  "value": 0.5, "caller": "src/server/budget/actions.ts:10"}
+    raw = {"kind": "raw_write", "table": "categories", "caller": "src/server/x.ts:1"}
+    assert checker.money_events([CANARY_MONEY, CANARY_RAW, raw, base_money]) == [base_money]
+    assert checker.is_canary_event(CANARY_RAW) and not checker.is_canary_event(raw)
+
+
+def test_baseline_document_is_readable_by_load_baseline(tmp_path):
+    from aa.static_check import load_baseline
+    w = [{"caller": "src/server/migrate/migrations.ts:107", "sql": "INSERT INTO dashboard"}]
+    doc = checker.baseline_document({"A": {"passed": 1}}, w)
+    assert doc["writers"] == w and doc["non_integer_money"] == [] and doc["runs"]["A"]["passed"] == 1
+    f = tmp_path / "b.json"
+    f.write_text(json.dumps(doc))
+    assert load_baseline(f) == ({"src/server/migrate/migrations.ts:107"}, w)

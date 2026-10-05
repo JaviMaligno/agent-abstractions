@@ -4,8 +4,15 @@
 // table and one non-integer amount through the normal db code paths; the probe
 // must report both, otherwise it is silently recording nothing (e.g. vi.spyOn
 // could not replace the ESM namespace exports) and every run would look clean.
-// Never shown to agents; never part of baseline-writers.json.
-import * as db from './db';
+// Never shown to agents; never part of baseline-writers.json. Runs on all four
+// conditions (see the db/write note below).
+import * as dbIndex from './db';
+
+// In A+ (AP/APL) the CRDT write API lives in ./db/write (the A+ write boundary);
+// in A/AL it is exported by ./db. import.meta.glob yields {} when the file does
+// not exist, so the same canary runs unchanged in all four conditions.
+const writeModules = import.meta.glob('./db/write.ts', { eager: true });
+const db = { ...dbIndex, ...Object.values(writeModules)[0] } as typeof dbIndex;
 
 beforeEach(global.emptyDatabase());
 

@@ -72,10 +72,17 @@ def _cmd_equivalence(args: argparse.Namespace) -> int:
 # --- checker (Task 5) -------------------------------------------------------------
 
 def _cmd_checker_baseline(args: argparse.Namespace) -> int:
-    """Canary first, then the full suite with the probe on every condition tree; union
-    raw writers into baseline-writers.json (informational; nothing is discounted)."""
+    """Per condition: canary (must see its events), full suite with the probe, and a
+    pass/fail comparison with the probe-free suite baseline (the probe must not change
+    behaviour). Union raw writers into baseline-writers.json (informational; nothing
+    is discounted). Refuses to write on a canary failure, a suite difference or a
+    non_integer_money event outside the canary."""
     from aa import checker
+    from aa.equivalence import compare
+    from aa.suite import SuiteResult, run_suite
     entries: dict[tuple[str, str], dict] = {}
+    runs: dict[str, dict] = {}
+    problems: list[str] = []
     for cond in args.conds.split(","):
         tree = _suite_tree(cond)
         if not (tree / "node_modules").exists():
@@ -87,12 +94,39 @@ def _cmd_checker_baseline(args: argparse.Namespace) -> int:
             for prob in r.problems:
                 print(f"  {prob}", file=sys.stderr)
             return 2
+        canary_events = len([e for e in r.events if checker.is_canary_event(e)])
+        ref_path = config.WORK / f"baseline-{cond}.json"
+        if ref_path.exists():
+            ref = SuiteResult.from_json(json.loads(ref_path.read_text()))
+        else:
+            ref = run_suite(tree, timeout=args.timeout)
+            ref_path.write_text(json.dumps(ref.to_json(), indent=2) + "\n")
         suite, events = checker.run_with_probe(tree, timeout=args.timeout)
-        for e in checker.baseline_entries(events):
+        diff = compare(ref, suite, excluded=config.EXCLUDED_TESTS)
+        money = checker.money_events(events)
+        writers = checker.baseline_entries(events)
+        for e in writers:
             entries[(e["caller"], e["sql"])] = e
-        print(f"{cond}: passed={len(suite.passed)} failed={len(suite.failed)} events={len(events)}")
-    checker.BASELINE_WRITERS.write_text(json.dumps(
-        [entries[k] for k in sorted(entries)], indent=2) + "\n")
+        runs[cond] = {"passed": len(suite.passed), "failed": len(suite.failed),
+                      "skipped": len(suite.skipped), "differences_vs_no_probe": len(diff),
+                      "canary_events_seen": canary_events,
+                      "raw_write_events": sum(e.get("kind") == "raw_write" for e in events),
+                      "raw_writers": len(writers), "non_integer_money_events": len(money)}
+        print(f"{cond}: passed={len(suite.passed)} failed={len(suite.failed)} "
+              f"skipped={len(suite.skipped)} diff_vs_no_probe={len(diff)} "
+              f"canary_events={canary_events} raw_writers={len(writers)} "
+              f"non_integer_money={len(money)}")
+        for t in diff:
+            problems.append(f"{cond}: probe changed test result: {t}")
+        for e in money:
+            problems.append(f"{cond}: non_integer_money on base: {json.dumps(e)}")
+    if problems:
+        print("not writing baseline:", file=sys.stderr)
+        for prob in problems:
+            print(f"  {prob}", file=sys.stderr)
+        return 1
+    doc = checker.baseline_document(runs, [entries[k] for k in sorted(entries)])
+    checker.BASELINE_WRITERS.write_text(json.dumps(doc, indent=2) + "\n")
     print(f"{checker.BASELINE_WRITERS}: {len(entries)} writers")
     return 0
 

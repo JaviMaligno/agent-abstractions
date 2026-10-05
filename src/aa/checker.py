@@ -142,3 +142,27 @@ def baseline_entries(events: list[dict]) -> list[dict]:
     pairs = {(e["caller"], e.get("sql", "")) for e in events
              if e.get("kind") == "raw_write" and not str(e.get("caller", "")).startswith(CANARY_CALLER_FILE)}
     return [{"caller": c, "sql": q} for c, q in sorted(pairs)]
+
+
+def is_canary_event(e: dict) -> bool:
+    return str(e.get("caller", "")).startswith(CANARY_CALLER_FILE + ":")
+
+
+def money_events(events: list[dict]) -> list[dict]:
+    """``non_integer_money`` events outside the canary (plan Task 5 Step 2: must be 0 on
+    the untouched variants, or each one justified in baseline-writers.json)."""
+    return [e for e in events if e.get("kind") == "non_integer_money" and not is_canary_event(e)]
+
+
+def baseline_document(runs: dict[str, dict], writers: list[dict]) -> dict:
+    """Content of ``baseline-writers.json``: informational raw-writer list (union over the
+    four untouched variants, canary excluded) plus per-condition run evidence."""
+    return {
+        "note": ("Raw writes to synced tables seen by the probe on the four untouched "
+                 "variants (full loot-core suite). Informational only: the checker counts "
+                 "a raw_write only when its caller is a line the agent added "
+                 "(aa.static_check.probe_violations). Canary writes are excluded."),
+        "runs": runs,
+        "non_integer_money": [],
+        "writers": writers,
+    }

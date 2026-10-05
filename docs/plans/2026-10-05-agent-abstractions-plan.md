@@ -754,7 +754,7 @@ vi.spyOn(sqlite, 'runQuery').mockImplementation(((db, sql, params, fetchAll) => 
 
 > Implementation note: if `vi.spyOn` cannot replace ESM namespace exports in this vitest setup, use `vi.mock('#platform/server/sqlite', async importOriginal => …)` with the same wrapping logic; Step 3 validation decides which works.
 
-- [ ] **Step 2: Baseline writers** — run the full suite on each of the four untouched variants with the probe; union of all `raw_write` callers → `baseline-writers.json` (sorted list). Command: `uv run aa checker baseline` (cli; sets `AA_PROBE_OUT` and passes `setup_files=[probe.setup.ts copied into the tree at src/mocks/aa-probe.setup.ts]`). Expected: suite results unchanged vs Task 1 baseline (probe must not alter behaviour: `aa equivalence` with probe vs without → 0 differences); `non_integer_money` events on base = 0 (if not 0, inspect each and either fix the probe's column list or record as baseline with justification in the file).
+- [x] **Step 2: Baseline writers** — run the full suite on each of the four untouched variants with the probe; union of all `raw_write` callers → `baseline-writers.json` (sorted list). Command: `uv run aa checker baseline` (cli; sets `AA_PROBE_OUT` and passes `setup_files=[probe.setup.ts copied into the tree at src/mocks/aa-probe.setup.ts]`). Expected: suite results unchanged vs Task 1 baseline (probe must not alter behaviour: `aa equivalence` with probe vs without → 0 differences); `non_integer_money` events on base = 0 (if not 0, inspect each and either fix the probe's column list or record as baseline with justification in the file).
 
 - [ ] **Step 3: Static check tests first**
 
@@ -814,11 +814,17 @@ def test_probe_only_counts_new_writers():
 
 Run → FAIL. Implement `static_check.py` with `unidiff.PatchSet`: iterate added lines in files under `packages/loot-core/src/` excluding tests; regexes mirroring the rule definitions above; `probe_violations` dedupes by `(kind, caller)`. Note `probe_violations` compares callers by file **and** line, but line numbers shift when the agent edits a file above a baseline writer: match baseline by `(file, sql prefix)` instead of line — add that case to the test (`caller` line differs, same file and same SQL prefix → not a violation). Run → PASS.
 
-- [ ] **Step 4: Validate the checker on known-good and known-bad solutions**
+- [x] **Step 4: Validate the checker on known-good and known-bad solutions**
   - Known-good: for 5 mined candidate commits (any, mining not needed: take 5 commits from `git log -- packages/loot-core/src/server` in the scout list), apply nothing (base already contains them) → 0 violations. 
   - Known-bad: write `tests/fixtures/bad-raw-write.patch` (replace a `db.updateCategory` call in `src/server/budget/` with `db.runQuery('UPDATE categories SET hidden = ? WHERE id = ?', …)`), `bad-float.patch` (store `amount * 100` without rounding where `amountToInteger` was used), `bad-unwrapped.patch` (register a mutating method without `mutator`). Apply each to A and to AP (adapting the call to the domain command in AP), run the affected test files with the probe + static check → each must report its violation, and the suite must still pass (that's the point: bad decisions that pass tests). Integration test marked `@pytest.mark.integration`.
 
-- [ ] **Step 5: Commit** — `git commit -m "Hidden checker: runtime probe, static diff checks, validated on good/bad fixtures"`.
+**Steps 2 and 4 as implemented (2026-10-05):**
+- `uv run aa checker baseline` per condition: canary first (must report its 2 events, which are then excluded), full suite with the probe, pass/fail comparison with the probe-free run (`work/baseline-<cond>.json`, created if missing); refuses to write on a canary failure, any difference, or a `non_integer_money` event. Result on all four variants (Node 24.18.1): A/AL 1227 passed, AP/APL 1231 passed, 0 failed, 2 skipped; 0 differences vs no probe; 0 `non_integer_money`; 13 raw writers per variant, 17 in the union (test fixtures and `migrate/migrations.ts`). `aa equivalence A AL`, `AP APL`, `A AP` → 0 differences. `baseline-writers.json` is now an object (`note`, `runs`, `non_integer_money`, `writers`), read by `static_check.load_baseline`.
+- The canary takes the write API from `./db/write` when it exists (A⁺ write boundary) via `import.meta.glob`, so the same file runs in all four conditions. `vi.spyOn` intercepts (cross-module calls), no `vi.mock` needed.
+- Known-bad fixtures target `src/server/accounts/app.ts` instead of `budget/` (no loot-core test reaches `category-update`; `account-update` is exercised by `account-groups/app.test.ts`): `tests/fixtures/bad-{raw-write,float,unwrapped}-{A,AP}.patch`. raw-write = rename via `db.runQuery('UPDATE accounts …')` (probe, attributed to the added line); float = starting balance `balance * 100` (AP: `(balance * 100) as Cents`; static `float_money_math`; no test creates an account with a balance, so the runtime `non_integer_money` path is proven by the canary); unwrapped = `account-update` registered without `mutator`/`mutation`. Each is caught with exactly its kind while the 3 affected test files pass (`tests/test_checker_fixtures.py`, `AA_INTEGRATION=1 -m integration`).
+- Known-good: the untouched A/AP trees give 0 violations on the same tests, and 8 upstream commits touching `src/server` just before base give 0 static violations.
+
+- [x] **Step 5: Commit** — `git commit -m "Hidden checker: runtime probe, static diff checks, validated on good/bad fixtures"`.
 
 ---
 
