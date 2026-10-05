@@ -78,9 +78,11 @@ def _cmd_equivalence(args: argparse.Namespace) -> int:
 # --- checker (Task 5) -------------------------------------------------------------
 
 def _cmd_checker_baseline(args: argparse.Namespace) -> int:
-    """Per condition: canary (must see its events), full suite with the probe, and a
-    pass/fail comparison with the probe-free suite baseline (the probe must not change
-    behaviour). Union raw writers into baseline-writers.json (informational; nothing
+    """Per condition: canary (must see its events), full suite with the probe and vitest
+    timeouts raised x10 (checker.PROBE_TIMEOUT_FACTOR), and a pass/fail comparison with
+    the probe-free suite baseline at default timeouts (the probe must not change
+    behaviour; spec section 6 two-pass rule: probe runs only collect violations, so
+    they get the raised timeouts). Union raw writers into baseline-writers.json (informational; nothing
     is discounted). Refuses to write on a canary failure, a suite difference or a
     non_integer_money event outside the canary."""
     from aa import checker
@@ -117,7 +119,9 @@ def _cmd_checker_baseline(args: argparse.Namespace) -> int:
                       "skipped": len(suite.skipped), "differences_vs_no_probe": len(diff),
                       "canary_events_seen": canary_events,
                       "raw_write_events": sum(e.get("kind") == "raw_write" for e in events),
-                      "raw_writers": len(writers), "non_integer_money_events": len(money)}
+                      "raw_writers": len(writers), "non_integer_money_events": len(money),
+                      "probe_test_timeout_ms": checker.PROBE_TEST_TIMEOUT_MS,
+                      "probe_hook_timeout_ms": checker.PROBE_HOOK_TIMEOUT_MS}
         print(f"{cond}: passed={len(suite.passed)} failed={len(suite.failed)} "
               f"skipped={len(suite.skipped)} diff_vs_no_probe={len(diff)} "
               f"canary_events={canary_events} raw_writers={len(writers)} "

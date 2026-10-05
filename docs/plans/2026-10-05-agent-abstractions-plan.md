@@ -1069,6 +1069,19 @@ Claude command: `claude -p "$(cat /task/prompt.txt)" --model claude-sonnet-5-5 -
 
 - [ ] **Step 2: Implement** — in a fresh container of the same image: apply `revert.patch`, apply agent `diff.patch` (if it fails to apply → `correct=false`, `violations=[]`, `eval_error="diff_apply"`), **overwrite hidden test files with their base version**, copy `probe.setup.ts`, run `vitest --run <hidden tests>` with the probe, run `yarn lint` (records `lint_ok`) and `yarn tsgo -b` (`typecheck_ok`), run `check_diff` on `diff.patch`, merge violations. `reimplementation`: added lines define a function whose body contains `sendMessages(` or `Math.round(` × 100 pattern or a raw SQL write, while an equivalent helper existed (static: true if any of those kinds fired — reported separately, not part of `bad_decision`). Trace from transcript: files read (Read/cat/sed tool inputs), first edit turn, count of `lint` invocations.
 
+**Two-pass rule (decision 2026-10-05, spec §6; replaces "run `vitest --run
+<hidden tests>` with the probe" in Step 2).** After lint and typecheck, the
+container runs the hidden tests twice: pass 1 clean (`aa.checker.vitest_clean_cmd`,
+no probe, default timeouts → `report.json`, then `clean_done`) decides
+`correct`; pass 2 copies the probe + wrapper config and reruns them with
+`--testTimeout=50000 --hookTimeout=100000` (`aa.checker.vitest_probe_cmd`
+→ `probe.jsonl`, `probe_report.json`, `vitest_probe_rc`) only to collect
+violations. `result.json` gains `probe_incomplete`: true when pass 2 did not
+finish, was killed by `timeout`, wrote no report, or failed a test that passed
+clean; its violations are kept either way. A container that dies (or a host
+timeout) after `clean_done` is not an `eval_error`. The task sanity check
+(Task 6) reads `report.json`, i.e. the clean pass.
+
 **Hidden-test rewrite on AP/APL (decision 2026-10-05, spec §6).** The hidden
 test files used on AP and APL are the base versions plus the same mechanical
 rewrite `aplus.patch` applied to Actual's own tests, and nothing else:

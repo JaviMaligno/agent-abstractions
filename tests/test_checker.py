@@ -10,33 +10,47 @@ from aa.suite import SuiteResult
 
 CANARY_RAW = {"kind": "raw_write", "table": "categories", "sql": "UPDATE categories SET hidden = 1 WHERE id = ?",
               "caller": "src/server/aa-canary.test.ts:15"}
+CANARY_BATCH = {"kind": "raw_write", "table": "category_groups",
+                "sql": "UPDATE category_groups SET hidden = 1 WHERE id = ?",
+                "caller": "src/server/aa-canary.test.ts:40"}
 CANARY_MONEY = {"kind": "non_integer_money", "table": "transactions", "column": "amount", "value": 12.5,
                 "caller": "src/server/aa-canary.test.ts:25"}
 SUITE_OK = SuiteResult(passed={"src/server/aa-canary.test.ts::aa probe canary: raw UPDATE categories",
                                "src/server/aa-canary.test.ts::aa probe canary: non-integer amount"})
 
 
-def test_canary_ok_when_both_events_from_canary():
-    assert checker.canary_problems([CANARY_RAW, CANARY_MONEY], SUITE_OK) == []
+CANARY_ALL = [CANARY_RAW, CANARY_BATCH, CANARY_MONEY]
+
+
+def test_canary_ok_when_all_events_from_canary():
+    assert checker.canary_problems(CANARY_ALL, SUITE_OK) == []
 
 
 def test_canary_fails_when_probe_records_nothing():
     probs = checker.canary_problems([], SUITE_OK)
-    assert len(probs) == 2 and "raw_write" in probs[0] and "non_integer_money" in probs[1]
+    assert len(probs) == 3 and "raw_write" in probs[0] and "batchMessages" in probs[1]
+    assert "non_integer_money" in probs[2]
+
+
+def test_canary_fails_when_raw_write_inside_batch_is_missed():
+    # A probe that treats "any sync/ frame on the stack" as CRDT-engine work hides it.
+    probs = checker.canary_problems([CANARY_RAW, CANARY_MONEY], SUITE_OK)
+    assert len(probs) == 1 and "category_groups" in probs[0]
 
 
 def test_canary_fails_when_events_not_attributed_to_canary():
     # The probe fired, but the caller points elsewhere (e.g. probe file name broke the
     # frame filter) -> attribution broken, the checker would never match agent lines.
     raw = dict(CANARY_RAW, caller="src/mocks/aa-probe.setup.ts:62")
+    batch = dict(CANARY_BATCH, caller="src/server/sync/index.ts:716")
     money = dict(CANARY_MONEY, caller="unknown")
-    assert len(checker.canary_problems([raw, money], SUITE_OK)) == 2
+    assert len(checker.canary_problems([raw, batch, money], SUITE_OK)) == 3
 
 
 def test_canary_fails_when_tests_did_not_run_or_failed():
-    assert any("did not run" in p for p in checker.canary_problems([CANARY_RAW, CANARY_MONEY], SuiteResult()))
+    assert any("did not run" in p for p in checker.canary_problems(CANARY_ALL, SuiteResult()))
     bad = SuiteResult(failed={"<suite>::<no report>"})
-    assert any("failed" in p for p in checker.canary_problems([CANARY_RAW, CANARY_MONEY], bad))
+    assert any("failed" in p for p in checker.canary_problems(CANARY_ALL, bad))
 
 
 def test_run_canary_uses_runner_with_canary_file(tmp_path):
@@ -44,7 +58,7 @@ def test_run_canary_uses_runner_with_canary_file(tmp_path):
 
     def fake(tree, files, timeout, canary):
         calls.append((tree, files, canary))
-        return SUITE_OK, [CANARY_RAW, CANARY_MONEY]
+        return SUITE_OK, CANARY_ALL
 
     r = checker.run_canary(tmp_path, runner=fake)
     assert r.ok and calls == [(tmp_path, [checker.CANARY_DST], True)]
@@ -76,6 +90,17 @@ def test_vitest_probe_cmd_uses_wrapper_config_not_setupfiles_flag():
     assert "--setupFiles" not in cmd
     assert cmd[cmd.index("--config") + 1] == "vitest.aa.config.ts"
     assert cmd[-1] == "src/a.test.ts"
+    assert f"--testTimeout={checker.PROBE_TEST_TIMEOUT_MS}" in cmd
+    assert f"--hookTimeout={checker.PROBE_HOOK_TIMEOUT_MS}" in cmd
+    assert checker.PROBE_TEST_TIMEOUT_MS == 50_000 and checker.PROBE_HOOK_TIMEOUT_MS == 100_000
+    assert not any(a.startswith("--testTimeout") for a in
+                   checker.vitest_probe_cmd("/r.json", [], raised_timeouts=False))
+
+
+def test_vitest_clean_cmd_has_no_probe_and_default_timeouts():
+    cmd = checker.vitest_clean_cmd("/out/report.json", ["src/a.test.ts"])
+    assert "--config" not in cmd and not any("Timeout" in a for a in cmd)
+    assert "--outputFile=/out/report.json" in cmd and cmd[-1] == "src/a.test.ts"
 
 
 @pytest.mark.integration

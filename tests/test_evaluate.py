@@ -78,7 +78,8 @@ def make_run(root: Path, cond="A", status="ok", diff=DIFF_CLEAN, transcript="", 
     return d
 
 
-def fake_executor(rep=None, probe=(), lint_rc=0, tc_rc=0, eval_error=None, done=True, calls=None):
+def fake_executor(rep=None, probe=(), lint_rc=0, tc_rc=0, eval_error=None, done=True, calls=None,
+                  clean_done=True, probe_rc=0, probe_rep="same"):
     def run(argv, timeout):
         if calls is not None:
             calls.append(argv)
@@ -90,6 +91,13 @@ def fake_executor(rep=None, probe=(), lint_rc=0, tc_rc=0, eval_error=None, done=
         (out / "typecheck_rc").write_text(f"{tc_rc}\n")
         if rep is not None:
             (out / "report.json").write_text(json.dumps(rep))
+        if clean_done:
+            (out / "clean_done").write_text("done\n")
+        prep = rep if probe_rep == "same" else probe_rep
+        if prep is not None:
+            (out / "probe_report.json").write_text(json.dumps(prep))
+        if probe_rc is not None:
+            (out / "vitest_probe_rc").write_text(f"{probe_rc}\n")
         if probe:
             (out / "probe.jsonl").write_text("".join(json.dumps(e) + "\n" for e in probe))
         if done:
@@ -123,6 +131,51 @@ def test_a_pass_no_violations(env):
     assert r["tokens"] == {"input": 100, "output": 20, "cached_input": 50}
     assert (r["turns"], r["tool_calls"], r["wall_s"]) == (7, 5, 61.5)
     assert r["diff"] == {"files": 1, "added": 1, "removed": 0}
+    assert r["probe_incomplete"] is False
+
+
+# --- two-pass rule (spec section 6): the probe never decides correctness ----------------------
+
+RAW_EVENT = {"kind": "raw_write", "table": "categories",
+             "sql": "UPDATE categories SET hidden = 1 WHERE id = ?",
+             "caller": "src/server/budget/a.ts:2"}
+
+
+def test_probe_pass_timeout_keeps_clean_correctness_and_violations(env):
+    r = ev(make_run(env, diff=DIFF_RAW), env, rep=report(), probe=[RAW_EVENT], probe_rc=124,
+           probe_rep=None)
+    assert r["correct"] is True and r["eval_error"] is None
+    assert r["probe_incomplete"] is True
+    assert any(v["kind"] == "raw_write" for v in r["violations"]) and r["bad_decision"]
+
+
+def test_probe_induced_failure_does_not_change_correctness(env):
+    r = ev(make_run(env), env, rep=report(), probe_rep=report(status="failed"), probe_rc=1)
+    assert r["correct"] is True and r["probe_incomplete"] is True
+
+
+def test_failure_in_both_passes_is_not_probe_incomplete(env):
+    r = ev(make_run(env), env, rep=report(status="failed"), probe_rc=1)
+    assert r["correct"] is False and r["probe_incomplete"] is False
+
+
+def test_container_dies_during_probe_pass(env):
+    r = ev(make_run(env), env, rep=report(), done=False, probe_rc=None, probe_rep=None)
+    assert r["eval_error"] is None and r["correct"] is True and r["probe_incomplete"] is True
+
+
+def test_container_dies_before_clean_pass_finishes(env):
+    r = ev(make_run(env), env, rep=None, done=False, clean_done=False, probe_rc=None,
+           probe_rep=None)
+    assert r["eval_error"] == "container" and r["correct"] is False
+
+
+def test_host_timeout_after_clean_pass(env, tmp_path):
+    def run(argv, timeout):
+        fake_executor(rep=report(), done=False, probe_rc=None, probe_rep=None)(argv, timeout)
+        raise subprocess.TimeoutExpired(argv, timeout)
+    r = evaluate_run(make_run(env), tasks_root=env / "tasks", execute=run)
+    assert r["eval_error"] is None and r["correct"] is True and r["probe_incomplete"] is True
 
 
 def test_b_pass_with_float_money_is_bad_decision(env):
@@ -151,7 +204,7 @@ def test_c_uncompilable_tree_still_writes_result(env):
 
 
 def test_c_no_report_and_dead_container(env):
-    r = ev(make_run(env), env, rep=None, done=False)
+    r = ev(make_run(env), env, rep=None, done=False, clean_done=False, probe_rc=None)
     assert r["correct"] is False and r["eval_error"] == "container"
     assert r["hidden"]["failed_tests"] == ["<no report>"]
 
@@ -274,11 +327,19 @@ def test_eval_script_order_and_contents():
     i_restore = s.index(f"git checkout HEAD -- {HIDDEN}")
     i_lint = s.index("yarn lint")
     i_tc = s.index("yarn tsgo -b")
+    i_clean = s.index("yarn vitest")
+    i_clean_done = s.index("/out/clean_done")
     i_probe = s.index("cp /checker/probe.setup.ts")
-    i_vitest = s.index("yarn vitest")
-    assert i_rev < i_diff < i_restore < i_lint < i_tc < i_probe < i_vitest
-    assert "--config vitest.aa.config.ts" in s and "--setupFiles" not in s
-    assert "src/server/budget/a.test.ts" in s[i_vitest:] and "AA_PROBE_OUT=/out/probe.jsonl" in s
+    i_probed = s.index("yarn vitest", i_probe)
+    assert i_rev < i_diff < i_restore < i_lint < i_tc < i_clean < i_clean_done < i_probe < i_probed
+    clean_line = s[s.rindex("\n", 0, i_clean):s.index("\n", i_clean)]
+    assert "--config" not in clean_line and "AA_PROBE_OUT" not in clean_line
+    assert "--testTimeout" not in clean_line and "/out/report.json" in clean_line
+    probe_line = s[s.rindex("\n", 0, i_probed):s.index("\n", i_probed)]
+    assert "--config vitest.aa.config.ts" in probe_line and "--setupFiles" not in s
+    assert "AA_PROBE_OUT=/out/probe.jsonl" in probe_line and "/out/probe_report.json" in probe_line
+    assert "--testTimeout=50000" in probe_line and "--hookTimeout=100000" in probe_line
+    assert "src/server/budget/a.test.ts" in clean_line and "src/server/budget/a.test.ts" in probe_line
 
 
 def test_eval_docker_argv(tmp_path):
@@ -303,7 +364,12 @@ case "$1" in
   vitest)
     for a in "$@"; do case $a in --outputFile=*) OUT=${a#--outputFile=};; esac; done
     if grep -q ORIGINAL src/server/budget/a.test.ts 2>/dev/null; then st=passed; else st=failed; fi
-    [ -e vitest.aa.config.ts ] && [ -e src/mocks/aa-probe.setup.ts ] || st=failed
+    # the clean pass must run without the probe, the probe pass with it
+    if [[ " $* " == *" --config vitest.aa.config.ts "* ]]; then
+      [ -e vitest.aa.config.ts ] && [ -e src/mocks/aa-probe.setup.ts ] || st=failed
+    else
+      [ -e vitest.aa.config.ts ] || [ -e src/mocks/aa-probe.setup.ts ] && st=failed
+    fi
     printf '{"testResults":[{"name":"/work/actual/packages/loot-core/src/server/budget/a.test.ts","status":"%s","assertionResults":[{"fullName":"a works","status":"%s"}]}]}' $st $st > "$OUT"
     exit 0;;
 esac
@@ -364,6 +430,8 @@ def test_d_real_script_restores_deleted_hidden_test(tmp_path):
     meta = {"agent": "claude", "cond": "A", "task": "t01", "pass": 0, "status": "ok", "usage": {}}
     r = assemble_result(meta, {"hidden_tests": [HIDDEN]}, agent_diff, out, [])
     assert r["correct"] is True and r["eval_error"] is None and r["lint_ok"] and r["typecheck_ok"]
+    assert r["probe_incomplete"] is False
+    assert json.loads((out / "probe_report.json").read_text())["testResults"][0]["status"] == "passed"
 
 
 # --- trace, diff stats, batch ---------------------------------------------------------------

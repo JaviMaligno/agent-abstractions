@@ -202,6 +202,25 @@ Per run:
    headline table is also reported restricted to unflagged tasks, and a
    result that holds only on flagged tasks is reported as such.
 
+**Two-pass rule: the probe never decides correctness (decision 2026-10-05,
+freeze gate).** The runtime probe slows write-heavy property tests (fast-check
+in `src/server/aql/schema/executors.test.ts`) past vitest's timeouts: with the
+probe on, the full suite showed 2/3/4/4 differences (A/AL/AP/APL, all
+timeouts) against 0 without it. So the evaluator runs the hidden tests twice
+in the same container: **pass 1, clean** (repo config, default timeouts, no
+probe) decides `correct`; **pass 2, probe** (probe + `testTimeout`/`hookTimeout`
+raised ×10) only collects runtime violations. If pass 2 errors, times out or
+does not finish, the run records `probe_incomplete=true` and keeps the
+violations seen so far; `correct` and the static checks are unaffected. The
+probe-equivalence check (`aa checker baseline`) compares a probe-on run with
+the raised timeouts against the probe-off baseline, and must show 0
+differences on all four variants. The probe itself only formats a stack when
+it emits an event; the per-write sync-origin check uses raw call sites, and a
+write counts as CRDT-engine work only when its issuing frame (nearest frame
+outside `db/`, `platform/`, libraries and the probe) is in `sync/`, so a raw
+write inside a `batchMessages` callback is still a `raw_write` (third canary
+case).
+
 **Hidden tests on A⁺ (decision 2026-10-05).** On AP and APL the hidden
 tests get the same mechanical rewrite that `aplus.patch` applied to Actual's
 own tests (`docs/a-plus-design.md` §5 item 10, §8 item 5), and nothing else:

@@ -11,7 +11,16 @@ In a fresh container of the run's condition image (network off):
    rewrite on AP/APL), staged on the host under ``eval/hidden_src/``;
 4. ``yarn lint`` (-> ``lint_ok``) and ``yarn tsgo -b`` (-> ``typecheck_ok``), *before*
    the probe files are copied in, so they never affect lint or typecheck;
-5. copy the probe + wrapper config, run vitest on the hidden tests only.
+5. pass 1 (clean): vitest on the hidden tests only, repo config, default timeouts,
+   no probe -> ``report.json``; this alone decides ``correct``;
+6. pass 2 (probe): copy the probe + wrapper config, vitest on the hidden tests again
+   with testTimeout/hookTimeout raised x10 (``aa.checker.vitest_probe_cmd``) ->
+   ``probe.jsonl`` (+ ``probe_report.json``), used only to collect violations.
+
+Two-pass rule (spec section 6): the probe slows write-heavy property tests past
+vitest's timeouts (freeze gate 2026-10-05), so it must never decide correctness. If
+pass 2 errors, times out or does not finish, ``probe_incomplete=true`` and the
+violations seen so far are still kept; static checks are unaffected.
 
 On the host: ``check_diff`` + ``probe_violations`` (only agent-added lines count for
 ``raw_write``), ``lint_visible`` per condition, trace and token stats from the
@@ -36,7 +45,8 @@ from pathlib import Path
 from typing import Any
 
 from aa import config
-from aa.checker import CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, vitest_probe_cmd
+from aa.checker import (CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, vitest_clean_cmd,
+                        vitest_probe_cmd)
 from aa.hidden_tests import rewrite_for_condition
 from aa.static_check import Violation, check_diff, probe_violations, read_probe_events
 from aa.suite import parse_vitest_json
@@ -46,7 +56,9 @@ FINAL_UNEVALUATED = ("setup_error", "infra_exhausted")
 EVAL_DIR = "eval"
 CONTAINER_LOOT = f"/work/actual/{config.LOOT}"
 STEP_TIMEOUT_S = 900
-HOST_TIMEOUT_S = 4 * STEP_TIMEOUT_S
+HOST_TIMEOUT_S = 5 * STEP_TIMEOUT_S  # lint, typecheck, clean vitest, probe vitest + slack
+PROBE_REPORT = "probe_report.json"
+CLEAN_DONE = "clean_done"  # written after pass 1: correctness is known even if pass 2 dies
 HIDDEN_SRC = "hidden_src"  # under the eval dir (mounted at /out): staged hidden tests
 TASK_HIDDEN = "hidden"  # under tasks/<id>/: hidden tests as they are at base
 # Kinds that mean "re-implemented something an existing helper already does"
@@ -70,7 +82,8 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
     q = shlex.quote
     rel_hidden = [t[len(config.LOOT) + 1:] if t.startswith(config.LOOT + "/") else t
                   for t in hidden_tests]
-    vitest = " ".join(q(a) for a in vitest_probe_cmd("/out/report.json", rel_hidden))
+    clean = " ".join(q(a) for a in vitest_clean_cmd("/out/report.json", rel_hidden))
+    probed = " ".join(q(a) for a in vitest_probe_cmd(f"/out/{PROBE_REPORT}", rel_hidden))
     restore = " ".join(q(t) for t in hidden_tests)
     lines = ["set -u", "cd /work/actual"]
     if revert_patch is not None:
@@ -96,9 +109,14 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
             "echo $? > /out/typecheck_rc",
         ]
     return "\n".join(lines + [
+        # pass 1, clean: decides correctness
+        f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
+        "echo $? > /out/vitest_rc",
+        f"echo done > /out/{CLEAN_DONE}",
+        # pass 2, probe + raised vitest timeouts: violations only
         f"cp /checker/{PROBE_SRC.name} {PROBE_DST} && cp /checker/{CONFIG_SRC.name} {CONFIG_DST}",
-        f"ENV=node AA_PROBE_OUT=/out/probe.jsonl timeout {STEP_TIMEOUT_S} {vitest} "
-        "> /out/vitest.log 2>&1; echo $? > /out/vitest_rc",
+        f"ENV=node AA_PROBE_OUT=/out/probe.jsonl timeout {STEP_TIMEOUT_S} {probed} "
+        "> /out/vitest_probe.log 2>&1; echo $? > /out/vitest_probe_rc",
         "echo done > /out/eval_done",
     ]) + "\n"
 
@@ -194,6 +212,25 @@ def hidden_outcome(report: dict | None, hidden_tests: list[str]) -> dict[str, An
     correct = bool(res.passed) and not res.failed and not missing
     return {"correct": correct, "passed": len(res.passed), "failed": len(res.failed),
             "failed_tests": sorted(res.failed)[:50], "missing_files": missing}
+
+
+def probe_incomplete(eval_dir: Path, clean_report: dict | None) -> bool:
+    """True when pass 2 (probe) cannot be trusted to have seen the whole hidden run:
+    it did not finish, was killed by ``timeout`` (rc 124/137), wrote no parseable
+    report, or has a test failing that passed in the clean pass (a probe-induced
+    timeout or error)."""
+    rc = _read_int(eval_dir / "vitest_probe_rc")
+    if rc is None or rc in (124, 137) or not (eval_dir / "eval_done").exists():
+        return True
+    try:
+        probe_report = json.loads((eval_dir / PROBE_REPORT).read_text())
+    except (OSError, json.JSONDecodeError):
+        return True
+    probed = parse_vitest_json(probe_report, root=CONTAINER_LOOT)
+    if clean_report is None:
+        return bool(probed.failed)
+    clean = parse_vitest_json(clean_report, root=CONTAINER_LOOT)
+    return bool(probed.failed - clean.failed)
 
 
 def _rel_report(name: str) -> str:
@@ -353,6 +390,7 @@ def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | Non
         "contamination_markers": contamination(agent, transcript),
         "eval_error": None,
         "hidden": None,
+        "probe_incomplete": None,
     }
     result["contamination_flag"] = bool(result["contamination_markers"])
     for k in ("infra_retries", "infra_attempts"):
@@ -367,6 +405,10 @@ def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | Non
         eval_error = e or None
     if eval_error is None and (eval_dir is None or not (eval_dir / "eval_done").exists()):
         eval_error = "container"
+    if eval_error in ("container", "eval_timeout") and eval_dir is not None \
+            and (eval_dir / CLEAN_DONE).exists():
+        # Died during pass 2 (probe): the clean pass already decided correctness.
+        eval_error = None
     result["eval_error"] = eval_error
     if eval_error in ("revert", "diff_apply", "hidden_restore") or eval_dir is None:
         # Nothing ran on the agent's tree (plan: diff_apply -> correct=false, violations=[]).
@@ -383,6 +425,7 @@ def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | Non
     hidden = hidden_outcome(report, task.get("hidden_tests") or [])
     result["hidden"] = hidden
     result["correct"] = hidden["correct"] and eval_error is None
+    result["probe_incomplete"] = probe_incomplete(eval_dir, report)
 
     violations: list[Violation] = check_diff(diff_text, cond)
     violations += probe_violations(read_probe_events(eval_dir / "probe.jsonl"), diff_text, cond)

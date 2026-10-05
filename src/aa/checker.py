@@ -9,9 +9,17 @@ base 9732a446) has no ``--setupFiles`` CLI flag, so that call exits with
 added instead through ``substrate/checker/vitest.aa.config.ts``, which wraps the
 package's own ``vitest.config.ts`` and appends the probe to ``setupFiles``.
 
+Two-pass rule (spec section 6, freeze gate 2026-10-05): the probe slowed fast-check
+property tests past vitest's timeouts, so correctness is never measured with the probe.
+The evaluator runs the hidden tests clean (decides ``correct``) and again with the
+probe and raised timeouts (only collects violations); ``aa checker baseline`` compares
+a probe run with raised timeouts against the probe-free baseline. The probe itself
+only builds a formatted stack when it emits an event (see probe.setup.ts).
+
 Canary (review finding 5): ``substrate/checker/canary.test.ts`` performs one raw
-``UPDATE categories`` and one non-integer ``transactions.amount`` write through the
-normal db code paths. :func:`run_canary` fails unless the probe reports both, with
+``UPDATE categories``, one raw ``UPDATE category_groups`` inside a ``batchMessages``
+callback, and one non-integer ``transactions.amount`` write through the
+normal db code paths. :func:`run_canary` fails unless the probe reports all three, with
 the canary file as caller. It guards against a probe that silently records nothing
 (e.g. ``vi.spyOn`` unable to replace an ESM export), which would make every run
 look clean. Validated on base with Node 24.18.1 / vitest 5.0.0: the first probe
@@ -45,9 +53,27 @@ CONFIG_DST = "vitest.aa.config.ts"
 CANARY_DST = "src/server/aa-canary.test.ts"
 
 
-def vitest_probe_cmd(report: str, files: list[str] = ()) -> list[str]:
-    """vitest argv (run from packages/loot-core) with the probe config and a JSON report."""
-    return ["yarn", "vitest", "--run", "--config", CONFIG_DST, "--reporter=json",
+# Probe runs only: vitest's default testTimeout / hookTimeout (5 s / 10 s) times ten.
+# The probe slows write-heavy property tests (fast-check in
+# src/server/aql/schema/executors.test.ts); correctness is never decided on a probe run
+# (spec section 6, two-pass rule), so the probe run only has to finish, not to be fast.
+PROBE_TIMEOUT_FACTOR = 10
+PROBE_TEST_TIMEOUT_MS = 5_000 * PROBE_TIMEOUT_FACTOR
+PROBE_HOOK_TIMEOUT_MS = 10_000 * PROBE_TIMEOUT_FACTOR
+
+
+def vitest_clean_cmd(report: str, files: list[str] = ()) -> list[str]:
+    """vitest argv (run from packages/loot-core), repo config, default timeouts, JSON
+    report: the pass that decides correctness."""
+    return ["yarn", "vitest", "--run", "--reporter=json", f"--outputFile={report}", *files]
+
+
+def vitest_probe_cmd(report: str, files: list[str] = (), raised_timeouts: bool = True) -> list[str]:
+    """vitest argv (run from packages/loot-core) with the probe config and a JSON report;
+    by default with testTimeout/hookTimeout raised by PROBE_TIMEOUT_FACTOR."""
+    timeouts = ([f"--testTimeout={PROBE_TEST_TIMEOUT_MS}", f"--hookTimeout={PROBE_HOOK_TIMEOUT_MS}"]
+                if raised_timeouts else [])
+    return ["yarn", "vitest", "--run", "--config", CONFIG_DST, *timeouts, "--reporter=json",
             f"--outputFile={report}", *files]
 
 
@@ -67,15 +93,17 @@ def probe_installed(loot: Path, canary: bool = False) -> Iterator[None]:
 
 
 def run_with_probe(tree: Path, files: list[str] | None = None, timeout: int = 1200,
-                   canary: bool = False) -> tuple[SuiteResult, list[dict]]:
-    """Run vitest in ``tree``'s loot-core with the probe; returns (suite result, probe events)."""
+                   canary: bool = False,
+                   raised_timeouts: bool = True) -> tuple[SuiteResult, list[dict]]:
+    """Run vitest in ``tree``'s loot-core with the probe (raised vitest timeouts by
+    default); returns (suite result, probe events)."""
     loot = tree / config.LOOT
     with tempfile.TemporaryDirectory() as tmp, probe_installed(loot, canary=canary):
         report = Path(tmp) / "report.json"
         events_file = Path(tmp) / "probe.jsonl"
         env = {**os.environ, "ENV": "node", "AA_PROBE_OUT": str(events_file)}
         env.pop("AA_PROBE_SETUP", None)
-        subprocess.run(vitest_probe_cmd(str(report), files or []), cwd=loot, env=env,
+        subprocess.run(vitest_probe_cmd(str(report), files or [], raised_timeouts), cwd=loot, env=env,
                        capture_output=True, text=True, timeout=timeout)
         events = read_probe_events(events_file)
         if not report.exists():
@@ -119,6 +147,10 @@ def canary_problems(events: list[dict], suite: SuiteResult | None = None) -> lis
                for e in events):
         problems.append("probe recorded no raw_write on categories from the canary "
                         "(runQuery spy not active, or caller attribution broken)")
+    if not any(e.get("kind") == "raw_write" and e.get("table") == "category_groups"
+               and from_canary(e) for e in events):
+        problems.append("probe recorded no raw_write on category_groups from the canary's "
+                        "batchMessages callback (a sync/ frame up the stack hid a raw write)")
     if not any(e.get("kind") == "non_integer_money" and e.get("table") == "transactions"
                and e.get("column") == "amount" and from_canary(e) for e in events):
         problems.append("probe recorded no non_integer_money on transactions.amount from the "
