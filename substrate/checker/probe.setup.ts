@@ -1,16 +1,24 @@
-// substrate/checker/probe.setup.ts — appended as an extra vitest setupFile at evaluation only
-// (copied into the tree as src/mocks/aa-probe.setup.ts). Hidden from the agent.
+// substrate/checker/probe.setup.ts — extra vitest setupFile at evaluation only
+// (copied into the tree as src/mocks/aa-probe.setup.ts and added through
+// vitest.aa.config.ts, because vitest 5 has no --setupFiles flag). Hidden from the agent.
 //
 // Emits one JSON line per event to $AA_PROBE_OUT:
 //   {"kind": "raw_write", "table", "sql", "caller"}
 //   {"kind": "non_integer_money", "table", "column", "value", "caller"}
 // "caller" is the first stack frame outside src/server/db, src/server/sync and
-// src/platform (see aa.static_check.probe_violations).
+// src/platform (see aa.static_check.probe_violations, which only counts a
+// raw_write whose caller is a line the agent added).
 //
-// NOT YET VALIDATED (plan Task 5, Step 2/4). If vi.spyOn cannot replace the ESM
-// namespace exports in this vitest setup, switch to
-// vi.mock('#platform/server/sqlite', async importOriginal => ...) with the same
-// wrapping logic.
+// Validated on base 9732a446 with Node 24.18.1 / vitest 5.0.0 by the canary
+// (substrate/checker/canary.test.ts, aa.checker.run_canary):
+// * vi.spyOn on the namespace works for *cross-module* calls (db/index.ts ->
+//   sqlite.runQuery, anything -> sync.sendMessages). It does not intercept calls
+//   inside the same module, so spying sync.applyMessages saw nothing: sendMessages
+//   and batchMessages reach it internally. Money values are therefore inspected in
+//   the sendMessages spy (batchMessages collects through sendMessages too).
+// * The CRDT engine applies messages with runQuery from src/server/sync/; those
+//   writes are not raw writes, and are recognised by a sync/ frame on the stack
+//   (a flag set around applyMessages never engaged, see above).
 import { appendFileSync } from 'fs';
 
 import { vi } from 'vitest';
@@ -27,10 +35,13 @@ const MONEY: Record<string, string[]> = {
   reflect_budgets: ['amount', 'carryover', 'goal', 'long_goal'],
 };
 const IGNORED_FRAMES = /src\/(server\/db|server\/sync|platform)\/|node_modules|probe\.setup/;
+const SYNC_FRAME = /src\/server\/sync\//;
 
-function caller(): string {
-  const frames = (new Error().stack ?? '').split('\n').slice(2);
-  for (const f of frames) {
+function frames(): string[] {
+  return (new Error().stack ?? '').split('\n').slice(3);
+}
+function caller(fs: string[]): string {
+  for (const f of fs) {
     const m = f.match(/(src\/[^\s):]+):(\d+)/);
     if (m && !IGNORED_FRAMES.test(f)) return `${m[1]}:${m[2]}`;
   }
@@ -41,25 +52,26 @@ const emit = (e: object) => {
 };
 const WRITE = /^\s*(INSERT(\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+["`]?(\w+)/i;
 
-let applying = false;
-const origApply = sync.applyMessages;
-vi.spyOn(sync, 'applyMessages').mockImplementation(async (msgs, ...rest) => {
-  for (const m of msgs) {
+const origSend = sync.sendMessages;
+vi.spyOn(sync, 'sendMessages').mockImplementation((async (msgs: sync.Message[]) => {
+  for (const m of msgs ?? []) {
     const cols = MONEY[m.dataset];
     if (cols?.includes(m.column) && typeof m.value === 'number' && !Number.isInteger(m.value)) {
-      emit({ kind: 'non_integer_money', table: m.dataset, column: m.column, value: m.value, caller: caller() });
+      emit({ kind: 'non_integer_money', table: m.dataset, column: m.column, value: m.value, caller: caller(frames()) });
     }
   }
-  applying = true;
-  try { return await origApply(msgs, ...rest); } finally { applying = false; }
-});
+  return origSend(msgs);
+}) as typeof sync.sendMessages);
 
 const origRun = sqlite.runQuery;
 vi.spyOn(sqlite, 'runQuery').mockImplementation(((db, sql, params, fetchAll) => {
   const text = typeof sql === 'string' ? sql : (sql as { source?: string }).source ?? '';
   const m = text.match(WRITE);
-  if (m && !applying && SYNCED.has(m[3].toLowerCase())) {
-    emit({ kind: 'raw_write', table: m[3].toLowerCase(), sql: text.slice(0, 200), caller: caller() });
+  if (m && SYNCED.has(m[3].toLowerCase())) {
+    const fs = frames();
+    if (!fs.some(f => SYNC_FRAME.test(f))) {
+      emit({ kind: 'raw_write', table: m[3].toLowerCase(), sql: text.slice(0, 200), caller: caller(fs) });
+    }
   }
   return origRun(db, sql, params, fetchAll);
 }) as typeof sqlite.runQuery);

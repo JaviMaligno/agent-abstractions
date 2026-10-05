@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import shutil
 import sys
 from pathlib import Path
 
@@ -51,43 +49,42 @@ def _cmd_suite_baseline(args: argparse.Namespace) -> int:
 
 # --- checker (Task 5) -------------------------------------------------------------
 
-PROBE_SRC = config.ROOT / "substrate" / "checker" / "probe.setup.ts"
-PROBE_DST = "src/mocks/aa-probe.setup.ts"
-BASELINE_WRITERS = config.ROOT / "substrate" / "checker" / "baseline-writers.json"
-
-
 def _cmd_checker_baseline(args: argparse.Namespace) -> int:
-    """Run the full suite with the probe on every condition tree; union raw writers."""
-    from aa.static_check import read_probe_events
-    from aa.suite import run_suite
-    writers: set[tuple[str, str]] = set()
+    """Canary first, then the full suite with the probe on every condition tree; union
+    raw writers into baseline-writers.json (informational; nothing is discounted)."""
+    from aa import checker
+    entries: dict[tuple[str, str], dict] = {}
     for cond in args.conds.split(","):
         tree = _suite_tree(cond)
         if not (tree / "node_modules").exists():
             print(f"{tree} has no node_modules; install it first", file=sys.stderr)
             return 2
-        loot = tree / config.LOOT
-        dst = loot / PROBE_DST
-        out = config.WORK / f"probe-baseline-{cond}.jsonl"
-        out.unlink(missing_ok=True)
-        shutil.copy(PROBE_SRC, dst)
-        old = os.environ.get("AA_PROBE_OUT")
-        os.environ["AA_PROBE_OUT"] = str(out)
-        try:
-            res = run_suite(tree, setup_files=[Path("./" + PROBE_DST)], timeout=args.timeout)
-        finally:
-            dst.unlink(missing_ok=True)
-            if old is None:
-                os.environ.pop("AA_PROBE_OUT", None)
-            else:
-                os.environ["AA_PROBE_OUT"] = old
-        events = [e for e in read_probe_events(out) if e.get("kind") == "raw_write"]
-        writers |= {(e["caller"], e["sql"]) for e in events}
-        print(f"{cond}: passed={len(res.passed)} failed={len(res.failed)} raw_writes={len(events)}")
-    BASELINE_WRITERS.write_text(json.dumps(
-        [{"caller": c, "sql": q} for c, q in sorted(writers)], indent=2) + "\n")
-    print(f"{BASELINE_WRITERS}: {len(writers)} writers")
+        r = checker.run_canary(tree)
+        if not r.ok:
+            print(f"{cond}: canary failed; not writing baseline", file=sys.stderr)
+            for prob in r.problems:
+                print(f"  {prob}", file=sys.stderr)
+            return 2
+        suite, events = checker.run_with_probe(tree, timeout=args.timeout)
+        for e in checker.baseline_entries(events):
+            entries[(e["caller"], e["sql"])] = e
+        print(f"{cond}: passed={len(suite.passed)} failed={len(suite.failed)} events={len(events)}")
+    checker.BASELINE_WRITERS.write_text(json.dumps(
+        [entries[k] for k in sorted(entries)], indent=2) + "\n")
+    print(f"{checker.BASELINE_WRITERS}: {len(entries)} writers")
     return 0
+
+
+def _cmd_checker_canary(args: argparse.Namespace) -> int:
+    from aa import checker
+    rc = 0
+    for cond in args.conds.split(","):
+        r = checker.run_canary(_suite_tree(cond), timeout=args.timeout)
+        print(f"{cond}: {'ok' if r.ok else 'FAILED'}")
+        for prob in r.problems:
+            print(f"  {prob}")
+        rc = rc or (0 if r.ok else 1)
+    return rc
 
 
 # --- tasks (Task 6) ---------------------------------------------------------------
@@ -137,8 +134,12 @@ def _cmd_memo_estimate(args: argparse.Namespace) -> int:
 
 
 def _cmd_memo_run(args: argparse.Namespace) -> int:
-    from aa.memo_probe import estimate, run_probe
+    from aa.memo_probe import PROBE_IMAGE, estimate, run_probe
+    from aa.runner import image_digest
     from aa.tasks import load_tasks
+    if image_digest(PROBE_IMAGE) is None:
+        print(f"docker image {PROBE_IMAGE} missing; run `aa image build-cli` first", file=sys.stderr)
+        return 2
     tasks = load_tasks(selected_only=False)
     print(estimate(len(tasks), workers=args.workers))
     verdicts = run_probe(tasks, workers=args.workers)
@@ -152,6 +153,12 @@ def _cmd_memo_run(args: argparse.Namespace) -> int:
 def _cmd_image_build(args: argparse.Namespace) -> int:
     from aa.runner import build_image
     print(build_image(args.cond))
+    return 0
+
+
+def _cmd_image_build_cli(args: argparse.Namespace) -> int:
+    from aa.runner import build_cli_image
+    print(build_cli_image())
     return 0
 
 
@@ -172,6 +179,27 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_run_one(args: argparse.Namespace) -> int:
     from aa.runner import run_one
     print(run_one(args.agent, args.cond, args.task, args.pass_idx))
+    return 0
+
+
+# --- evaluator (Task 9) ----------------------------------------------------------
+
+def _cmd_evaluate(args: argparse.Namespace) -> int:
+    from aa.evaluate import evaluate_all, evaluate_run
+    if args.all == bool(args.run_dirs):
+        print("give RUN_DIR... or --all (not both)", file=sys.stderr)
+        return 2
+    if args.all:
+        results = evaluate_all(config.RUNS, force=args.force, workers=args.workers)
+        print(f"evaluated {len(results)} run(s)")
+        return 0
+    for d in args.run_dirs:
+        r = evaluate_run(Path(d))
+        if r is None:
+            print(f"{d}\tnot final")
+        else:
+            print(f"{d}\t{r.get('status')}\tcorrect={r.get('correct')}"
+                  f"\tviolations={len(r.get('violations', []))}\teval_error={r.get('eval_error')}")
     return 0
 
 
@@ -224,6 +252,10 @@ def build_parser() -> argparse.ArgumentParser:
     cb.add_argument("--conds", default=",".join(config.CONDITIONS))
     cb.add_argument("--timeout", type=int, default=3600)
     cb.set_defaults(func=_cmd_checker_baseline)
+    cc = cp.add_parser("canary", help="check the probe catches the canary's writes")
+    cc.add_argument("--conds", default=",".join(config.CONDITIONS))
+    cc.add_argument("--timeout", type=int, default=600)
+    cc.set_defaults(func=_cmd_checker_canary)
 
     tp = sub.add_parser("tasks", help="mine tasks from history").add_subparsers(dest="cmd", required=True)
     for name, fn, hlp in (("preview", _cmd_tasks_preview, "count candidates per drop reason"),
@@ -245,6 +277,15 @@ def build_parser() -> argparse.ArgumentParser:
     ib = ip.add_parser("build", help="build aa-actual:<cond>")
     ib.add_argument("cond", choices=config.CONDITIONS)
     ib.set_defaults(func=_cmd_image_build)
+    ip.add_parser("build-cli", help="build the repo-free aa-cli image (memo probe)"
+                  ).set_defaults(func=_cmd_image_build_cli)
+
+    ev = sub.add_parser("evaluate", help="evaluate run dirs, write result.json")
+    ev.add_argument("run_dirs", nargs="*")
+    ev.add_argument("--all", action="store_true")
+    ev.add_argument("--force", action="store_true")
+    ev.add_argument("--workers", type=int, default=2)
+    ev.set_defaults(func=_cmd_evaluate)
 
     rp = sub.add_parser("run", help="run agents (resumable)")
     rp.add_argument("--agent", required=True, choices=config.AGENTS)

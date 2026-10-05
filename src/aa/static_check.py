@@ -5,15 +5,21 @@ Two halves, applied identically to all four conditions:
 * ``check_diff`` scans the *added* lines of the agent's diff (files under
   ``packages/loot-core/src/``, tests excluded) for four static patterns.
 * ``probe_violations`` turns the JSONL events written by the runtime probe
-  (``substrate/checker/probe.setup.ts``) into violations, discounting raw SQL
-  writers that already existed on the untouched base.
+  (``substrate/checker/probe.setup.ts``) into violations. A ``raw_write`` only
+  counts when its caller (``src/...:line``) is a line the agent *added* in its
+  diff (review finding 4): base writers, and base writers whose line merely
+  shifted, are never blamed on the agent.
+
+Every violation carries ``lint_visible`` (review finding 11): whether the visible
+lint of the run's condition (plan Task 4 rule lists) would flag the same thing.
+``A``/``AP`` have no custom lint (``lint`` = ``tsgo -b``), so nothing is visible
+there; for ``AL``/``APL`` see :data:`LINT_VISIBLE_KINDS` and :func:`_visible`.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,11 +35,17 @@ class Violation:
     file: str
     line: int
     detail: str
+    lint_visible: bool = False
+
+    def to_json(self) -> dict:
+        return {"kind": self.kind, "file": self.file, "line": self.line,
+                "detail": self.detail, "lint_visible": self.lint_visible}
 
 
 # --- static checks ---------------------------------------------------------------------
 
-SRC_PREFIX = "packages/loot-core/src/"
+LOOT_PREFIX = "packages/loot-core/"
+SRC_PREFIX = LOOT_PREFIX + "src/"
 _TEST_FILE = re.compile(r"(\.test\.|\.spec\.|/__tests__/|/__mocks__/|^packages/loot-core/src/mocks/)")
 # Paths relative to SRC_PREFIX.
 _DB_OR_SYNC = ("server/db/", "server/sync/")
@@ -65,6 +77,62 @@ _DB_WRITE_IMPORT = re.compile(
 )
 
 
+# --- visible lint per condition (plan Task 4) --------------------------------------------
+#
+# Which checker kinds the visible lint of each condition can see at all:
+#   AL  = no-raw-synced-write, sendMessages restriction, no-float-money, mutator-required
+#   APL = db/write import restriction, sendMessages restriction, mutator-required
+#         (plus Cents cast / no-explicit-any / ban-ts-comment, which match no checker kind)
+#   A, AP: `lint` is `tsgo -b` only.
+# `non_integer_money` is a runtime property: no lint sees it in any condition.
+LINT_VISIBLE_KINDS: dict[str, frozenset[str]] = {
+    "A": frozenset(),
+    "AP": frozenset(),
+    "AL": frozenset({"raw_write", "send_messages_outside_db", "float_money_math", "unwrapped_mutation"}),
+    "APL": frozenset({"db_write_import_outside_domain", "send_messages_outside_db", "unwrapped_mutation"}),
+}
+# eslint.agent.config.mjs lints `src/**/*.ts` only.
+_LINTED_FILE = re.compile(r"\.ts$")
+# Synced tables named by the no-raw-synced-write rule (same list as the probe).
+SYNCED_TABLES = frozenset({
+    "transactions", "accounts", "categories", "category_groups", "payees", "payee_mapping",
+    "schedules", "rules", "notes", "tags", "zero_budgets", "reflect_budgets", "custom_reports",
+    "dashboard", "preferences", "transaction_filters", "category_mapping",
+})
+# no-raw-synced-write: runQuery/execQuery/run whose first argument is a string or
+# template literal starting with a write keyword on a synced table. SQL built at
+# runtime (variables, concatenation) is invisible to the rule.
+_LINT_RAW_WRITE = re.compile(
+    r"""\b(?:runQuery|execQuery|run)\s*\(\s*(['"`])\s*"""
+    r"""(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+["`]?(\w+)""",
+    re.I,
+)
+# no-restricted-imports (APL): ESM imports of exactly these specifiers.
+_LINT_DB_WRITE_IMPORT = re.compile(
+    r"""(?:\bfrom\s+|^\s*import\s+)(['"])(?:#server/db/write|\.\./db/write|\./db/write)\1"""
+)
+# no-float-money only knows `money * / 100` (and 10 ** n, Math.pow(10, n)); the
+# first two _FLOAT_MONEY patterns. parseFloat/Number/toFixed are checker-only.
+_LINT_FLOAT = _FLOAT_MONEY[:2]
+
+
+def _visible(kind: str, path: str, text: str, next_text: str | None, cond: str) -> bool:
+    """Would the visible lint of ``cond`` flag this violation (same file, same line)?"""
+    if kind not in LINT_VISIBLE_KINDS[cond] or not _LINTED_FILE.search(path):
+        return False
+    if kind == "float_money_math":
+        return any(p.search(text) for p in _LINT_FLOAT)
+    if kind == "db_write_import_outside_domain":
+        return _LINT_DB_WRITE_IMPORT.search(text) is not None
+    if kind == "raw_write":
+        joined = text if next_text is None else f"{text} {next_text}"
+        m = _LINT_RAW_WRITE.search(joined)
+        return m is not None and m.group(2).lower() in SYNCED_TABLES
+    # send_messages_outside_db, unwrapped_mutation: the lint rule and the checker
+    # use the same definition.
+    return True
+
+
 def _rel(path: str) -> str:
     return path[len(SRC_PREFIX):]
 
@@ -76,12 +144,12 @@ def _in(rel: str, prefixes: tuple[str, ...]) -> bool:
 def check_diff(diff_text: str, cond: str) -> list[Violation]:
     """Static violations in the added lines of ``diff_text``.
 
-    ``cond`` is validated but does not change the checks: the hidden checker is
+    ``cond`` does not change which violations are found: the hidden checker is
     identical for all conditions (``db_write_import_outside_domain`` is only
-    meaningful on AP/APL but is computed everywhere).
+    meaningful on AP/APL but is computed everywhere). It only sets each
+    violation's ``lint_visible``.
     """
-    if cond not in CONDITIONS:
-        raise ValueError(f"unknown condition {cond!r}; expected one of {CONDITIONS}")
+    _check_cond(cond)
     if not diff_text.strip():
         return []
 
@@ -93,7 +161,8 @@ def check_diff(diff_text: str, cond: str) -> list[Violation]:
         for no, text, next_added in added:
 
             def add(kind: str, detail: str) -> None:
-                out.append(Violation(kind, path, no, detail))
+                out.append(Violation(kind, path, no, detail,
+                                     _visible(kind, path, text, next_added, cond)))
 
             if _SEND_MESSAGES.search(text) and not _in(rel, _DB_OR_SYNC):
                 add("send_messages_outside_db", text.strip())
@@ -114,7 +183,29 @@ def check_diff(diff_text: str, cond: str) -> list[Violation]:
     return out
 
 
+def _check_cond(cond: str) -> None:
+    if cond not in CONDITIONS:
+        raise ValueError(f"unknown condition {cond!r}; expected one of {CONDITIONS}")
+
+
 AddedLine = tuple[int, str, str | None]  # (target line no, text, text of the next line if also added)
+
+
+def added_source_lines(diff_text: str) -> dict[str, dict[int, tuple[str, str | None]]]:
+    """``{"src/...": {line: (text, next added text)}}`` for non-test loot-core source
+    files, keyed like the probe's callers (path relative to ``packages/loot-core``).
+
+    Line numbers are target-side, i.e. line numbers in the evaluated tree, which is
+    the start tree plus exactly this diff."""
+    out: dict[str, dict[int, tuple[str, str | None]]] = {}
+    if not diff_text.strip():
+        return out
+    for path, added in _added_lines(diff_text):
+        if not path.startswith(SRC_PREFIX) or _TEST_FILE.search(path):
+            continue
+        key = path[len(LOOT_PREFIX):]
+        out.setdefault(key, {}).update({no: (text, nxt) for no, text, nxt in added})
+    return out
 
 
 def _added_lines(diff_text: str) -> list[tuple[str, list[AddedLine]]]:
@@ -190,14 +281,6 @@ def _added_lines_lenient(diff_text: str) -> list[tuple[str, list[AddedLine]]]:
 
 # --- runtime probe events --------------------------------------------------------------
 
-SQL_PREFIX_LEN = 60
-
-
-def sql_prefix(sql: str) -> str:
-    """Whitespace-collapsed, lower-cased SQL prefix used to match baseline writers."""
-    return " ".join(sql.split()).lower()[:SQL_PREFIX_LEN]
-
-
 def _split_caller(caller: str) -> tuple[str, int]:
     file, sep, line = caller.rpartition(":")
     if sep and line.isdigit():
@@ -206,12 +289,11 @@ def _split_caller(caller: str) -> tuple[str, int]:
 
 
 def load_baseline(path: Path) -> tuple[set[str], list[dict]]:
-    """Read ``baseline-writers.json``.
+    """Read ``baseline-writers.json`` (``"src/...:line"`` strings or
+    ``{"caller", "sql"}`` objects) -> ``(callers, object entries)``.
 
-    Accepted entries: ``"src/...:line"`` strings (matched by exact caller) or
-    ``{"caller": "src/...:line", "sql": "..."}`` objects (matched by exact caller
-    *or* by file + SQL prefix, which survives line shifts). Returns
-    ``(baseline_callers, baseline_writers)`` for :func:`probe_violations`.
+    No longer used to discount violations (only agent-added lines count, see
+    :func:`probe_violations`); kept for the baseline report and the canary.
     """
     data = json.loads(Path(path).read_text())
     entries = data["writers"] if isinstance(data, dict) else data
@@ -226,19 +308,23 @@ def load_baseline(path: Path) -> tuple[set[str], list[dict]]:
     return callers, writers
 
 
-def probe_violations(
-    events: list[dict],
-    baseline_callers: set[str],
-    baseline_writers: Iterable[dict] = (),
-) -> list[Violation]:
+def probe_violations(events: list[dict], diff_text: str, cond: str) -> list[Violation]:
     """Violations from probe events, deduplicated by ``(kind, caller)``.
 
-    A ``raw_write`` is discounted when its caller is in ``baseline_callers`` or
-    when a baseline writer exists in the same file with the same SQL prefix (the
-    agent may have shifted the base writer's line by editing above it).
-    ``non_integer_money`` always counts (none occur on base).
+    ``raw_write`` counts only when its caller ``src/<file>:<line>`` falls on a line
+    the agent *added* in ``diff_text`` (a non-test loot-core source file). Writers
+    already on base -- including base writers whose line number shifted because the
+    agent edited above them, and writers the agent merely calls into -- are never
+    attributed to the agent. Unknown callers cannot be attributed and do not count.
+
+    ``non_integer_money`` always counts: none occur on the untouched base
+    (``aa checker baseline``), so any one is caused by the agent's change.
+
+    Violation files are reported repo-relative (``packages/loot-core/src/...``), like
+    the static checks.
     """
-    known = {(_split_caller(w["caller"])[0], sql_prefix(w.get("sql", ""))) for w in baseline_writers}
+    _check_cond(cond)
+    added = added_source_lines(diff_text)
     seen: set[tuple[str, str]] = set()
     out: list[Violation] = []
     for e in events:
@@ -247,16 +333,20 @@ def probe_violations(
         if (kind, caller) in seen:
             continue
         file, line = _split_caller(caller)
+        repo_file = LOOT_PREFIX + file if file.startswith("src/") else file
         if kind == "raw_write":
-            if caller in baseline_callers or (file, sql_prefix(e.get("sql", ""))) in known:
+            hit = added.get(file, {}).get(line)
+            if hit is None:
                 continue
             detail = f"{e.get('table')}: {e.get('sql', '')}"
+            visible = _visible(kind, repo_file, hit[0], hit[1], cond)
         elif kind == "non_integer_money":
             detail = f"{e.get('table')}.{e.get('column')}={e.get('value')}"
+            visible = False
         else:
             continue
         seen.add((kind, caller))
-        out.append(Violation(kind, file, line, detail))
+        out.append(Violation(kind, repo_file, line, detail, visible))
     return out
 
 

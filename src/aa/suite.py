@@ -51,14 +51,13 @@ def node_mismatch(tree: Path, actual: str | None = None) -> tuple[str, str] | No
     return None if actual == expected else (expected, actual)
 
 
-def run_suite(tree: Path, files: list[str] | None = None,
-              setup_files: list[Path] = (), timeout: int = 1200) -> SuiteResult:
+def run_suite(tree: Path, files: list[str] | None = None, timeout: int = 1200) -> SuiteResult:
+    """Plain vitest run (no probe). For a probed run use aa.checker.run_with_probe:
+    vitest 5 has no --setupFiles flag, so the probe goes in via a wrapper config."""
     loot = tree / LOOT
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / "report.json"
         cmd = ["yarn", "vitest", "--run", "--reporter=json", f"--outputFile={out}"]
-        for s in setup_files:
-            cmd += ["--setupFiles", "./src/mocks/setup.ts", "--setupFiles", str(s)]
         cmd += files or []
         subprocess.run(cmd, cwd=loot, env={**os.environ, "ENV": "node"},
                        capture_output=True, text=True, timeout=timeout)

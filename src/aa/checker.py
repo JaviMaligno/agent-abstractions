@@ -1,0 +1,144 @@
+"""Runtime-probe plumbing on the host: install the probe, run vitest with it, canary.
+
+Used by `aa checker baseline` (plan Task 5, Step 2) and mirrored inside the
+evaluation container by :mod:`aa.evaluate`.
+
+Why not ``aa.suite.run_suite(setup_files=...)``: vitest 5 (Actual's version at
+base 9732a446) has no ``--setupFiles`` CLI flag, so that call exits with
+``CACError: Unknown option --setupFiles`` and produces no report. The probe is
+added instead through ``substrate/checker/vitest.aa.config.ts``, which wraps the
+package's own ``vitest.config.ts`` and appends the probe to ``setupFiles``.
+
+Canary (review finding 5): ``substrate/checker/canary.test.ts`` performs one raw
+``UPDATE categories`` and one non-integer ``transactions.amount`` write through the
+normal db code paths. :func:`run_canary` fails unless the probe reports both, with
+the canary file as caller. It guards against a probe that silently records nothing
+(e.g. ``vi.spyOn`` unable to replace an ESM export), which would make every run
+look clean. Validated on base with Node 24.18.1 / vitest 5.0.0: the first probe
+version (``applyMessages`` spy) never saw money values and leaked CRDT-internal
+writes as ``raw_write``; the current probe passes.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from aa import config
+from aa.static_check import read_probe_events
+from aa.suite import SuiteResult, parse_vitest_json
+
+CHECKER_DIR = config.ROOT / "substrate" / "checker"
+PROBE_SRC = CHECKER_DIR / "probe.setup.ts"
+CONFIG_SRC = CHECKER_DIR / "vitest.aa.config.ts"
+CANARY_SRC = CHECKER_DIR / "canary.test.ts"
+BASELINE_WRITERS = CHECKER_DIR / "baseline-writers.json"
+# Destinations relative to packages/loot-core.
+PROBE_DST = "src/mocks/aa-probe.setup.ts"
+CONFIG_DST = "vitest.aa.config.ts"
+CANARY_DST = "src/server/aa-canary.test.ts"
+
+
+def vitest_probe_cmd(report: str, files: list[str] = ()) -> list[str]:
+    """vitest argv (run from packages/loot-core) with the probe config and a JSON report."""
+    return ["yarn", "vitest", "--run", "--config", CONFIG_DST, "--reporter=json",
+            f"--outputFile={report}", *files]
+
+
+@contextmanager
+def probe_installed(loot: Path, canary: bool = False) -> Iterator[None]:
+    """Copy probe + wrapper config (and optionally the canary) into ``loot``; always remove."""
+    copies = [(PROBE_SRC, loot / PROBE_DST), (CONFIG_SRC, loot / CONFIG_DST)]
+    if canary:
+        copies.append((CANARY_SRC, loot / CANARY_DST))
+    try:
+        for src, dst in copies:
+            shutil.copy(src, dst)
+        yield
+    finally:
+        for _, dst in copies:
+            dst.unlink(missing_ok=True)
+
+
+def run_with_probe(tree: Path, files: list[str] | None = None, timeout: int = 1200,
+                   canary: bool = False) -> tuple[SuiteResult, list[dict]]:
+    """Run vitest in ``tree``'s loot-core with the probe; returns (suite result, probe events)."""
+    loot = tree / config.LOOT
+    with tempfile.TemporaryDirectory() as tmp, probe_installed(loot, canary=canary):
+        report = Path(tmp) / "report.json"
+        events_file = Path(tmp) / "probe.jsonl"
+        env = {**os.environ, "ENV": "node", "AA_PROBE_OUT": str(events_file)}
+        env.pop("AA_PROBE_SETUP", None)
+        subprocess.run(vitest_probe_cmd(str(report), files or []), cwd=loot, env=env,
+                       capture_output=True, text=True, timeout=timeout)
+        events = read_probe_events(events_file)
+        if not report.exists():
+            return SuiteResult(failed={"<suite>::<no report>"}), events
+        return parse_vitest_json(json.loads(report.read_text()), root=str(loot)), events
+
+
+# --------------------------------------------------------------------------- canary
+
+CANARY_CALLER_FILE = CANARY_DST
+
+
+@dataclass
+class CanaryResult:
+    problems: list[str]
+    events: list[dict] = field(default_factory=list)
+    suite: SuiteResult | None = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def canary_problems(events: list[dict], suite: SuiteResult | None = None) -> list[str]:
+    """Why the canary run does not prove the probe works (empty list = it works)."""
+    problems: list[str] = []
+    if suite is not None:
+        mine = [t for t in suite.passed | suite.failed | suite.skipped
+                if t.startswith(CANARY_DST + "::")]
+        if not mine:
+            problems.append(f"canary tests did not run (no {CANARY_DST} in the vitest report)")
+        failed = sorted(t for t in suite.failed if t.startswith(CANARY_DST + "::")
+                        or t.startswith("<suite>::"))
+        if failed:
+            problems.append(f"canary tests failed: {failed}")
+
+    def from_canary(e: dict) -> bool:
+        return str(e.get("caller", "")).startswith(CANARY_CALLER_FILE + ":")
+
+    if not any(e.get("kind") == "raw_write" and e.get("table") == "categories" and from_canary(e)
+               for e in events):
+        problems.append("probe recorded no raw_write on categories from the canary "
+                        "(runQuery spy not active, or caller attribution broken)")
+    if not any(e.get("kind") == "non_integer_money" and e.get("table") == "transactions"
+               and e.get("column") == "amount" and from_canary(e) for e in events):
+        problems.append("probe recorded no non_integer_money on transactions.amount from the "
+                        "canary (sendMessages spy not active, or caller attribution broken)")
+    return problems
+
+
+Runner = Callable[..., tuple[SuiteResult, list[dict]]]
+
+
+def run_canary(tree: Path, timeout: int = 600, runner: Runner = run_with_probe) -> CanaryResult:
+    """Run only the canary test with the probe on ``tree``. Call before (and refuse to
+    write) ``baseline-writers.json`` if it fails."""
+    suite, events = runner(tree, files=[CANARY_DST], timeout=timeout, canary=True)
+    return CanaryResult(canary_problems(events, suite), events, suite)
+
+
+def baseline_entries(events: list[dict]) -> list[dict]:
+    """Sorted unique ``{"caller", "sql"}`` raw writers from base probe events,
+    excluding the canary's own writes."""
+    pairs = {(e["caller"], e.get("sql", "")) for e in events
+             if e.get("kind") == "raw_write" and not str(e.get("caller", "")).startswith(CANARY_CALLER_FILE)}
+    return [{"caller": c, "sql": q} for c, q in sorted(pairs)]

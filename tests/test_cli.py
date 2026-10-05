@@ -19,6 +19,10 @@ def test_parser_rejects_unknown_condition():
 
 @pytest.mark.parametrize("argv,func", [
     (["checker", "baseline"], "_cmd_checker_baseline"),
+    (["checker", "canary", "--conds", "A"], "_cmd_checker_canary"),
+    (["image", "build-cli"], "_cmd_image_build_cli"),
+    (["evaluate", "--all", "--workers", "3"], "_cmd_evaluate"),
+    (["evaluate", "runs/x"], "_cmd_evaluate"),
     (["tasks", "preview"], "_cmd_tasks_preview"),
     (["tasks", "mine", "--since", "2024-01-01"], "_cmd_tasks_mine"),
     (["tasks", "materialise", "--sha", "abc"], "_cmd_tasks_materialise"),
