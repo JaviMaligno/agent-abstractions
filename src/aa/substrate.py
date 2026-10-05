@@ -22,12 +22,21 @@ def fetch_base() -> Path:
     return base
 
 
+# Repo-provided agent configuration (skills, settings, hooks) is removed from
+# every variant so neither agent gets tool-specific help the other lacks.
+# AGENTS.md and CLAUDE.md stay: identical across conditions and agents.
+AGENT_CONFIG_DIRS = (".claude", ".codex", ".agents", ".cursor")
+
+
 def fresh_repo(src: Path, dst: Path) -> Path:
-    """Copy a tree without history and commit it once (the agent can't mine git log)."""
+    """Copy a tree without history and commit it once (the agent can't mine git log).
+
+    Drops `.git`, `node_modules` and the agent config dirs (AGENT_CONFIG_DIRS).
+    """
     if dst.exists():
         shutil.rmtree(dst)
     shutil.copytree(src, dst, symlinks=True,
-                    ignore=shutil.ignore_patterns(".git", "node_modules"))
+                    ignore=shutil.ignore_patterns(".git", "node_modules", *AGENT_CONFIG_DIRS))
     _git(dst, "init", "-q", "-b", "main")
     _git(dst, "add", "-A")
     _git(dst, "-c", "user.name=aa", "-c", "user.email=aa@local", "commit", "-qm", "base")

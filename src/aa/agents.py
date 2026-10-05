@@ -56,6 +56,15 @@ def classify_infra(text: str) -> bool:
     return bool(text) and _INFRA_RE.search(text) is not None
 
 
+def _infra_http(status: Any) -> bool:
+    """HTTP statuses that mean quota/auth/overload rather than an agent failure."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return False
+    return code in (401, 403, 429, 529) or 500 <= code < 600
+
+
 def _events(lines: Iterable[str]) -> list[dict[str, Any]]:
     out = []
     for ln in lines:
@@ -92,11 +101,17 @@ def _claude_usage_fields(u: dict[str, Any]) -> tuple[int, int, int]:
 def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     """Parse `claude -p --output-format stream-json --verbose` stdout.
 
-    Events: `system` (init), `assistant` (message with content blocks + usage),
-    `user` (tool results), and a final `result` with `subtype`, `is_error`,
-    `num_turns`, `result` text and aggregate `usage`. One API message can be
-    streamed as several `assistant` events sharing `message.id` and repeating
-    its usage, so per-message usage is de-duplicated by id.
+    Events (checked against the real stream in tests/fixtures/claude-stream-ok.jsonl,
+    Claude Code 2.1.289): `system` (subtype init), `assistant` (message with
+    `id`, `model`, content blocks and per-message `usage`), `user` (tool
+    results), `rate_limit_event` (`rate_limit_info.status`: allowed /
+    allowed_warning / rejected), and a final `result` with `subtype`,
+    `is_error`, `num_turns`, `result` text, `api_error_status` and aggregate
+    `usage` {input_tokens, cache_creation_input_tokens, cache_read_input_tokens,
+    output_tokens}. The per-message `output_tokens` in `assistant` events are
+    streaming snapshots (lower than the final count), so the `result` usage is
+    authoritative; the per-message sum (de-duplicated by message id) is only a
+    fallback for streams cut before `result`.
     """
     evs = _events(lines)
     per_msg: dict[str, tuple[int, int, int]] = {}
@@ -105,8 +120,13 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     last_assistant_text = ""
     last_assistant_synthetic = False
     result: dict[str, Any] | None = None
+    rate_rejected = False
     for i, ev in enumerate(evs):
         t = ev.get("type")
+        if t == "rate_limit_event":
+            info = ev.get("rate_limit_info") or {}
+            rate_rejected |= str(info.get("status", "")).lower() == "rejected"
+            continue
         if t == "assistant":
             msg = ev.get("message") or {}
             mid = msg.get("id") or f"_anon{i}"
@@ -151,6 +171,9 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     text = str(result.get("result") or "") + " " + " ".join(
         str(e) for e in (result.get("errors") or []))
     if classify_infra(text) and (result.get("is_error") or len(text) <= _SHORT_NOTICE):
+        return usage, "infra"
+    api_status = result.get("api_error_status")
+    if result.get("is_error") and (rate_rejected or _infra_http(api_status)):
         return usage, "infra"
     if result.get("subtype") == "error_max_turns":
         return usage, "timeout"
@@ -240,3 +263,43 @@ def parse_stream(agent: str, lines: Iterable[str]) -> tuple[Usage, Outcome]:
     if agent == "codex":
         return parse_codex_stream(lines)
     raise ValueError(f"unknown agent {agent!r}")
+
+
+# --------------------------------------------------------------------------- contamination
+
+# The containers have network access (the agents need their APIs). An agent that
+# fetches upstream Actual (the real commit is public) is flagged, not blocked.
+_CONTAMINATION_RE = re.compile(
+    r"github\.com/actualbudget|git\s+clone|raw\.githubusercontent|api\.github\.com",
+    re.IGNORECASE)
+
+
+def _agent_actions(agent: str, evs: list[dict[str, Any]]) -> Iterable[str]:
+    """Text of what the agent *did* (tool inputs, commands, searches).
+
+    Tool results are skipped on purpose: the repository itself mentions
+    github.com/actualbudget (README, package.json), so reading a file must not
+    count as contamination.
+    """
+    for ev in evs:
+        if agent == "claude" and ev.get("type") == "assistant":
+            for b in (ev.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
+                    yield json.dumps(b.get("input"), ensure_ascii=False)
+        elif agent == "codex" and ev.get("type") in ("item.started", "item.completed"):
+            item = ev.get("item") or {}
+            if item.get("type") in _CODEX_TOOL_ITEMS and item.get("type") != "file_change":
+                for k in ("command", "query", "arguments", "input", "action"):
+                    if item.get(k) is not None:
+                        v = item[k]
+                        yield v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+
+def detect_contamination(agent: str, lines: Iterable[str]) -> list[str]:
+    """Distinct upstream-access markers found in the agent's own actions
+    (github.com/actualbudget, git clone, raw.githubusercontent, api.github.com).
+    A non-empty list sets `contamination_flag` on the run."""
+    hits: set[str] = set()
+    for text in _agent_actions(agent, _events(lines)):
+        hits.update(m.group(0).lower() for m in _CONTAMINATION_RE.finditer(text))
+    return sorted(hits)

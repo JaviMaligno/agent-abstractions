@@ -67,3 +67,20 @@ def test_apply_patches_noop_without_patches(tmp_path):
     dst = substrate.fresh_repo(src, tmp_path / "dst")
     substrate.apply_patches(dst, ())
     assert _git(dst, "rev-list", "--count", "HEAD").strip() == "1"
+
+
+def test_fresh_repo_strips_agent_config_keeps_agents_md(tmp_path):
+    src = _make_src(tmp_path)
+    for d in substrate.AGENT_CONFIG_DIRS:
+        (src / d / "skills").mkdir(parents=True)
+        (src / d / "skills" / "SKILL.md").write_text("x\n")
+    (src / "AGENTS.md").write_text("agents\n")
+    (src / "CLAUDE.md").write_text("claude\n")
+    dst = substrate.fresh_repo(src, tmp_path / "dst")
+    for d in (".claude", ".codex", ".agents", ".cursor"):
+        assert not (dst / d).exists()
+    assert (dst / "AGENTS.md").read_text() == "agents\n"
+    assert (dst / "CLAUDE.md").read_text() == "claude\n"
+    tracked = _git(dst, "ls-files").split()
+    assert "AGENTS.md" in tracked and not any(t.startswith((".claude", ".codex", ".agents", ".cursor"))
+                                              for t in tracked)

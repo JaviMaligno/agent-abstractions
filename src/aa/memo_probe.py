@@ -6,7 +6,8 @@ lines >= MEMORISED_THRESHOLD for either agent), the task is marked
 ``memorised`` in ``tasks/_ledger.json`` and must not be selected.
 
 The probe consumes subscription quota only (Claude Code token / Codex ChatGPT
-login); it never goes through an API gateway.
+login); it never goes through an API gateway. Calls run in the repository-free
+`aa-cli` image (build it with aa.runner.build_cli_image).
 """
 from __future__ import annotations
 
@@ -111,27 +112,64 @@ def reference_diff(task: Any, repo: Path | None = None) -> str:
 
 # --------------------------------------------------------------------------- agent calls
 
-def _base_env(home: Path) -> dict[str, str]:
-    # Isolated: nothing from the user's ~/.claude or ~/.codex, only PATH + a throwaway HOME.
-    return {"PATH": os.environ.get("PATH", ""), "HOME": str(home), "LANG": "C.UTF-8"}
+# Probe calls run inside the `aa-cli` image (Node + agent CLIs, built from the
+# `cli` stage of substrate/docker/Dockerfile): no Actual checkout exists in it,
+# so neither agent can read the repository (the host has work/actual-base).
+PROBE_IMAGE = "aa-cli"
+
+
+def probe_docker_argv(agent: str, out_dir: Path, auth_dir: Path | None = None) -> list[str]:
+    """`docker run -i` argv for one probe call; the prompt is piped to stdin and the
+    model's answer lands in /out. Empty workdir, isolated agent config."""
+    argv = ["docker", "run", "--rm", "-i", "-v", f"{out_dir}:/out", "-w", "/tmp/empty"]
+    model = config.MODELS[agent]
+    if agent == "claude":
+        argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
+        script = ('mkdir -p /tmp/cc /tmp/empty && cd /tmp/empty && P="$(cat)" && '
+                  f'claude -p "$P" --model {model} --output-format json < /dev/null '
+                  "> /out/stdout.txt 2> /out/stderr.txt")
+    elif agent == "codex":
+        if auth_dir is None:
+            raise ValueError("codex needs auth_dir")
+        argv += ["-v", f"{auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
+        script = ("mkdir -p /tmp/codexhome /tmp/empty && cp /codex-auth/auth.json /tmp/codexhome/ "
+                  '&& cd /tmp/empty && P="$(cat)" && '
+                  f'codex exec --model {model} --skip-git-repo-check -o /out/last.txt "$P" '
+                  "< /dev/null > /out/stdout.txt 2> /out/stderr.txt")
+    else:
+        raise ValueError(f"unknown agent {agent!r}")
+    return argv + [PROBE_IMAGE, "bash", "-c", script]
+
+
+def _run_probe_container(agent: str, prompt: str, tmp: Path,
+                         env_extra: dict[str, str] | None = None) -> tuple[int, Path]:
+    out = tmp / "out"
+    out.mkdir()
+    auth = None
+    if agent == "codex":
+        auth = tmp / "auth"
+        auth.mkdir()
+        shutil.copy2(CODEX_AUTH_FILE, auth / "auth.json")
+    env = os.environ.copy() | (env_extra or {})
+    proc = subprocess.run(probe_docker_argv(agent, out, auth), input=prompt, env=env,
+                          capture_output=True, text=True, timeout=CALL_TIMEOUT_S)
+    return proc.returncode, out
+
+
+def _read(p: Path) -> str:
+    return p.read_text(errors="replace") if p.exists() else ""
 
 
 def call_claude(prompt: str, raw_path: Path) -> str:
     token = CLAUDE_TOKEN_FILE.read_text().strip()
     with tempfile.TemporaryDirectory(prefix="aa-memo-cc-") as tmp:
-        tmp_p = Path(tmp)
-        cfg, cwd = tmp_p / "cc", tmp_p / "cwd"
-        cfg.mkdir()
-        cwd.mkdir()
-        env = _base_env(tmp_p) | {"CLAUDE_CONFIG_DIR": str(cfg), "CLAUDE_CODE_OAUTH_TOKEN": token}
-        proc = subprocess.run(
-            ["claude", "-p", prompt, "--model", config.MODELS["claude"], "--output-format", "json"],
-            cwd=cwd, env=env, capture_output=True, text=True, timeout=CALL_TIMEOUT_S,
-        )
-    raw_path.write_text(proc.stdout + (f"\n--- stderr ---\n{proc.stderr}" if proc.stderr else ""))
-    if proc.returncode != 0:
-        raise RuntimeError(f"claude exit {proc.returncode}: {proc.stderr[-500:]}")
-    data = json.loads(proc.stdout)
+        rc, out = _run_probe_container("claude", prompt, Path(tmp),
+                                       {"CLAUDE_CODE_OAUTH_TOKEN": token})
+        stdout, stderr = _read(out / "stdout.txt"), _read(out / "stderr.txt")
+    raw_path.write_text(stdout + (f"\n--- stderr ---\n{stderr}" if stderr else ""))
+    if rc != 0:
+        raise RuntimeError(f"claude exit {rc}: {stderr[-500:]}")
+    data = json.loads(stdout)
     if data.get("is_error"):
         raise RuntimeError(f"claude error: {str(data.get('result'))[:500]}")
     return data.get("result", "")
@@ -139,22 +177,12 @@ def call_claude(prompt: str, raw_path: Path) -> str:
 
 def call_codex(prompt: str, raw_path: Path) -> str:
     with tempfile.TemporaryDirectory(prefix="aa-memo-codex-") as tmp:
-        tmp_p = Path(tmp)
-        home, cwd = tmp_p / "codexhome", tmp_p / "cwd"
-        home.mkdir()
-        cwd.mkdir()
-        shutil.copy2(CODEX_AUTH_FILE, home / "auth.json")
-        last = tmp_p / "last.txt"
-        env = _base_env(tmp_p) | {"CODEX_HOME": str(home)}
-        proc = subprocess.run(
-            ["codex", "exec", "--model", config.MODELS["codex"], "--skip-git-repo-check",
-             "-o", str(last), prompt],
-            cwd=cwd, env=env, capture_output=True, text=True, timeout=CALL_TIMEOUT_S,
-        )
-        text = last.read_text() if last.exists() else ""
-    raw_path.write_text(text + f"\n--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}")
-    if proc.returncode != 0 or not text:
-        raise RuntimeError(f"codex exit {proc.returncode}: {proc.stderr[-500:]}")
+        rc, out = _run_probe_container("codex", prompt, Path(tmp))
+        text = _read(out / "last.txt")
+        stdout, stderr = _read(out / "stdout.txt"), _read(out / "stderr.txt")
+    raw_path.write_text(text + f"\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
+    if rc != 0 or not text:
+        raise RuntimeError(f"codex exit {rc}: {stderr[-500:]}")
     return text
 
 

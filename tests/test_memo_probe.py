@@ -127,3 +127,19 @@ def test_mark_memorised_missing_ledger_creates_it(tmp_path):
     p = tmp_path / "_ledger.json"
     mark_memorised(p, {"t1": False})
     assert json.loads(p.read_text()) == {"t1": {"memorised": False}}
+
+
+def test_probe_runs_in_repo_free_container(tmp_path):
+    from aa import memo_probe
+    a = memo_probe.probe_docker_argv("claude", tmp_path / "out")
+    s = " ".join(a)
+    assert a[:4] == ["docker", "run", "--rm", "-i"] and memo_probe.PROBE_IMAGE in a
+    assert "/work/actual" not in s and "actual-base" not in s
+    mounts = [a[i + 1] for i, x in enumerate(a) if x == "-v"]
+    assert mounts == [f"{tmp_path / 'out'}:/out"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" in a and "CLAUDE_CONFIG_DIR=/tmp/cc" in a
+    assert "cd /tmp/empty" in a[-1] and "--output-format json" in a[-1]
+    c = memo_probe.probe_docker_argv("codex", tmp_path / "out", tmp_path / "auth")
+    assert [c[i + 1] for i, x in enumerate(c) if x == "-v"] == [
+        f"{tmp_path / 'out'}:/out", f"{tmp_path / 'auth'}:/codex-auth:ro"]
+    assert "--skip-git-repo-check" in c[-1] and "cd /tmp/empty" in c[-1]

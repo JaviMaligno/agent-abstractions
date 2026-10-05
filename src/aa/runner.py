@@ -3,8 +3,20 @@
 Layout of a run dir: runs/<agent>/<cond>/<task>/<pass>/ with
   transcript.jsonl  raw agent stdout (stream-json / codex --json)
   stderr.log        agent stderr
+  setup_ok          written by the container once the start tree is ready
   diff.patch        `git diff --cached HEAD` after the agent stopped
   agent.json        {status, usage, wall_s, started_at, image_digest, cli_version, ...}
+
+Statuses: ok / timeout (final, evaluated), setup_error (the task's revert patch
+did not apply in the container: final, never retried), infra (quota, crash:
+re-queued with backoff), infra_exhausted (infra MAX_INFRA_ATTEMPTS times in one
+`aa run`; a later `aa run` retries it), harness_error (bug on the host side,
+e.g. a missing task file; retried on the next `aa run`).
+
+Leak prevention: the container receives the revert patch on stdin (never on
+disk) and only `prompt.txt` is mounted. After applying the patch the variant's
+git history (base + variant commits, which contain the A+/lint patches) is
+deleted and the start tree is committed into a fresh repository.
 """
 from __future__ import annotations
 
@@ -22,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from aa import config
-from aa.agents import Outcome, Usage, parse_stream
+from aa.agents import Outcome, Usage, detect_contamination, parse_stream
 
 DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
 PROMPT_TEMPLATE = Path(__file__).with_name("prompt.md")
@@ -34,7 +46,10 @@ MEMORY = "6g"
 SCHEDULE_SEED = 20261005
 BACKOFF_START_S = 60
 BACKOFF_CAP_S = 30 * 60
-TERMINAL = ("ok", "timeout")
+TERMINAL = ("ok", "timeout", "setup_error")
+MAX_INFRA_ATTEMPTS = 8
+CLI_IMAGE = "aa-cli"
+SETUP_EXIT = 3  # container exit code when the start tree cannot be prepared
 
 
 def image_tag(cond: str) -> str:
@@ -60,6 +75,18 @@ def build_image(cond: str, variant: Path | None = None) -> str:
     return image_tag(cond)
 
 
+def build_cli_image() -> str:
+    """docker build the `cli` stage only (Node + agent CLIs, no repository) as aa-cli.
+
+    Used by the memorisation probe, which must not see any Actual tree.
+    """
+    config.WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=config.WORK, prefix="imgctx-cli-") as ctx:
+        shutil.copy(DOCKERFILE, Path(ctx) / "Dockerfile")
+        subprocess.run(["docker", "build", "--target", "cli", "-t", CLI_IMAGE, ctx], check=True)
+    return CLI_IMAGE
+
+
 def image_digest(tag: str) -> str | None:
     r = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
                        capture_output=True, text=True)
@@ -80,7 +107,8 @@ def agent_command(agent: str) -> str:
     if agent == "claude":
         return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
                 f"--output-format stream-json --verbose --permission-mode bypassPermissions "
-                f"--max-turns {config.TURN_LIMIT} > /out/transcript.jsonl 2> /out/stderr.log")
+                f"--max-turns {config.TURN_LIMIT} < /dev/null "
+                f"> /out/transcript.jsonl 2> /out/stderr.log")
     if agent == "codex":
         return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
                 f'--skip-git-repo-check "$(cat /task/prompt.txt)" < /dev/null '
@@ -89,23 +117,36 @@ def agent_command(agent: str) -> str:
 
 
 def container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S) -> str:
-    """Apply the task revert, run the agent under `timeout`, always dump the diff.
+    """Build the start tree from the revert patch on stdin, run the agent under
+    `timeout`, always dump the diff.
 
-    The agent's exit code is written to /out/exit_code (124 = wall-clock timeout).
+    - The revert patch arrives on stdin (`docker run -i`); nothing on disk holds it.
+    - The image's .git (variant history: base + A+/lint patches) is replaced by a
+      fresh repository whose only commit is the start tree.
+    - /out/setup_ok marks a ready start tree; on failure the script exits
+      SETUP_EXIT and the runner records `setup_error` (final, not retried).
+    - The agent's exit code goes to /out/exit_code (124 = wall-clock timeout).
     """
-    setup = ""
+    auth = ""
     if agent == "claude":
-        setup = "mkdir -p /tmp/cc && "
+        auth = "mkdir -p /tmp/cc"
     elif agent == "codex":
         # CODEX_HOME must be writable (sessions/logs); seed it with auth.json only.
-        setup = "mkdir -p /tmp/codexhome && cp /codex-auth/auth.json /tmp/codexhome/auth.json && "
-    return (
-        "set -u; cd /work/actual && "
-        "git apply /task/revert.patch && git add -A && git commit -qm start && "
-        f"{setup}timeout {wall_limit_s} bash -c '{_sq(agent_command(agent))}'; "
-        "echo $? > /out/exit_code; "
-        "git add -A && git diff --cached HEAD > /out/diff.patch"
-    )
+        auth = "mkdir -p /tmp/codexhome && cp /codex-auth/auth.json /tmp/codexhome/auth.json"
+    else:
+        raise ValueError(f"unknown agent {agent!r}")
+    return "\n".join([
+        "set -u",
+        f"cd /work/actual || exit {SETUP_EXIT}",
+        f"git apply --whitespace=nowarn - || {{ echo 'aa: revert patch does not apply' >&2; exit {SETUP_EXIT}; }}",
+        "rm -rf .git && git init -q -b main && git add -A && git commit -qm start "
+        f"|| {{ echo 'aa: start commit failed' >&2; exit {SETUP_EXIT}; }}",
+        "touch /out/setup_ok",
+        auth,
+        f"timeout {wall_limit_s} bash -c '{_sq(agent_command(agent))}' < /dev/null",
+        "echo $? > /out/exit_code",
+        "git add -A && git diff --cached HEAD > /out/diff.patch",
+    ])
 
 
 def _sq(s: str) -> str:
@@ -113,12 +154,16 @@ def _sq(s: str) -> str:
     return s.replace("'", "'\"'\"'")
 
 
-def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, task_dir: Path,
+def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, prompt_file: Path,
                 out_dir: Path, codex_auth_dir: Path | None = None,
                 wall_limit_s: int = config.WALL_LIMIT_S) -> list[str]:
+    """`docker run -i` argv; the caller pipes the revert patch to stdin.
+
+    Only the prompt file is mounted (read-only) besides /out and Codex auth.
+    """
     name = f"aa-{agent}-{cond}-{task_id}-{pass_idx}"
-    argv = ["docker", "run", "--rm", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
-            "-v", f"{task_dir}:/task:ro", "-v", f"{out_dir}:/out"]
+    argv = ["docker", "run", "--rm", "-i", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
+            "-v", f"{prompt_file}:/task/prompt.txt:ro", "-v", f"{out_dir}:/out"]
     if agent == "claude":
         # Credentials only: empty config dir, token through the environment
         # (value inherited from the host process env, never on the argv).
@@ -138,7 +183,7 @@ def run_dir(agent: str, cond: str, task_id: str, pass_idx: int) -> Path:
 
 
 def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage) -> str:
-    """Final run status from the parsed stream plus the container's exit code."""
+    """Final run status from the parsed stream plus the agent's exit code."""
     # A wall-clock kill truncates the stream (the parser then says infra), so
     # exit 124 takes precedence.
     if exit_code == 124:
@@ -154,25 +199,55 @@ def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage) -> st
     return "ok"
 
 
-def _prepare_task_dir(task_id: str, dst: Path) -> None:
-    src = config.TASKS / task_id
-    dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy(src / "revert.patch", dst / "revert.patch")
-    (dst / "prompt.txt").write_text(render_prompt((src / "statement.md").read_text()))
+def classify_setup(setup_ok: bool, docker_rc: int | None) -> str | None:
+    """`setup_error` when the container ran but could not build the start tree;
+    `infra` when the container never got that far for host reasons (docker run
+    error 125-127, host timeout); None when setup succeeded."""
+    if setup_ok:
+        return None
+    if docker_rc is None or docker_rc in (125, 126, 127):
+        return "infra"
+    return "setup_error"
+
+
+def task_inputs(task_id: str, cond: str, tasks_root: Path | None = None) -> tuple[str, bytes]:
+    """(prompt text, revert patch bytes) for one task and condition, from task.json."""
+    src = (tasks_root or config.TASKS) / task_id
+    meta = json.loads((src / "task.json").read_text())
+    patch_name = meta["per_condition"][cond]["revert_patch"]
+    statement = src / (meta.get("statement_path") or "statement.md")
+    return render_prompt(statement.read_text()), (src / patch_name).read_bytes()
+
+
+def _write_agent_json(out: Path, record: dict) -> None:
+    (out / "agent.json").write_text(json.dumps(record, indent=2) + "\n")
 
 
 def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
-            wall_limit_s: int = config.WALL_LIMIT_S) -> Path:
+            wall_limit_s: int = config.WALL_LIMIT_S, tasks_root: Path | None = None) -> Path:
     """Run the agent once; returns the run dir (always contains agent.json)."""
     out = run_dir(agent, cond, task_id, pass_idx)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
+    base = {"agent": agent, "cond": cond, "task": task_id, "pass": pass_idx,
+            "model": config.MODELS.get(agent), "cli_version": CLI_VERSIONS.get(agent)}
+    try:
+        return _run_one(agent, cond, task_id, pass_idx, wall_limit_s, tasks_root, out, base)
+    except Exception as e:  # noqa: BLE001 - recorded so the run is never silently lost
+        _write_agent_json(out, base | {"status": "harness_error",
+                                       "error": f"{type(e).__name__}: {e}"})
+        return out
+
+
+def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: int,
+             tasks_root: Path | None, out: Path, base: dict) -> Path:
+    prompt, patch = task_inputs(task_id, cond, tasks_root)
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="aa-task-") as tmp:
         tmp = Path(tmp)
-        task_dir = tmp / "task"
-        _prepare_task_dir(task_id, task_dir)
+        prompt_file = tmp / "prompt.txt"
+        prompt_file.write_text(prompt)
         auth_dir = None
         if agent == "claude":
             env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_TOKEN_FILE.read_text().strip()
@@ -180,14 +255,15 @@ def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
             auth_dir = tmp / "codex-auth"
             auth_dir.mkdir()
             shutil.copy(CODEX_AUTH, auth_dir / "auth.json")
-        argv = docker_argv(agent, cond, task_id, pass_idx, task_dir, out, auth_dir, wall_limit_s)
+        argv = docker_argv(agent, cond, task_id, pass_idx, prompt_file, out, auth_dir, wall_limit_s)
         started = datetime.now(timezone.utc)
         t0 = time.monotonic()
         # Grace on top of the in-container `timeout` for setup and diff dump.
         try:
-            proc = subprocess.run(argv, env=env, capture_output=True, text=True,
+            proc = subprocess.run(argv, env=env, input=patch, capture_output=True,
                                   timeout=wall_limit_s + 300)
-            docker_rc, docker_err = proc.returncode, proc.stderr[-4000:]
+            docker_rc = proc.returncode
+            docker_err = proc.stderr.decode("utf-8", "replace")[-4000:]
         except subprocess.TimeoutExpired:
             subprocess.run(["docker", "rm", "-f", argv[argv.index("--name") + 1]],
                            capture_output=True)
@@ -196,17 +272,19 @@ def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
     exit_file = out / "exit_code"
     exit_code = int(exit_file.read_text().strip()) if exit_file.exists() else None
     transcript = out / "transcript.jsonl"
-    lines = transcript.read_text().splitlines() if transcript.exists() else []
+    lines = transcript.read_text(errors="replace").splitlines() if transcript.exists() else []
     usage, outcome = parse_stream(agent, lines)
-    status = classify_status(outcome, exit_code, usage)
-    (out / "agent.json").write_text(json.dumps({
-        "agent": agent, "cond": cond, "task": task_id, "pass": pass_idx,
+    status = classify_setup((out / "setup_ok").exists(), docker_rc) \
+        or classify_status(outcome, exit_code, usage)
+    hits = detect_contamination(agent, lines)
+    _write_agent_json(out, base | {
         "status": status, "outcome": outcome, "exit_code": exit_code,
-        "docker_rc": docker_rc, "docker_stderr": docker_err if status == "infra" else "",
+        "docker_rc": docker_rc,
+        "docker_stderr": docker_err if status in ("infra", "setup_error") else "",
         "usage": asdict(usage), "wall_s": wall_s, "started_at": started.isoformat(),
-        "image_digest": image_digest(image_tag(cond)), "cli_version": CLI_VERSIONS[agent],
-        "model": config.MODELS[agent],
-    }, indent=2) + "\n")
+        "image_digest": image_digest(image_tag(cond)),
+        "contamination_flag": bool(hits), "contamination_hits": hits,
+    })
     return out
 
 
@@ -263,7 +341,7 @@ class Scheduler:
     sleep: Callable[[float], None] = time.sleep
     status_of: Callable[[Job], str | None] = field(
         default=lambda j: read_status(run_dir(j.agent, j.cond, j.task, j.pass_idx)))
-    max_infra_attempts: int | None = None
+    max_infra_attempts: int | None = MAX_INFRA_ATTEMPTS
     log: Callable[[str], None] = print
 
     def execute(self) -> dict[Job, str]:
@@ -283,7 +361,13 @@ class Scheduler:
                     wait = pause_until[0] - time.monotonic()
                 if wait > 0:
                     self.sleep(wait)
-                path = self.run(job)
+                try:
+                    path = self.run(job)
+                except Exception as e:  # noqa: BLE001 - a dead worker would stall the queue
+                    with lock:
+                        results[job] = "harness_error"
+                        self.log(f"{job}: harness_error: {type(e).__name__}: {e}")
+                    continue
                 status = read_status(path) if isinstance(path, Path) else None
                 status = status or "infra"
                 with lock:
@@ -291,8 +375,10 @@ class Scheduler:
                         n = attempts.get(job, 0)
                         attempts[job] = n + 1
                         if self.max_infra_attempts is not None and n + 1 >= self.max_infra_attempts:
-                            results[job] = status
-                            self.log(f"{job}: infra, giving up after {n + 1} attempts")
+                            results[job] = "infra_exhausted"
+                            if isinstance(path, Path):
+                                _mark_exhausted(path)
+                            self.log(f"{job}: infra_exhausted after {n + 1} attempts")
                             continue
                         delay = backoff_s(n)
                         pause_until[0] = max(pause_until[0], time.monotonic() + delay)
@@ -310,10 +396,21 @@ class Scheduler:
         return results
 
 
+def _mark_exhausted(path: Path) -> None:
+    f = path / "agent.json"
+    try:
+        rec = json.loads(f.read_text())
+    except (OSError, json.JSONDecodeError):
+        return
+    rec["status"] = "infra_exhausted"
+    f.write_text(json.dumps(rec, indent=2) + "\n")
+
+
 def run_all(agent: str, conds: Iterable[str], tasks: Iterable[str] | str, passes: int,
             workers: int = config.CONCURRENCY) -> dict[Job, str]:
-    """Entry point for `aa run`. tasks='all' -> every tasks/<id>/task.json."""
+    """Entry point for `aa run`. tasks='all' -> the selected tasks only."""
     if tasks == "all":
-        tasks = sorted(p.parent.name for p in config.TASKS.glob("*/task.json"))
+        from aa.tasks import load_tasks
+        tasks = [t.id for t in load_tasks(selected_only=True)]
     q = build_queue(agent, conds, tasks, passes)
     return Scheduler(q, workers=workers).execute()

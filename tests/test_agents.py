@@ -16,10 +16,33 @@ def _lines(name: str) -> list[str]:
 
 # --------------------------------------------------------------------------- plan tests
 
-@pytest.mark.skip(reason="needs real fixture after setup-token")
 def test_claude_ok_has_usage():
     usage, outcome = parse_claude_stream(_lines("claude-stream-ok.jsonl"))
     assert outcome == "ok" and usage.input_tokens > 0 and usage.turns >= 1
+
+
+def test_claude_ok_usage_from_real_fixture():
+    # Recorded 2026-10-05 in aa-actual:A (Claude Code 2.1.289, claude-sonnet-5-5):
+    # one Bash tool call, then the answer. The `result` usage is authoritative
+    # (input 4 + cache creation 14200 + cache read 34751; output 144, while the
+    # assistant events only carry streaming snapshots summing to 59). The stream
+    # also contains a rate_limit_event with status allowed_warning: not infra.
+    usage, outcome = parse_claude_stream(_lines("claude-stream-ok.jsonl"))
+    assert outcome == "ok"
+    assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (48955, 34751, 144)
+    assert usage.turns == 2 and usage.tool_calls == 1
+
+
+def test_claude_rejected_rate_limit_or_api_status_is_infra():
+    base = {"type": "result", "subtype": "error_during_execution", "is_error": True,
+            "num_turns": 1, "result": "API Error"}
+    rl = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}
+    assert parse_claude_stream(_cl(rl, base))[1] == "infra"
+    assert parse_claude_stream(_cl(base | {"subtype": "success", "api_error_status": 529}))[1] == "infra"
+    ok = {"type": "result", "subtype": "success", "is_error": False, "num_turns": 1,
+          "result": "done", "api_error_status": None}
+    assert parse_claude_stream(_cl({"type": "rate_limit_event",
+                                    "rate_limit_info": {"status": "allowed_warning"}}, ok))[1] == "ok"
 
 
 def test_claude_usage_limit_is_infra_even_with_exit_0():
@@ -155,25 +178,146 @@ def test_prompt_is_identical_template(tmp_path):
 
 
 def test_docker_argv_isolation(tmp_path):
-    a = runner.docker_argv("claude", "AP", "t01", 2, tmp_path / "task", tmp_path / "out")
+    a = runner.docker_argv("claude", "AP", "t01", 2, tmp_path / "prompt.txt", tmp_path / "out")
     s = " ".join(a)
     assert "aa-actual:AP" in a and "--name" in a and "aa-claude-AP-t01-2" in a
+    assert "-i" in a  # revert patch arrives on stdin
     assert "CLAUDE_CONFIG_DIR=/tmp/cc" in a and "CLAUDE_CODE_OAUTH_TOKEN" in a
-    assert ".claude" not in s and ":/task:ro" in s
+    assert ".claude" not in s
+    # Only the prompt is mounted: nothing else of the task dir is visible.
+    mounts = [a[i + 1] for i, x in enumerate(a) if x == "-v"]
+    assert mounts == [f"{tmp_path / 'prompt.txt'}:/task/prompt.txt:ro", f"{tmp_path / 'out'}:/out"]
+    assert "revert" not in s.replace("revert patch", "")
     assert "--permission-mode bypassPermissions" in a[-1] and "--max-turns 60" in a[-1]
-    c = runner.docker_argv("codex", "A", "t01", 0, tmp_path / "task", tmp_path / "out",
+    c = runner.docker_argv("codex", "A", "t01", 0, tmp_path / "prompt.txt", tmp_path / "out",
                            codex_auth_dir=tmp_path / "auth")
     assert f"{tmp_path / 'auth'}:/codex-auth:ro" in c and "CODEX_HOME=/tmp/codexhome" in c
     assert "--model gpt-6-luna" in c[-1] and "timeout 1500" in c[-1]
     assert c[-1].rstrip().endswith("git diff --cached HEAD > /out/diff.patch")
 
 
-def test_container_script_runs_in_bash(tmp_path):
-    # The quoted agent command must survive the single-quoted `bash -c`.
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_container_script_patch_from_stdin_and_fresh_history(agent):
+    script = runner.container_script(agent)
+    lines = script.splitlines()
+    apply = next(i for i, ln in enumerate(lines) if ln.startswith("git apply"))
+    init = next(i for i, ln in enumerate(lines) if "rm -rf .git" in ln)
+    ok = lines.index("touch /out/setup_ok")
+    agent_line = next(i for i, ln in enumerate(lines) if ln.startswith("timeout "))
+    assert apply < init < ok < agent_line
+    assert " - " in lines[apply] + " " and "/task/revert" not in script
+    assert "git init -q" in lines[init] and "commit -qm start" in lines[init]
+    assert f"exit {runner.SETUP_EXIT}" in lines[apply] and f"exit {runner.SETUP_EXIT}" in lines[init]
+    # The agent never inherits the patch stream.
+    assert lines[agent_line].endswith("< /dev/null")
+
+
+def test_container_script_end_to_end_in_local_git(tmp_path):
+    """Run the script's setup with plain bash + git: history is reset, patch applied
+    from stdin, no file holds the patch, setup_ok written."""
     import subprocess
-    script = runner.container_script("codex")
-    r = subprocess.run(["bash", "-n", "-c", script], capture_output=True, text=True)
+    repo, out = tmp_path / "work" / "actual", tmp_path / "out"
+    repo.mkdir(parents=True)
+    out.mkdir()
+    g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                  cwd=repo, check=True, capture_output=True, text=True).stdout
+    (repo / "f.ts").write_text("// solution comment\nexport const x = 1;\n")
+    g("init", "-q", "-b", "main"); g("add", "-A"); g("commit", "-qm", "base")
+    (repo / "secret.patch").write_text("aplus")
+    g("add", "-A"); g("commit", "-qm", "variant with A+ patch")
+    (repo / "secret.patch").unlink()
+    g("add", "-A"); g("commit", "-qm", "cleanup")
+    patch = ("diff --git a/f.ts b/f.ts\n--- a/f.ts\n+++ b/f.ts\n@@ -1,2 +1 @@\n"
+             "-// solution comment\n export const x = 1;\n")
+    lines = runner.container_script("claude").splitlines()
+    setup = "\n".join(lines[:lines.index("touch /out/setup_ok") + 1])
+    setup = setup.replace("/work/actual", str(repo)).replace("/out/", f"{out}/")
+    env = {"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin", "HOME": str(tmp_path),
+           "GIT_AUTHOR_NAME": "a", "GIT_AUTHOR_EMAIL": "a@a",
+           "GIT_COMMITTER_NAME": "a", "GIT_COMMITTER_EMAIL": "a@a"}
+    r = subprocess.run(["bash", "-c", setup], input=patch, text=True, capture_output=True, env=env)
     assert r.returncode == 0, r.stderr
+    assert (out / "setup_ok").exists()
+    assert (repo / "f.ts").read_text() == "export const x = 1;\n"
+    log = g("log", "--format=%s", "--all")
+    assert log.strip() == "start"
+    assert "solution comment" not in subprocess.run(
+        ["git", "log", "-p", "--all"], cwd=repo, capture_output=True, text=True).stdout
+    # A patch that does not apply -> SETUP_EXIT and no setup_ok.
+    (out / "setup_ok").unlink()
+    r = subprocess.run(["bash", "-c", setup], input=patch, text=True, capture_output=True, env=env)
+    assert r.returncode == runner.SETUP_EXIT and not (out / "setup_ok").exists()
+
+
+def test_classify_setup():
+    assert runner.classify_setup(True, 0) is None
+    assert runner.classify_setup(False, runner.SETUP_EXIT) == "setup_error"
+    assert runner.classify_setup(False, 1) == "setup_error"
+    assert runner.classify_setup(False, None) == "infra"  # host timeout
+    assert runner.classify_setup(False, 125) == "infra"   # docker run failed
+
+
+def test_task_inputs_reads_per_condition_patch(tmp_path, monkeypatch):
+    d = tmp_path / "t01"
+    d.mkdir()
+    (d / "statement.md").write_text("Do it.\n")
+    (d / "revert.AP.patch").write_bytes(b"diff AP\n")
+    (d / "revert.A.patch").write_bytes(b"diff A\n")
+    (d / "task.json").write_text(json.dumps({
+        "id": "t01", "statement_path": "statement.md",
+        "per_condition": {"A": {"revert_patch": "revert.A.patch"},
+                          "AP": {"revert_patch": "revert.AP.patch"}}}))
+    prompt, patch = runner.task_inputs("t01", "AP", tmp_path)
+    assert patch == b"diff AP\n" and "Task:\nDo it." in prompt
+
+
+def test_run_one_records_harness_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(runner.config, "RUNS", tmp_path / "runs")
+    out = runner.run_one("claude", "A", "missing-task", 0, tasks_root=tmp_path / "tasks")
+    rec = json.loads((out / "agent.json").read_text())
+    assert rec["status"] == "harness_error" and "FileNotFoundError" in rec["error"]
+
+
+def test_scheduler_survives_run_exception(tmp_path):
+    jobs = [Job("claude", "A", "t1", 0), Job("claude", "AL", "t1", 0)]
+
+    def boom(j: Job) -> Path:
+        if j.cond == "A":
+            raise KeyError("AP")
+        return _write_status(tmp_path / j.cond, "ok")
+
+    res = Scheduler(jobs, workers=1, run=boom, sleep=lambda s: None,
+                    status_of=lambda j: None, log=lambda s: None).execute()
+    assert res == {jobs[0]: "harness_error", jobs[1]: "ok"}
+
+
+def test_scheduler_skips_setup_error_as_final(tmp_path):
+    j = Job("codex", "A", "t1", 0)
+    calls = []
+    res = Scheduler([j], workers=1, run=lambda job: calls.append(job) or tmp_path,
+                    sleep=lambda s: None, status_of=lambda job: "setup_error",
+                    log=lambda s: None).execute()
+    assert calls == [] and res == {j: "setup_error"}
+
+
+def test_run_all_uses_selected_tasks(monkeypatch):
+    from aa import tasks as tasks_mod
+    seen = {}
+    monkeypatch.setattr(tasks_mod, "load_tasks",
+                        lambda selected_only=True, root=None: seen.setdefault("sel", selected_only)
+                        and [type("T", (), {"id": "t9"})()])
+
+    class FakeSched:
+        def __init__(self, q, workers):
+            seen["tasks"] = sorted({j.task for j in q})
+
+        def execute(self):
+            return {}
+
+    monkeypatch.setattr(runner, "Scheduler", FakeSched)
+    runner.run_all("claude", ["A"], "all", 1)
+    assert seen == {"sel": True, "tasks": ["t9"]}
 
 
 def test_build_queue_interleaves_conditions_deterministically():
@@ -225,4 +369,48 @@ def test_scheduler_gives_up_after_max_attempts(tmp_path):
     res = Scheduler([j], workers=2, run=lambda job: _write_status(tmp_path / "x", "infra"),
                     sleep=lambda s: None, status_of=lambda job: None,
                     max_infra_attempts=3, log=lambda s: None).execute()
-    assert res == {j: "infra"}
+    assert res == {j: "infra_exhausted"}
+    assert json.loads((tmp_path / "x" / "agent.json").read_text())["status"] == "infra_exhausted"
+
+
+def test_scheduler_default_caps_infra_attempts(tmp_path):
+    j = Job("claude", "A", "t1", 0)
+    n = []
+    res = Scheduler([j], workers=1, run=lambda job: n.append(1) or _write_status(tmp_path / "y", "infra"),
+                    sleep=lambda s: None, status_of=lambda job: None, log=lambda s: None).execute()
+    assert res == {j: "infra_exhausted"} and len(n) == runner.MAX_INFRA_ATTEMPTS == 8
+
+
+# --------------------------------------------------------------------------- contamination
+
+from aa.agents import detect_contamination  # noqa: E402
+
+
+def test_contamination_claude_tool_input_flagged():
+    lines = _cl(
+        {"type": "assistant", "message": {"id": "m1", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Bash",
+             "input": {"command": "git clone https://github.com/actualbudget/actual /tmp/x"}}]}},
+        {"type": "result", "num_turns": 1, "result": "done"})
+    assert detect_contamination("claude", lines) == ["git clone", "github.com/actualbudget"]
+
+
+def test_contamination_ignores_tool_results_and_reading_repo():
+    lines = _cl(
+        {"type": "assistant", "message": {"id": "m1", "content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "/work/actual/README.md"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1",
+                                                  "content": "see https://github.com/actualbudget/actual"}]}})
+    assert detect_contamination("claude", lines) == []
+
+
+def test_contamination_codex_command_and_websearch():
+    lines = _cl(
+        {"type": "item.completed", "item": {"id": "i1", "type": "command_execution",
+                                            "command": "curl https://api.github.com/repos/x",
+                                            "aggregated_output": "github.com/actualbudget"}},
+        {"type": "item.completed", "item": {"id": "i2", "type": "web_search",
+                                            "query": "raw.githubusercontent.com actual util.ts"}},
+        {"type": "item.completed", "item": {"id": "i3", "type": "agent_message",
+                                            "text": "I did not git clone anything"}})
+    assert detect_contamination("codex", lines) == ["api.github.com", "raw.githubusercontent"]
