@@ -35,7 +35,11 @@ section numbers below refer to it).
 - Target: 15 tasks × 4 passes × 4 conditions × 2 agents = 480 runs.
 - Hidden checker is stricter than and different from the visible lint, applied identically to all four conditions.
 - A⁺ is designed and frozen (dated commit) **before** any task is mined; never adjusted afterwards.
-- Full loot-core suite must give identical pass/fail sets on A and A⁺ (base: 1229 pass; 2 env charset failures excluded on both).
+- Full loot-core suite must give identical pass/fail sets on A and A⁺. Baseline on base with Node 24.18.1: **1227 passed, 0 failed, 2 skipped** (the `sync.property.test.ts` `it.skip` tests); `yarn tsgo -b` exit 0, 0 errors. `EXCLUDED_TESTS` is empty: the 2 `parse-file.test.ts` charset failures occur only on Node 22, so the suite runs only on the pinned Node.
+- A⁺ adds the domain helper `mutation(name, handler)` = `mutator(undoable(handler))` in `src/server/domain/mutation.ts`; all 82 base `app.method(name, mutator(undoable(handler)))` registrations migrate to it (identical behaviour); the 21 `mutator`-only registrations keep their form. Details in `docs/a-plus-design.md` §4.12.
+- Task criterion (miner): a candidate counts when the commit modifies or adds a **function** (non-test code) whose body contains a protected call — db write API incl. the data-specific write functions of `db/index.ts`, a raw SQL write on a synced table, `amountToInteger`/`integerToAmount`, or a `mutator`/`undoable` registration. Function-level, not line-level, not file-level.
+- Repo agent config is stripped from every variant in all conditions: `.claude/`, `.codex/`, `.agents/`, `.cursor/` removed; `AGENTS.md` and `CLAUDE.md` stay (identical across conditions and agents).
+- Outcomes add `bad_decision_hidden_only` (correct AND ≥1 violation no visible lint set can flag) and a per-task `contaminated` flag copied into every run; headline tables are also reported on unflagged tasks only (spec §6).
 - Laptop only. No GCP of any kind.
 - All result tables are generated from `result.json` by script; never typed by hand.
 - Atlassian/Jira not involved. Code and repo docs in English.
@@ -112,7 +116,7 @@ agent-abstractions/
   - `aa.substrate.build_variant(cond: str) -> Path` (returns `work/variants/<cond>`, a copy of base with the condition's patches applied, its own git repo with one commit).
   - `aa.suite.SuiteResult` dataclass: `passed: set[str]`, `failed: set[str]`, `skipped: set[str]`, `raw: dict`.
   - `aa.suite.parse_vitest_json(report: dict) -> SuiteResult` (test id = `"<relative file>::<full title>"`).
-  - `aa.suite.run_suite(tree: Path, files: list[str] | None = None, setup_files: list[Path] = ()) -> SuiteResult`.
+  - `aa.suite.run_suite(tree: Path, files: list[str] | None = None) -> SuiteResult`. (Superseded: the `setup_files` parameter was removed; vitest 5 has no `--setupFiles` flag. Probed runs use `aa.checker.run_with_probe`, which loads the probe through the wrapper config `substrate/checker/vitest.aa.config.ts`.)
 
 - [ ] **Step 1: Scaffold**
 
@@ -329,7 +333,7 @@ cd work/actual-base && yarn install --immutable && cd -
 uv run aa suite baseline             # runs full suite on base, writes work/baseline-A.json
 ```
 
-`cli.py` exposes `substrate fetch`, `variant build <cond>`, `suite baseline [--cond C]` (writes `work/baseline-<cond>.json` with the three sets as sorted lists). Expected on base: ~1229 passed, 2 failed (charset). Record the two failing ids in `config.EXCLUDED_TESTS`.
+`cli.py` exposes `substrate fetch`, `variant build <cond>`, `suite baseline [--cond C]` (writes `work/baseline-<cond>.json` with the three sets as sorted lists). Observed on base (Node 24.18.1): 1227 passed, 0 failed, 2 skipped; `config.EXCLUDED_TESTS` stays empty (the charset failures only occur on Node 22).
 
 - [ ] **Step 8: Commit** — `git add -A && git commit -m "Scaffold harness: substrate fetch, variants, vitest parsing"`.
 
@@ -686,7 +690,7 @@ If a base site trips a rule, add it to the rule's allow-list (file + line conten
 - Produces:
   - Probe writes `$AA_PROBE_OUT` (JSONL), one line per event: `{"kind": "raw_write", "table": str, "sql": str, "caller": "src/...:line"}` or `{"kind": "non_integer_money", "table": str, "column": str, "value": number, "caller": str}`.
   - `aa.static_check.check_diff(diff_text: str, cond: str) -> list[Violation]`, `Violation(kind: str, file: str, line: int, detail: str)`.
-  - `aa.static_check.probe_violations(events: list[dict], baseline_callers: set[str]) -> list[Violation]`.
+  - `aa.static_check.probe_violations(events: list[dict], diff_text: str, cond: str) -> list[Violation]`. (Superseded signature: a `raw_write` counts only when its caller lands on a line the agent added; `baseline-writers.json` is informational and discounts nothing. `aa checker baseline` runs `aa.checker.run_canary` first and refuses to write on failure.)
 
 **Checker definition (identical for all four conditions):**
 - `raw_write`: a SQL write to a synced table executed during the hidden tests whose **caller location** (first stack frame outside `src/server/db/`, `src/platform/`, `src/server/sync/`) is not in `baseline-writers.json`.
@@ -865,7 +869,7 @@ def test_ok():
     assert filter_reason(c()) is None
 ```
 
-(`Candidate` also carries `protected_hits: int` = changed lines matching the write/money patterns from Task 2's inventory regexes.) Run → FAIL; implement; PASS.
+(`Candidate` also carries `protected_hits: int` = number of distinct changed functions (or top-level statements) whose body, pre- or post-commit, contains a protected call — the function-level criterion in Global Constraints; boundaries from `substrate/tools/functions.mjs`.) Run → FAIL; implement; PASS.
 
 - [ ] **Step 2: Implement `mine`** — `git log --since=2024-10-01 --format=%H%x09%ad%x09%s --date=short -- packages/loot-core/src` on the base clone; per commit `git show --name-only` and `git show -U0` to compute `files`, `test_files` (`.test.ts`, `__tests__/`), `protected_hits`; `ai_label = "[AI]" in subject or "[AI]" in body`. Sort: 2026 commits first, then newer first.
 
@@ -1007,9 +1011,12 @@ make the change.
 - [ ] **Step 5: `run_one`** — create run dir `runs/<agent>/<cond>/<task>/<pass>/`; `docker run --rm --name aa-<agent>-<cond>-<task>-<pass> --cpus 2 --memory 6g` with env (token / CODEX_HOME bind), command:
 
 ```bash
-git apply /task/revert.patch && git add -A && git commit -qm start && \
-timeout 1500 <agent command> ; git add -A && git diff --cached HEAD > /out/diff.patch
+git apply --whitespace=nowarn - && rm -rf .git && git init -q -b main && git add -A && git commit -qm start \
+  && touch /out/setup_ok || exit 3
+timeout 1500 <agent command> < /dev/null ; git add -A && git diff --cached HEAD > /out/diff.patch
 ```
+
+(Superseded mount layout: the revert patch arrives on stdin (`docker run -i`) and git history is reset to one `start` commit, so no solution, A⁺ or lint patch is visible to the agent. Only `/task/prompt.txt` (ro) and `/out` are mounted. Missing `setup_ok` → `setup_error`, final.)
 
 Claude command: `claude -p "$(cat /task/prompt.txt)" --model claude-sonnet-5-5 --output-format stream-json --verbose --permission-mode bypassPermissions --max-turns 60 > /out/transcript.jsonl`, with `CLAUDE_CONFIG_DIR=/tmp/cc` (empty). Codex command: `codex exec --model gpt-6-luna --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check "$(cat /task/prompt.txt)" > /out/transcript.jsonl` with `CODEX_HOME=/tmp/codexhome` (contains only `auth.json`). The container is the sandbox (hence the bypass flags), runs as `node`, and mounts only `/task` (ro) and `/out`. Exit 124 from `timeout` or turns ≥ 60 → `timeout`. Write `agent.json` = `{status, usage, wall_s, started_at, image_digest, cli_version}`.
 

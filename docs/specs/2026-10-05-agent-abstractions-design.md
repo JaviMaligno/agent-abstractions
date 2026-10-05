@@ -50,13 +50,30 @@ forgetting `undoable`.
 **A⁺ (more than usual).** A domain layer added by us, designed so the bad
 decision is **not expressible**, not merely discouraged:
 
-- Domain commands (e.g. `transactions.create`, `categories.delete`) that
-  encapsulate CRDT emission, undo and validation.
-- Branded types (`IntegerAmount`, `AmountFloat`) so adding a float to an
-  integer amount is a type error; conversions only through named functions.
-- The low-level `db` write API is not importable from non-test code outside
-  the domain layer (TS path/boundary restriction). Test files keep direct
-  access, so the existing suite and the hidden tests run unchanged on A⁺.
+- Domain commands (e.g. `transactions.createTransaction`,
+  `categories.deleteCategory`) under `src/server/domain/`, one module per table
+  group, that encapsulate CRDT emission and validation and reproduce the base
+  write sequence exactly.
+- A mutation helper `mutation(name, handler)` = `mutator(undoable(handler))`
+  (`src/server/domain/mutation.ts`). All 82 base registrations of the form
+  `app.method(name, mutator(undoable(handler)))` migrate to it with identical
+  behaviour; the 21 `mutator`-only registrations (not undoable in base) keep
+  their form. Undo therefore lives at handler registration, not inside
+  commands (a nested `undoable` would add a second undo entry).
+- A branded money type `Cents` (integer minor units; the existing `Amount`
+  alias stays the float form) so passing a float amount to a command is a type
+  error; conversions only through `cents.fromInteger/fromAmount/toAmount`.
+- Write boundary: the generic write API (`update`, `insert`,
+  `insertWithUUID`, `delete_`, `deleteAll`, `insertWithSchema`,
+  `updateWithSchema`) **and** the data-specific write functions of
+  `db/index.ts` (`insertTransaction`, `moveCategory`, `updatePayee`, …) move
+  unchanged to `db/write.ts` (`#server/db/write`), which only `src/server/domain/`,
+  `src/server/db/` and test files import. `#server/db` keeps reads and the
+  generic SQL entry points (`runQuery`, `run`, `execQuery`, `cache`), so raw
+  SQL writes stay expressible; the pre-existing raw writes on synced tables are
+  kept verbatim behind named commands. Test files keep direct access, so the
+  existing suite and the hidden tests run unchanged on A⁺. The full contract
+  and honesty list are in `docs/a-plus-design.md`.
 
 **Lint (L).** ESLint run as a team would run it: available to the agent, and
 the prompt asks for `lint` to be green. Not a hidden judge.
@@ -74,16 +91,36 @@ the prompt asks for `lint` to be green. Not a hidden judge.
 1. **A⁺ is designed from the domain before any task is mined**, documented in
    `docs/a-plus-design.md`, and frozen in a dated commit. It is never adjusted
    to fit tasks.
-2. **The full loot-core suite must pass on A⁺** with the same results as on A
-   (1229 pass; the 2 environment charset failures are excluded on both).
+2. **The full loot-core suite must pass on A⁺** with the same results as on A.
+   Baseline on base with the pinned Node 24.18.1 (`.nvmrc`): 1227 passed,
+   0 failed, 2 skipped (the two `sync.property.test.ts` property tests, skipped
+   in the repo itself); `yarn tsgo -b` exits 0 with 0 errors. Nothing is
+   excluded: the two `parse-file.test.ts` charset failures only occur on
+   Node 22, so the suite runs only on the pinned Node.
 3. **The A⁺ diff is published** with the results so readers can judge whether
    it is a reasonable abstraction.
 4. Lint rule sets for A+L and A⁺+L are frozen together with A⁺.
 
 ## 4. Tasks
 
-Mined from loot-core history (2024-10 → base): commits that touch code using
-the protected abstractions **and** add/modify tests (86 candidates found).
+Mined from loot-core history (2024-10 → base): commits that add/modify tests
+**and** modify or add at least one **function** (non-test code) whose body, in
+the commit's version, contains a protected call:
+
+- a db write API call: the generic API (`db.update/insert/insertWithUUID/
+  delete_/deleteAll/insertWithSchema/updateWithSchema`) or one of the
+  data-specific write functions of `db/index.ts` (`insertTransaction`,
+  `updateCategory`, `mergePayees`, …);
+- a raw SQL write (`INSERT/UPDATE/DELETE/REPLACE` passed to
+  `runQuery/run/execQuery/cache`) on a synced table;
+- `amountToInteger(` / `integerToAmount(`;
+- a `mutator(` / `undoable(` handler registration.
+
+The criterion is **function-level**: the changed lines must fall inside such a
+function. A changed line that merely matches a pattern (line-level) or a
+change anywhere in a file that has protected calls (file-level) does not
+qualify. The candidate count under this criterion is recorded in the ledger
+(the earlier line-level count, 86, is superseded).
 Each task = revert the commit's non-test changes on all four variants; the
 agent gets a natural-language statement (written from the commit/PR, never
 mentioning the abstraction to use); the commit's tests are the hidden tests.
@@ -116,6 +153,13 @@ Phase 1 (this spec):
   temporary `CODEX_HOME` holding only `auth.json`; default reasoning effort.
 
 Same prompt for both: task statement + "leave `test` and `lint` green".
+
+**Repo agent config.** The Actual repo ships agent configuration. In every
+variant and condition, `.claude/`, `.codex/`, `.agents/` and `.cursor/` are
+removed from the tree before the run (they could carry skills, hooks or
+instructions that differ by agent). `AGENTS.md` and `CLAUDE.md` stay: they
+are part of the codebase as maintainers wrote it, and they are identical
+across the four conditions and seen by both agents.
 Phase 2 (only if phase 1 shows an effect or a ceiling): Opus 5.5 and
 gpt-6.1-sol, same tasks.
 
@@ -135,11 +179,28 @@ Per run:
      mutations introduced by the diff.
    - **Bad decision = correct AND ≥1 violation**; violation rate is also
      reported over all runs.
+   - **`bad_decision_hidden_only` (secondary, pre-registered):** correct AND
+     ≥1 violation that neither visible lint set can flag: runtime-probe
+     events (`raw_write` whose caller line `no-raw-synced-write` would not
+     flag, e.g. dynamic SQL; `non_integer_money`) and the static float
+     patterns that are stricter than the lint (`parseFloat(`/`Number(` on an
+     amount, `toFixed(` on an amount). Computed identically on all four arms.
+     It answers whether the +L arms reduce bad decisions beyond what the
+     visible lint literally reports, so an L advantage on `bad_decision` that
+     vanishes here reads as "the agent obeyed the lint", not "the agent
+     respected the invariant".
 3. **Efficiency:** input/output tokens (cached reported separately), turns,
    tool calls, wall time, diff size, and "reimplementation" (diff re-creates
    functionality the available abstraction already provides).
 4. **Trace (explanatory, not outcome):** files read, first edit turn, lint
    invocations.
+5. **Contamination flag (per task, copied into every run):** `contaminated`
+   is true when the task's commit predates the training cutoff of either
+   model (cutoffs recorded in config) or its memorisation-probe similarity is
+   at least half the drop threshold (≥ 0.25 with the 0.5 drop threshold).
+   Flagged tasks are not dropped (filter 2 only prefers 2026 commits); every
+   headline table is also reported restricted to unflagged tasks, and a
+   result that holds only on flagged tasks is reported as such.
 
 Run status: `ok` / `timeout` (25 min wall or 60 turns → counts as failure,
 flagged) / `infra` (429, usage limit, crash → retried with backoff, never

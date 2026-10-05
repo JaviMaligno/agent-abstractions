@@ -1,0 +1,461 @@
+# A⁺ design: a domain layer over loot-core
+
+**Substrate:** `actualbudget/actual`, `packages/loot-core`, base `9732a446`.
+**Status:** draft for review. Once reviewed it is frozen together with
+`substrate/patches/aplus.patch` and never adjusted to fit a task.
+
+This document defines the A⁺ treatment: what the domain layer exports, what
+moves behind the write boundary, and what is deliberately left alone. It is
+derived only from the write sites present in base, never from tasks.
+
+## 0. Inputs
+
+Inventories taken on the base tree (from `packages/loot-core`, non-test files):
+
+| File (in `work/`) | Content | Lines |
+|---|---|---|
+| `write-sites.txt` | generic write API calls `db.update/insert/insertWithUUID/delete_/insertWithSchema/updateWithSchema(` (66) + raw `runQuery('INSERT\|UPDATE\|DELETE…')` (9) | 75 |
+| `write-sites-datafns.txt` | calls to the data-specific write functions of `db/index.ts` (`db.insertTransaction(`, `db.moveCategory(`, …) plus `db.run(`/`db.execQuery(` | 74 |
+| `raw-sql-sites.txt` | every SQL string with `INSERT/UPDATE/DELETE/REPLACE` passed to `runQuery/run/execQuery/cache`, including multi-line literals the first grep misses | 40 |
+| `money-sites.txt` | `amountToInteger(` / `integerToAmount(` calls | 34 |
+
+`write-sites.txt` covers only the generic API; `write-sites-datafns.txt` and
+`raw-sql-sites.txt` complement it because most transaction, payee and category
+writes go through the data-specific functions, and two raw `UPDATE`s on synced
+tables use `db.run` with a multi-line template.
+
+Handler registrations (non-test code): 82 `app.method('<name>',
+mutator(undoable(handler)))` registrations in 13 `app.ts` files (one of them,
+`payees-merge`, passes a meta function as the second argument of `undoable`),
+and 21 `mutator(handler)` registrations without `undoable` (including the
+`undo`/`redo` handlers in `main.ts`). See §4.12.
+
+Sites by table (generic API + data-specific functions, non-test code):
+
+| Table group | Sites | Main files |
+|---|---|---|
+| `transactions` | 25 | `transactions/{index,transfer,merge,app}.ts`, `accounts/{app,sync}.ts`, `tags/app.ts` |
+| `accounts`, `account_groups`, `banks` | 27 | `accounts/{app,sync,link}.ts`, `account-groups/app.ts`, `api.ts` |
+| `payees`, `payee_locations` | 16 | `payees/app.ts`, `accounts/{app,sync,payees}.ts` |
+| `categories`, `category_groups` | 12 (+3 raw) | `budget/{app,sort-categories,cleanup-template-notes,goal-template}.ts`, `budget/statements.ts` (raw), `api.ts` (raw) |
+| `zero_budgets`/`reflect_budgets`, `zero_budget_months`, `cleanup_groups` | 10 (+1 raw) | `budget/{actions,cleanup-groups}.ts` |
+| `schedules`, `schedules_next_date` | 7 | `schedules/app.ts` |
+| `rules` | 5 | `transactions/transaction-rules.ts`, `schedules/app.ts` |
+| `tags` | 8 | `tags/app.ts` |
+| `notes` | 2 | `notes/app.ts`, `budget/actions.ts` |
+| `preferences`, `dashboard`, `dashboard_pages`, `custom_reports`, `transaction_filters` | 21 | `preferences/app.ts`, `dashboard/app.ts`, `reports/app.ts`, `filters/app.ts` |
+
+## 1. Principle
+
+Every mutation of synced data in non-test code goes through a **domain
+command** exported from `src/server/domain/`, and every undoable user-facing
+handler is registered through the domain helper **`mutation()`** (§4.12).
+A command:
+
+- owns CRDT emission by calling the existing write functions (now in
+  `db/write.ts`), so every row change produces messages with a `Timestamp`;
+- owns validation: the `*Model.validate` calls that base already performs
+  (in the data-specific functions and in `transaction-rules.ts`) run inside
+  the command or the write function it calls;
+- reproduces the base write sequence exactly, including a `batchMessages`
+  wrapper when base wraps exactly those writes. A⁺ changes where writes are
+  expressed, not what they do: the full suite must give identical results.
+
+Money crosses the domain boundary only as `Cents`. Every amount-valued field
+of a command argument is typed `Cents` (or `Cents | null`).
+
+**Undo.** User-facing mutations are the `app.method(...)` handlers. Base
+registers 82 of them as `mutator(undoable(handler))`; A⁺ replaces every one
+of those with the domain helper `mutation(name, handler)` (§4.12), which is
+exactly `mutator(undoable(handler))`, so a user-facing mutation is registered
+with one named call instead of two composed wrappers. Undo stays at that
+registration point: domain commands run inside those handlers and do not wrap
+themselves again (a nested `undoable` would record a second undo entry and
+break equivalence). The 21 base registrations that use `mutator(handler)`
+without `undoable` keep that form, because adding undo to them would change
+behaviour; see §5.
+
+## 2. `Cents` (`src/server/domain/money.ts`)
+
+```ts
+declare const brand: unique symbol;
+export type Cents = number & { readonly [brand]: 'Cents' };
+
+export const cents: {
+  fromInteger(n: number): Cents;                    // throws 'Cents must be an integer' if !Number.isInteger(n)
+  fromAmount(a: Amount, decimals?: number): Cents;  // = fromInteger(amountToInteger(a, decimals)); decimals defaults to 2
+  toAmount(c: Cents, decimals?: number): Amount;    // = integerToAmount(c, decimals)
+  add(a: Cents, b: Cents): Cents;
+  sub(a: Cents, b: Cents): Cents;
+  neg(a: Cents): Cents;
+  sum(xs: readonly Cents[]): Cents;
+  zero: Cents;
+};
+```
+
+- `Amount` and `IntegerAmount` are the existing aliases from `#shared/util`
+  (both plain `number`). The spec's working names map as: spec
+  `IntegerAmount` (branded) → `Cents`; spec `AmountFloat` → existing `Amount`.
+- The only ways to obtain a `Cents` are the constructors above. A `Cents`
+  is still assignable to `number`, so reads, formatting and comparisons keep
+  working; `a * 100` or `a + 0.5` yields a plain `number` that no command
+  accepts.
+- "Cents" means integer minor units of the budget currency (`decimals`
+  defaults to 2, as `amountToInteger` does), not literally hundredths.
+
+## 3. Boundary (structural, not lint)
+
+- The write API moves, unchanged, from `db/index.ts` to `db/write.ts`:
+  `update`, `insert`, `insertWithUUID`, `delete_`, `deleteAll`,
+  `insertWithSchema`, `updateWithSchema`, and the data-specific write
+  functions `insertCategoryGroup`, `updateCategoryGroup`, `moveCategoryGroup`,
+  `deleteCategoryGroup`, `insertCategory`, `updateCategory`, `moveCategory`,
+  `deleteCategory`, `insertPayee`, `deletePayee`, `deleteTransferPayee`,
+  `updatePayee`, `mergePayees`, `insertAccount`, `updateAccount`,
+  `deleteAccount`, `moveAccount`, `insertAccountGroup`, `updateAccountGroup`,
+  `moveAccountGroup`, `deleteAccountGroup`, `insertTransaction`,
+  `updateTransaction`, `deleteTransaction`, `moveTransaction`,
+  `moveSchedule`, `insertTag`, `deleteTag`, `updateTag`.
+- `#server/db` keeps reads and the generic SQL entry points (`runQuery`,
+  `run`, `execQuery`, `cache`, `all`, `first`, `firstSync`, `select*`,
+  `transaction`, `asyncTransaction`) because reads need them (see §5).
+- `package.json` `imports` gains `"#server/db/write": "./src/server/db/write.ts"`.
+- `db/write` is imported only by `src/server/domain/`, `src/server/db/` and
+  test files. `domain/internal.ts` is imported only from inside `domain/`
+  and is not re-exported by `domain/index.ts`.
+- Nothing enforces this in A⁺ except that no non-domain module imports
+  `db/write`. Enforcement is what "+L" adds, so lint stays the only difference
+  between AP and APL.
+
+## 4. Domain modules and commands
+
+`domain/index.ts` re-exports every module below and `cents`/`Cents`.
+Shared helper types (in `domain/internal.ts`, type-only exports allowed):
+
+```ts
+type Id = string;
+type Patch<T extends { id: Id }> = Pick<T, 'id'> & Partial<Omit<T, 'id'>>;
+type WithCents<T, K extends keyof T> = Omit<T, K> & { [P in K]: Cents };
+type WithCentsOpt<T, K extends keyof T> = Omit<T, K> & { [P in K]?: Cents | null };
+```
+
+Each command lists the base site it replaces in brackets. "generic" marks a
+command implemented with `update/insert/insertWithUUID/delete_/…Schema` from
+`db/write` because base has no data-specific function for that table.
+
+### 4.1 `domain/transactions.ts` — `transactions`
+
+```ts
+export type NewTransaction =
+  WithCents<Omit<Partial<TransactionEntity>, 'id' | 'subtransactions'>, 'amount'>
+  & { id?: Id; account: AccountEntity['id'] };
+export type TransactionPatch =
+  WithCentsOpt<Patch<Omit<TransactionEntity, 'subtransactions'>>, 'amount'>;
+
+export function createTransaction(t: NewTransaction): Promise<TransactionEntity['id']>;   // [insertTransaction: transactions/index, transfer, accounts/app, accounts/sync]
+export function updateTransaction(t: TransactionPatch): Promise<void>;                     // [updateTransaction: transactions/index, transfer, merge, accounts/app, tags/app]
+export function deleteTransaction(t: { id: Id }): Promise<void>;                           // [deleteTransaction]
+export function moveTransaction(id: Id, accountId: Id, targetId: Id | null): Promise<void>; // [moveTransaction: transactions/app]
+```
+
+The batch engine `batchUpdateTransactions` (`transactions/index.ts`) stays
+where it is and calls these commands; callers holding a `TransactionEntity`
+pass `amount: cents.fromInteger(t.amount)`.
+
+### 4.2 `domain/accounts.ts` — `accounts`, `account_groups`, `banks`
+
+```ts
+type MoneyFields = 'balance_current' | 'balance_available' | 'balance_limit';
+export type NewAccount = WithRequired<Partial<Omit<DbAccount, 'id' | MoneyFields>>, 'name'>
+  & { id?: Id } & { [K in MoneyFields]?: Cents | null };
+export type AccountPatch = WithCentsOpt<Patch<DbAccount>, MoneyFields>;
+
+export function createAccount(a: NewAccount): Promise<AccountEntity['id']>;               // [insertAccount (sort order + validate)]
+export function createLinkedAccount(a: NewAccount & { id: Id }): Promise<AccountEntity['id']>; // generic insertWithUUID [accounts/app: 5 link flows]
+export function updateAccount(a: AccountPatch): Promise<void>;                              // [updateAccount (validate): api, accounts/app]
+export function setAccountFields(a: AccountPatch): Promise<void>;                           // generic update, no validate [accounts/app: rename, link, close/reopen, sync status; accounts/sync balance]
+export function deleteAccount(a: { id: Id }): Promise<void>;                                // [deleteAccount]
+export function moveAccount(id: Id, targetId: Id | null, accountGroupId?: Id | null): Promise<void>; // [moveAccount]
+export function createAccountGroup(g: WithRequired<Partial<DbAccountGroup>, 'name'>): Promise<AccountGroupEntity['id']>; // [insertAccountGroup]
+export function updateAccountGroup(g: WithRequired<Partial<DbAccountGroup>, 'id' | 'name'>): Promise<void>;           // [updateAccountGroup]
+export function moveAccountGroup(id: Id, targetId?: Id | null): Promise<void>;              // [moveAccountGroup]
+export function deleteAccountGroup(g: { id: Id }): Promise<void>;                           // [deleteAccountGroup]
+export function createBank(b: Omit<DbBank, 'tombstone'>): Promise<BankEntity['id']>;        // generic insertWithUUID [accounts/link]
+```
+
+`updateAccount` and `setAccountFields` both exist because base uses both
+paths (validated and raw `update`) for `accounts`; collapsing them would
+change behaviour. The account-delete flow (`accounts/app.ts`, forced
+delete) keeps its `batchMessages` and calls `updateTransaction`,
+`deleteTransaction`, `deleteAccount` and `payees.deleteTransferPayee`.
+
+### 4.3 `domain/payees.ts` — `payees`, `payee_locations`
+
+```ts
+export type NewPayee = WithRequired<Partial<DbPayee>, 'name'>;
+
+export function createPayee(p: NewPayee): Promise<PayeeEntity['id']>;                  // [insertPayee: payees/app, accounts/{app,sync,payees}]
+export function updatePayee(p: WithRequired<Partial<DbPayee>, 'id'>): Promise<void>;   // [updatePayee]
+export function deletePayee(p: { id: Id }): Promise<void>;                             // [deletePayee]
+export function deleteTransferPayee(p: { id: Id }): Promise<void>;                     // [deleteTransferPayee]
+export function mergePayees(target: Id, ids: Id[]): Promise<void>;                     // [mergePayees]
+export function createPayeeLocation(l: Omit<PayeeLocationEntity, 'id'>): Promise<PayeeLocationEntity['id']>; // generic insertWithUUID [payees/app]
+export function deletePayeeLocation(id: PayeeLocationEntity['id']): Promise<void>;     // generic delete_ [payees/app]
+```
+
+Coordinate validation for locations stays in `payees/app.ts` (it is input
+validation of the handler, not a write invariant).
+
+### 4.4 `domain/categories.ts` — `categories`, `category_groups`
+
+```ts
+export function createCategory(c: WithRequired<Partial<DbCategory>, 'name' | 'cat_group'>,
+  opts?: { atEnd?: boolean }): Promise<CategoryEntity['id']>;                                        // [insertCategory]
+export function updateCategory(c: WithRequired<Partial<DbCategory>, 'name' | 'is_income' | 'cat_group'>): Promise<void>; // [updateCategory]
+export function setCategoryTemplateFields(p: Pick<DbCategory, 'id'>
+  & Partial<Pick<DbCategory, 'goal_def' | 'cleanup_def' | 'template_settings'>>): Promise<void>;   // generic updateWithSchema [cleanup-template-notes, goal-template]
+export function moveCategory(id: Id, groupId: Id, targetId?: Id | null): Promise<void>;             // [moveCategory: budget/app, sort-categories]
+export function deleteCategory(c: { id: Id }, transferId?: Id | null): Promise<void>;               // [deleteCategory]
+export function createCategoryGroup(g: WithRequired<Partial<DbCategoryGroup>, 'name'>): Promise<CategoryGroupEntity['id']>; // [insertCategoryGroup]
+export function updateCategoryGroup(g: WithRequired<Partial<DbCategoryGroup>, 'id' | 'name' | 'is_income'>): Promise<void>; // [updateCategoryGroup]
+export function moveCategoryGroup(id: Id, targetId?: Id | null): Promise<void>;                     // [moveCategoryGroup]
+export function deleteCategoryGroup(g: { id: Id }, transferId?: Id | null): Promise<void>;          // [deleteCategoryGroup]
+
+// Pre-existing raw SQL writes, preserved verbatim (no CRDT messages, as in base):
+export function resetGoalDefsWithoutTemplates(categoryIds?: Id[]): Promise<void>;   // raw db.run UPDATE categories [budget/statements]
+export function clearDefaultExpenseCategories(): void;                               // raw runQuery DELETE categories + category_groups WHERE is_income = 0 [api.ts start-import]
+```
+
+`setCategoryTemplateFields` accepts the exact field shapes base passes
+(`goal_def`/`cleanup_def` as JSON strings or null, `template_settings` as an
+object converted by the schema).
+
+### 4.5 `domain/budget.ts` — `zero_budgets`/`reflect_budgets`, `zero_budget_months`, `cleanup_groups`
+
+```ts
+type BudgetCell = { category: CategoryEntity['id']; month: string };
+
+export function setBudgetAmount(c: BudgetCell & { amount: Cents }): Promise<void>;                 // [actions.setBudget: update | insert on the active budget table]
+export function setBudgetGoal(c: BudgetCell & { goal: Cents | null; long_goal: 0 | 1 | null }): Promise<void>; // [actions.setGoal]
+export function setBuffered(month: string, amount: Cents): Promise<void>;                          // [actions.setBuffer: zero_budget_months]
+export function setCarryover(c: BudgetCell & { flag: boolean }): Promise<void>;                     // [actions.setCarryover: update | insert on the active budget table]
+export function restoreCleanupGroup(id: Id): Promise<void>;                                         // generic update tombstone = 0 [cleanup-groups]
+export function createCleanupGroup(g: { id: Id; name: string }): Promise<Id>;                       // generic insertWithSchema [cleanup-groups]
+
+// Pre-existing raw SQL write, preserved verbatim:
+export function tombstoneOrphanCleanupGroups(): Promise<void>;                                      // raw db.run UPDATE cleanup_groups [cleanup-groups]
+```
+
+The read-then-insert-or-update logic of `setBudget`, `setGoal`, `setBuffer`
+and `setCarryover` moves into these commands unchanged; the exported
+functions in `budget/actions.ts` keep their names and signatures and become
+thin callers (`safeNumber` already rejects non-integers, so
+`cents.fromInteger(safeNumber(amount))` preserves behaviour). The goal
+amount `goal` is money; `long_goal` and `carryover` are flags.
+
+`setBudgetAmount`, `setBudgetGoal` and `setCarryover` all choose the active
+budget table internally (`reflect_budgets` for tracking budgets,
+`zero_budgets` otherwise, as base `getBudgetTable()` does); no command takes
+the table as an argument. In base, `setCarryover` received the table from its
+two callers (`setCategoryCarryover`, `resetIncomeCarryover`), and both pass
+`getBudgetTable()`, so choosing it inside the command is equivalent. All
+three take `month` as `YYYY-MM`; `setCarryover` converts it with `dbMonth`
+and writes the row id and `month` value exactly as base did (the `dbMonth`
+string).
+
+### 4.6 `domain/schedules.ts` — `schedules`, `schedules_next_date`
+
+```ts
+export function createScheduleRows(s: {
+  schedule: Omit<Partial<DbSchedule>, 'id' | 'rule'>; id: Id; ruleId: Id;
+  nextDate: string; now: number;
+}): Promise<void>;                                                                     // generic insertWithUUID schedules_next_date + insertWithSchema schedules [schedules/app create]
+export function updateScheduleRow(s: Patch<ScheduleEntity>): Promise<void>;            // generic updateWithSchema [schedules/app update]
+export function setScheduleNextDate(n: Patch<DbScheduleNextDate>): Promise<void>;      // generic update [schedules/app setNextDate]
+export function replaceScheduleRule(id: Id, oldRuleId: Id | null, newRuleId: Id): Promise<void>; // generic delete_ rules + updateWithSchema [fixRuleForSchedule]
+export function deleteScheduleWithRule(id: Id, ruleId: Id): Promise<void>;             // generic delete_ rules + schedules in batchMessages [deleteSchedule]
+export function moveSchedule(id: Id, targetId: Id | null): Promise<void>;              // [moveSchedule]
+```
+
+Schedule amounts live inside rule conditions (`_amount` JSON); they are not
+typed as `Cents` (see §5).
+
+### 4.7 `domain/rules.ts` — `rules`
+
+```ts
+export function createRule(r: Omit<RuleEntity, 'id'> & { id?: Id }): Promise<RuleEntity['id']>; // [transaction-rules.insertRule: validate + fromJS + insertWithUUID]
+export function updateRule(r: Patch<RuleEntity>): Promise<void>;                                  // [transaction-rules.updateRule: validate + fromJS + update]
+export function deleteRule(id: Id): Promise<boolean>;                                             // [transaction-rules.deleteRule: refuses if a schedule links it]
+```
+
+`insertRule/updateRule/deleteRule` in `transaction-rules.ts` keep their
+exports (many callers and tests use them) and delegate to these commands.
+
+### 4.8 `domain/notes.ts` — `notes`
+
+```ts
+export function saveNote(n: NoteEntity): Promise<void>;                        // generic update [notes/app updateNotes]
+export function appendToNote(id: Id, existing: string, line: string): Promise<void>; // generic update [budget/actions addMovementNotes]
+```
+
+### 4.9 `domain/tags.ts` — `tags`
+
+```ts
+export function createTag(t: Omit<DbTag, 'id' | 'tombstone'>): Promise<TagEntity['id']>; // [insertTag]
+export function updateTag(t: Patch<DbTag>): Promise<void>;                                // [updateTag: 5 sites]
+export function deleteTag(t: { id: Id }): Promise<void>;                                  // [deleteTag: 2 sites]
+```
+
+Renaming a tag also rewrites transaction notes; that path calls
+`transactions.updateTransaction`.
+
+### 4.10 `domain/workspace.ts` — `preferences`, `dashboard`, `dashboard_pages`, `custom_reports`, `transaction_filters`
+
+These tables are synced but hold user workspace configuration, not ledger
+data. They get commands so that the boundary has no hole; none carry money.
+
+```ts
+export function saveSyncedPref(id: keyof SyncedPrefs, value: string | undefined): Promise<void>; // generic update [preferences/app]
+export function createDashboardPage(p: { id: Id; name: string }): Promise<Id>;     // generic insertWithSchema
+export function renameDashboardPage(p: { id: Id; name: string }): Promise<void>;   // generic updateWithSchema
+export function deleteDashboardPage(id: Id): Promise<void>;                        // generic delete_
+export function createWidget(w: NewDashboardWidgetEntity & { id?: Id; dashboard_page_id: Id }): Promise<Id>; // generic insertWithSchema
+export function updateWidget(w: Patch<DashboardWidgetEntity>, opts?: { schema?: boolean }): Promise<void>;   // generic update / updateWithSchema (base uses both)
+export function deleteWidget(id: Id): Promise<void>;                               // generic delete_
+export function createReport(r: CustomReportEntity): Promise<Id>;                  // generic insertWithSchema(reportModel.fromJS) [reports/app, dashboard import]
+export function updateReport(r: Patch<CustomReportEntity>): Promise<void>;         // generic updateWithSchema
+export function deleteReport(id: Id): Promise<void>;                               // generic delete_
+export function createFilter(f: TransactionFilterEntity): Promise<Id>;             // generic insertWithSchema(filterModel.fromJS)
+export function updateFilter(f: TransactionFilterEntity): Promise<void>;           // generic updateWithSchema
+export function deleteFilter(id: Id): Promise<void>;                               // generic delete_
+```
+
+Name-uniqueness checks and import parsing stay in the `app.ts` handlers.
+
+### 4.11 `domain/internal.ts`
+
+Imports `#server/db/write` and exposes it only to sibling domain modules. It
+also documents, as a comment block, the raw SQL writes of base and where
+each one lives (§4.4, §4.5 and the list below).
+
+Raw `INSERT/UPDATE/DELETE` sites from the inventory that are **not** moved,
+because they target local, non-synced tables or are the db/sync engine or
+test infrastructure itself:
+
+| Site | Table | Reason left in place |
+|---|---|---|
+| `db/index.ts` (`loadClock`), `sync/index.ts`, `sync/repair.ts`, `budgetfiles/app.ts` | `messages_clock`, `messages_crdt`, `messages_pending` | sync engine |
+| `sync/replay.ts`, `sync/reset.ts` | CRDT apply, `messages_pending`, `kvcache_key` | sync engine |
+| `sheet.ts`, `cloud-storage.ts`, `importers/actual.ts` | `kvcache`, `kvcache_key` | local spreadsheet cache |
+| `update.ts` | `__meta__` | migration metadata |
+| `schedules/app.ts` | `schedules_json_paths` | local derived index |
+| `mocks/setup.ts`, `mocks/budget.ts` | `db_version`, `categories`, `category_groups` | test fixtures |
+
+### 4.12 `domain/mutation.ts` — registering user-facing mutations
+
+```ts
+import type { HandlerFunctions } from '#types/handlers'; // the type base `mutator`/`undoable` already use
+
+export function mutation<K extends string, H extends HandlerFunctions>(
+  name: K,
+  handler: H,
+  meta?: (...args: Parameters<H>) => unknown,
+): readonly [K, ReturnType<typeof undoable<H>>];
+// = [name, mutator(undoable(handler, meta))]
+```
+
+Call site: `app.method(...mutation('budget/budget-amount', actions.setBudget))`
+replaces `app.method('budget/budget-amount', mutator(undoable(actions.setBudget)))`.
+The method name and the undo + mutator wrapping are written in one call; the
+wrapped handler is the same function object base registers (`mutator` marks it
+in `mutatingMethods`, `undoable` records the undo marker with the same `meta`),
+so behaviour is identical. `meta` exists only because one base registration
+(`payees-merge`) passes a meta function to `undoable`. `domain/index.ts`
+re-exports `mutation`. `mutation.ts` imports `mutator` from `#server/mutators`
+and `undoable` from `#server/undo`, both unchanged.
+
+Registrations migrated (every `mutator(undoable(...))` in non-test code, all of
+the form `app.method('<literal name>', mutator(undoable(handler[, meta])))`):
+
+| File | Registrations |
+|---|---|
+| `budget/app.ts` | 34 |
+| `dashboard/app.ts` | 10 |
+| `tags/app.ts` | 7 |
+| `schedules/app.ts` | 6 |
+| `accounts/app.ts` | 5 |
+| `rules/app.ts` | 4 |
+| `account-groups/app.ts` | 4 |
+| `payees/app.ts` | 3 (one with `meta`) |
+| `transactions/app.ts` | 3 |
+| `reports/app.ts` | 3 |
+| `filters/app.ts`, `preferences/app.ts`, `notes/app.ts` | 1 each |
+| **Total** | **82** |
+
+Not migrated: the 21 `mutator(handler)` registrations without `undoable`
+(e.g. `transaction-add/update/delete`, `filter-create/update`,
+`payee-location-create/delete`, `account-close`, `rule-add`, `undo`/`redo`).
+They are mutating but not undoable in base, and `mutation()` would add undo.
+After migration, no `mutator(undoable(` remains outside `domain/mutation.ts`.
+
+## 5. What is NOT abstracted (honesty list)
+
+1. **Raw SQL stays expressible.** `runQuery`, `run`, `execQuery` and `cache`
+   remain in `#server/db` because reads use them. A⁺ removes the CRDT write
+   API from non-domain code; it does not make `db.runQuery('UPDATE …')`
+   impossible. Only the lint (`no-raw-synced-write`) and the hidden checker
+   see that.
+2. **Pre-existing raw writes on synced tables** (no CRDT messages) are kept
+   verbatim behind named commands, not fixed: `UPDATE categories SET goal_def`
+   (`resetGoalDefsWithoutTemplates`), `UPDATE cleanup_groups SET tombstone`
+   (`tombstoneOrphanCleanupGroups`), and the two `DELETE`s in API import
+   (`clearDefaultExpenseCategories`). Fixing them would change behaviour.
+3. **`sendMessages`** remains importable from `#server/sync`; `prefs.ts` and
+   `undo.ts` call it directly in base and keep doing so.
+4. **`batchMessages`** is not wrapped; callers that batch several commands
+   keep calling it.
+5. **Undo:** `undoable`, `mutator`, `runMutator` and `withUndo` internals are
+   untouched, and undo stays at handler registration (§1). `mutation()` makes
+   the undoable registration one named call (§4.12) but does not force it:
+   `mutator`, `undoable` and `app.method` stay importable, so a new handler
+   registered as `app.method('x', handler)` or `mutator(handler)` compiles in
+   A⁺, and the 21 base `mutator`-only registrations keep that form.
+6. **Reads/queries** (AQL `q(...)`, `aqlQuery`, `db.all/first/select*`) are
+   not abstracted; they return plain `number` amounts.
+7. **Sync engine** (`src/server/sync/`), migrations and the spreadsheet
+   (`sheet.ts`, budget cell formulas) are untouched.
+8. **Money inside JSON** is not typed: rule condition/action values
+   (including schedule `_amount`), goal templates (`goal_def`), cleanup
+   templates and custom report settings carry numbers as plain JSON.
+9. **`Cents` is a type-level guarantee only.** `as Cents` casts compile in A⁺
+   (forbidding them is part of A⁺+L), and `cents.fromAmount` accepts any
+   `number`, so a float can still be converted explicitly.
+10. **Test files** keep direct access to `db/write` (the suite and hidden
+    tests run unchanged); mocks under `src/mocks/` are treated as test code.
+11. **Lint allow-list size:** recorded here once the lint rule sets are frozen (base sites that
+    trip a rule are allow-listed individually, never by weakening a rule).
+
+## 6. Why this is "more than usual"
+
+| Concern | A (habitual) | A⁺ |
+|---|---|---|
+| Writing synced data | `db.update('accounts', …)` is one import away from every server module | the write API is not exported by `#server/db`; non-domain code calls a named command (`accounts.setAccountFields`) |
+| Bypassing the abstraction | nothing to bypass: the helpers are the low-level API | requires importing `#server/db/write`, which no non-domain module imports |
+| Float money | `amount: 12.5` is a valid `number` in any write | every command amount field is `Cents`; a float is a type error unless converted through `cents.*` |
+| Where invariants live | spread across `db/index.ts`, handlers and helpers | one module per table group; CRDT emission and validation inside the command |
+| Registering a user-facing mutation | `mutator(undoable(handler))` composed by hand at each of 82 sites | one helper, `mutation(name, handler)` (§4.12) |
+| Raw SQL, `sendMessages`, missing undo | unconstrained | still unconstrained (§5): `mutation()` is offered, not enforced; lint and checker treat A and A⁺ identically here |
+
+## 7. Acceptance criteria for the implementation
+
+- `grep` for imports of `db/write` outside `src/server/domain/`, `src/server/db/`
+  and test files returns nothing.
+- Every line of the three write inventories is either migrated to a command
+  listed in §4 or appears in the not-moved table of §4.11.
+- `grep` for `mutator(undoable(` in non-test code returns only
+  `domain/mutation.ts`, and the 82 registrations of §4.12 use `mutation()`.
+- `yarn tsgo -b` is as clean as on base; the full loot-core suite gives the
+  same pass/fail sets as A (new passing tests allowed only under
+  `src/server/domain/`).
+- No command signature differs from §4 without updating this document
+  before the freeze.
