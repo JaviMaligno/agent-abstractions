@@ -1,0 +1,319 @@
+"""Run one agent on one task inside a per-condition Docker image, and schedule many.
+
+Layout of a run dir: runs/<agent>/<cond>/<task>/<pass>/ with
+  transcript.jsonl  raw agent stdout (stream-json / codex --json)
+  stderr.log        agent stderr
+  diff.patch        `git diff --cached HEAD` after the agent stopped
+  agent.json        {status, usage, wall_s, started_at, image_digest, cli_version, ...}
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+from aa import config
+from aa.agents import Outcome, Usage, parse_stream
+
+DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
+PROMPT_TEMPLATE = Path(__file__).with_name("prompt.md")
+CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
+CODEX_AUTH = Path.home() / ".codex" / "auth.json"
+CLI_VERSIONS = {"claude": "2.1.289", "codex": "0.159.3"}
+CPUS = "2"
+MEMORY = "6g"
+SCHEDULE_SEED = 20261005
+BACKOFF_START_S = 60
+BACKOFF_CAP_S = 30 * 60
+TERMINAL = ("ok", "timeout")
+
+
+def image_tag(cond: str) -> str:
+    return f"aa-actual:{cond}"
+
+
+# --------------------------------------------------------------------------- image
+
+def build_image(cond: str, variant: Path | None = None) -> str:
+    """docker build aa-actual:<cond> from work/variants/<cond> (copied as `variant/`)."""
+    if cond not in config.CONDITIONS:
+        raise ValueError(f"unknown condition {cond!r}")
+    variant = variant or config.WORK / "variants" / cond
+    if not (variant / ".git").exists():
+        raise FileNotFoundError(f"{variant} is not a built variant; run `aa variant build {cond}`")
+    config.WORK.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=config.WORK, prefix=f"imgctx-{cond}-") as ctx:
+        shutil.copytree(variant, Path(ctx) / "variant", symlinks=True,
+                        ignore=shutil.ignore_patterns("node_modules"))
+        shutil.copy(DOCKERFILE, Path(ctx) / "Dockerfile")
+        subprocess.run(["docker", "build", "--build-arg", f"COND={cond}",
+                        "-t", image_tag(cond), ctx], check=True)
+    return image_tag(cond)
+
+
+def image_digest(tag: str) -> str | None:
+    r = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+# --------------------------------------------------------------------------- prompt
+
+def render_prompt(statement: str) -> str:
+    return PROMPT_TEMPLATE.read_text().replace("<statement.md contents>", statement.strip())
+
+
+# --------------------------------------------------------------------------- commands
+
+def agent_command(agent: str) -> str:
+    """Shell command that runs the agent inside the container, stdout -> /out/transcript.jsonl."""
+    model = config.MODELS[agent]
+    if agent == "claude":
+        return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
+                f"--output-format stream-json --verbose --permission-mode bypassPermissions "
+                f"--max-turns {config.TURN_LIMIT} > /out/transcript.jsonl 2> /out/stderr.log")
+    if agent == "codex":
+        return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
+                f'--skip-git-repo-check "$(cat /task/prompt.txt)" < /dev/null '
+                f"> /out/transcript.jsonl 2> /out/stderr.log")
+    raise ValueError(f"unknown agent {agent!r}")
+
+
+def container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S) -> str:
+    """Apply the task revert, run the agent under `timeout`, always dump the diff.
+
+    The agent's exit code is written to /out/exit_code (124 = wall-clock timeout).
+    """
+    setup = ""
+    if agent == "claude":
+        setup = "mkdir -p /tmp/cc && "
+    elif agent == "codex":
+        # CODEX_HOME must be writable (sessions/logs); seed it with auth.json only.
+        setup = "mkdir -p /tmp/codexhome && cp /codex-auth/auth.json /tmp/codexhome/auth.json && "
+    return (
+        "set -u; cd /work/actual && "
+        "git apply /task/revert.patch && git add -A && git commit -qm start && "
+        f"{setup}timeout {wall_limit_s} bash -c '{_sq(agent_command(agent))}'; "
+        "echo $? > /out/exit_code; "
+        "git add -A && git diff --cached HEAD > /out/diff.patch"
+    )
+
+
+def _sq(s: str) -> str:
+    """Escape for embedding inside a single-quoted bash string."""
+    return s.replace("'", "'\"'\"'")
+
+
+def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, task_dir: Path,
+                out_dir: Path, codex_auth_dir: Path | None = None,
+                wall_limit_s: int = config.WALL_LIMIT_S) -> list[str]:
+    name = f"aa-{agent}-{cond}-{task_id}-{pass_idx}"
+    argv = ["docker", "run", "--rm", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
+            "-v", f"{task_dir}:/task:ro", "-v", f"{out_dir}:/out"]
+    if agent == "claude":
+        # Credentials only: empty config dir, token through the environment
+        # (value inherited from the host process env, never on the argv).
+        argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
+    elif agent == "codex":
+        if codex_auth_dir is None:
+            raise ValueError("codex needs codex_auth_dir")
+        argv += ["-v", f"{codex_auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
+    argv += [image_tag(cond), "bash", "-lc", container_script(agent, wall_limit_s)]
+    return argv
+
+
+# --------------------------------------------------------------------------- one run
+
+def run_dir(agent: str, cond: str, task_id: str, pass_idx: int) -> Path:
+    return config.RUNS / agent / cond / task_id / str(pass_idx)
+
+
+def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage) -> str:
+    """Final run status from the parsed stream plus the container's exit code."""
+    # A wall-clock kill truncates the stream (the parser then says infra), so
+    # exit 124 takes precedence.
+    if exit_code == 124:
+        return "timeout"
+    if outcome == "infra":
+        return "infra"
+    if outcome == "timeout" or usage.turns >= config.TURN_LIMIT:
+        return "timeout"
+    if exit_code is None:
+        return "infra"  # container died before the agent finished
+    if exit_code != 0 and usage.turns == 0:
+        return "infra"  # agent crashed before doing anything (auth, CLI error)
+    return "ok"
+
+
+def _prepare_task_dir(task_id: str, dst: Path) -> None:
+    src = config.TASKS / task_id
+    dst.mkdir(parents=True, exist_ok=True)
+    shutil.copy(src / "revert.patch", dst / "revert.patch")
+    (dst / "prompt.txt").write_text(render_prompt((src / "statement.md").read_text()))
+
+
+def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
+            wall_limit_s: int = config.WALL_LIMIT_S) -> Path:
+    """Run the agent once; returns the run dir (always contains agent.json)."""
+    out = run_dir(agent, cond, task_id, pass_idx)
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory(prefix="aa-task-") as tmp:
+        tmp = Path(tmp)
+        task_dir = tmp / "task"
+        _prepare_task_dir(task_id, task_dir)
+        auth_dir = None
+        if agent == "claude":
+            env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_TOKEN_FILE.read_text().strip()
+        elif agent == "codex":
+            auth_dir = tmp / "codex-auth"
+            auth_dir.mkdir()
+            shutil.copy(CODEX_AUTH, auth_dir / "auth.json")
+        argv = docker_argv(agent, cond, task_id, pass_idx, task_dir, out, auth_dir, wall_limit_s)
+        started = datetime.now(timezone.utc)
+        t0 = time.monotonic()
+        # Grace on top of the in-container `timeout` for setup and diff dump.
+        try:
+            proc = subprocess.run(argv, env=env, capture_output=True, text=True,
+                                  timeout=wall_limit_s + 300)
+            docker_rc, docker_err = proc.returncode, proc.stderr[-4000:]
+        except subprocess.TimeoutExpired:
+            subprocess.run(["docker", "rm", "-f", argv[argv.index("--name") + 1]],
+                           capture_output=True)
+            docker_rc, docker_err = None, "host timeout"
+        wall_s = round(time.monotonic() - t0, 1)
+    exit_file = out / "exit_code"
+    exit_code = int(exit_file.read_text().strip()) if exit_file.exists() else None
+    transcript = out / "transcript.jsonl"
+    lines = transcript.read_text().splitlines() if transcript.exists() else []
+    usage, outcome = parse_stream(agent, lines)
+    status = classify_status(outcome, exit_code, usage)
+    (out / "agent.json").write_text(json.dumps({
+        "agent": agent, "cond": cond, "task": task_id, "pass": pass_idx,
+        "status": status, "outcome": outcome, "exit_code": exit_code,
+        "docker_rc": docker_rc, "docker_stderr": docker_err if status == "infra" else "",
+        "usage": asdict(usage), "wall_s": wall_s, "started_at": started.isoformat(),
+        "image_digest": image_digest(image_tag(cond)), "cli_version": CLI_VERSIONS[agent],
+        "model": config.MODELS[agent],
+    }, indent=2) + "\n")
+    return out
+
+
+def read_status(path: Path) -> str | None:
+    f = path / "agent.json"
+    if not f.exists():
+        return None
+    try:
+        return json.loads(f.read_text()).get("status")
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+# --------------------------------------------------------------------------- scheduler
+
+@dataclass(frozen=True)
+class Job:
+    agent: str
+    cond: str
+    task: str
+    pass_idx: int
+
+
+def build_queue(agent: str, conds: Iterable[str], tasks: Iterable[str], passes: int,
+                seed: int = SCHEDULE_SEED) -> list[Job]:
+    """for pass, for task, conditions shuffled with a fixed seed (quota drift hits all
+    conditions equally)."""
+    conds, tasks = list(conds), list(tasks)
+    rng = random.Random(seed)
+    q: list[Job] = []
+    for p in range(passes):
+        for t in tasks:
+            order = conds[:]
+            rng.shuffle(order)
+            q += [Job(agent, c, t, p) for c in order]
+    return q
+
+
+def backoff_s(attempt: int) -> int:
+    """60 s, 120, 240, ... capped at 30 min. attempt starts at 0."""
+    return min(BACKOFF_START_S * (2 ** attempt), BACKOFF_CAP_S)
+
+
+@dataclass
+class Scheduler:
+    """Runs a queue with N workers; skips finished runs; re-queues `infra` with backoff.
+
+    `run` and `sleep` are injectable for tests.
+    """
+    jobs: list[Job]
+    workers: int = config.CONCURRENCY
+    run: Callable[[Job], Path] = field(
+        default=lambda j: run_one(j.agent, j.cond, j.task, j.pass_idx))
+    sleep: Callable[[float], None] = time.sleep
+    status_of: Callable[[Job], str | None] = field(
+        default=lambda j: read_status(run_dir(j.agent, j.cond, j.task, j.pass_idx)))
+    max_infra_attempts: int | None = None
+    log: Callable[[str], None] = print
+
+    def execute(self) -> dict[Job, str]:
+        pending = [j for j in self.jobs if self.status_of(j) not in TERMINAL]
+        results: dict[Job, str] = {j: self.status_of(j) for j in self.jobs if j not in pending}
+        lock = threading.Lock()
+        attempts: dict[Job, int] = {}
+        # A global pause: when any run hits infra (quota), all workers wait.
+        pause_until = [0.0]
+
+        def worker() -> None:
+            while True:
+                with lock:
+                    if not pending:
+                        return
+                    job = pending.pop(0)
+                    wait = pause_until[0] - time.monotonic()
+                if wait > 0:
+                    self.sleep(wait)
+                path = self.run(job)
+                status = read_status(path) if isinstance(path, Path) else None
+                status = status or "infra"
+                with lock:
+                    if status == "infra":
+                        n = attempts.get(job, 0)
+                        attempts[job] = n + 1
+                        if self.max_infra_attempts is not None and n + 1 >= self.max_infra_attempts:
+                            results[job] = status
+                            self.log(f"{job}: infra, giving up after {n + 1} attempts")
+                            continue
+                        delay = backoff_s(n)
+                        pause_until[0] = max(pause_until[0], time.monotonic() + delay)
+                        pending.append(job)
+                        self.log(f"{job}: infra, re-queued (backoff {delay}s)")
+                    else:
+                        results[job] = status
+                        self.log(f"{job}: {status}")
+
+        threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, self.workers))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        return results
+
+
+def run_all(agent: str, conds: Iterable[str], tasks: Iterable[str] | str, passes: int,
+            workers: int = config.CONCURRENCY) -> dict[Job, str]:
+    """Entry point for `aa run`. tasks='all' -> every tasks/<id>/task.json."""
+    if tasks == "all":
+        tasks = sorted(p.parent.name for p in config.TASKS.glob("*/task.json"))
+    q = build_queue(agent, conds, tasks, passes)
+    return Scheduler(q, workers=workers).execute()
