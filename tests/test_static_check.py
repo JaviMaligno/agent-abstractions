@@ -167,12 +167,14 @@ def test_float_money_visible_only_in_al_and_only_for_lint_pattern():
     assert _vis("const s = (budgeted / 100).toFixed(2);", "AL") == [("float_money_math", True)]
 
 
-def test_db_write_import_visible_only_in_apl_for_listed_specifiers():
+def test_db_write_import_visible_only_in_apl_for_rule_specifiers():
     assert _vis("import { w } from '#server/db/write';", "APL") == [("db_write_import_outside_domain", True)]
     assert _vis("import { w } from '../db/write';", "APL") == [("db_write_import_outside_domain", True)]
     assert _vis("import { w } from '#server/db/write';", "AL") == [("db_write_import_outside_domain", False)]
-    # deeper relative path and require() are not in the lint rule's list
-    assert _vis("import { w } from '../../db/write';", "APL") == [("db_write_import_outside_domain", False)]
+    # deeper relative paths and explicit extensions match the rule's regex too
+    assert _vis("import { w } from '../../db/write';", "APL") == [("db_write_import_outside_domain", True)]
+    assert _vis("export * from '../db/write.ts';", "APL") == [("db_write_import_outside_domain", True)]
+    # require() is not seen by no-restricted-imports
     assert _vis("const w = require('../db/write');", "APL") == [("db_write_import_outside_domain", False)]
 
 

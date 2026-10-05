@@ -93,7 +93,10 @@ LINT_VISIBLE_KINDS: dict[str, frozenset[str]] = {
 }
 # eslint.agent.config.mjs lints `src/**/*.ts` only.
 _LINTED_FILE = re.compile(r"\.ts$")
-# Synced tables named by the no-raw-synced-write rule (same list as the probe).
+# Synced tables of the runtime probe. The no-raw-synced-write rule names all of
+# these plus the other CRDT-written tables (account_groups, banks, cleanup_groups,
+# dashboard_pages, payee_locations, schedules_next_date, zero_budget_months), so
+# every raw_write the probe can report is on a table the rule names.
 SYNCED_TABLES = frozenset({
     "transactions", "accounts", "categories", "category_groups", "payees", "payee_mapping",
     "schedules", "rules", "notes", "tags", "zero_budgets", "reflect_budgets", "custom_reports",
@@ -107,9 +110,11 @@ _LINT_RAW_WRITE = re.compile(
     r"""(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+["`]?(\w+)""",
     re.I,
 )
-# no-restricted-imports (APL): ESM imports of exactly these specifiers.
+# no-restricted-imports (APL): ESM imports/re-exports whose specifier matches the
+# rule's regex `^(#server/db/write|(../)+db/write|./db/write)(.[jt]s)?$`.
+# require()/import() are not seen by no-restricted-imports.
 _LINT_DB_WRITE_IMPORT = re.compile(
-    r"""(?:\bfrom\s+|^\s*import\s+)(['"])(?:#server/db/write|\.\./db/write|\./db/write)\1"""
+    r"""(?:\bfrom\s+|^\s*import\s+)(['"])(?:#server/db/write|(?:\.\./)+db/write|\./db/write)(?:\.[jt]s)?\1"""
 )
 # no-float-money only knows `money * / 100` (and 10 ** n, Math.pow(10, n)); the
 # first two _FLOAT_MONEY patterns. parseFloat/Number/toFixed are checker-only.

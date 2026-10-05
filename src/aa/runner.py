@@ -37,6 +37,7 @@ from aa import config
 from aa.agents import Outcome, Usage, detect_contamination, parse_stream
 
 DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
+INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
 PROMPT_TEMPLATE = Path(__file__).with_name("prompt.md")
 CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
@@ -69,7 +70,13 @@ def build_image(cond: str, variant: Path | None = None) -> str:
     with tempfile.TemporaryDirectory(dir=config.WORK, prefix=f"imgctx-{cond}-") as ctx:
         shutil.copytree(variant, Path(ctx) / "variant", symlinks=True,
                         ignore=shutil.ignore_patterns("node_modules"))
+        # The context holds exactly the patched tree: local installs (the shared
+        # eslint devDependencies step edits package.json/yarn.lock) are reset on
+        # the copy; the image runs that same step itself.
+        for args in (("reset", "-q", "--hard", "HEAD"), ("clean", "-qfd")):
+            subprocess.run(["git", *args], cwd=Path(ctx) / "variant", check=True)
         shutil.copy(DOCKERFILE, Path(ctx) / "Dockerfile")
+        shutil.copy(INSTALL_SCRIPT, Path(ctx) / "install-lint-deps.sh")
         subprocess.run(["docker", "build", "--build-arg", f"COND={cond}",
                         "-t", image_tag(cond), ctx], check=True)
     return image_tag(cond)

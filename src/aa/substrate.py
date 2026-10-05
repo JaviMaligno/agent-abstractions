@@ -55,3 +55,20 @@ def build_variant(cond: str) -> Path:
     dst = fresh_repo(base, WORK / "variants" / cond)
     apply_patches(dst, CONDITION_PATCHES[cond])
     return dst
+
+
+INSTALL_SCRIPT = PATCHES.parent / "docker" / "install-lint-deps.sh"
+
+
+def install_variant(cond: str) -> Path:
+    """Install a built variant the way the Docker image does (install-lint-deps.sh).
+
+    The eslint devDependencies land in the working tree only (package.json and
+    yarn.lock modified, never committed), so the variant's commits stay exactly
+    base + patches; the change is identical in all four conditions.
+    """
+    tree = WORK / "variants" / cond
+    if not (tree / ".git").exists():
+        raise FileNotFoundError(f"{tree} is not a built variant; run `aa variant build {cond}`")
+    subprocess.run(["bash", str(INSTALL_SCRIPT)], cwd=tree, check=True)
+    return tree

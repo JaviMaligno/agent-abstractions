@@ -22,11 +22,11 @@ USER root
 COPY --chown=node:node variant/ /work/actual/
 USER node
 WORKDIR /work/actual
-# The eslint devDependencies are installed in all four images, with the same
-# pinned versions (configured only in AL/APL), so the environments differ only
-# by the patches. A failure here must fail the build; the version check proves
-# the binary is resolvable from loot-core.
-RUN yarn install --immutable \
- && cd packages/loot-core \
- && yarn add -D eslint@9.39.5 @typescript-eslint/parser@8.71.0 typescript-eslint@8.71.0 --mode=skip-build \
- && yarn eslint --version
+# Shared install step (substrate/docker/install-lint-deps.sh, also used by
+# `aa variant install` for local trees): `yarn install --immutable`, then the
+# eslint devDependencies with the same pinned versions in all four images
+# (configured only in AL/APL), so the environments differ only by the patches.
+# A failure here must fail the build; the version check proves the binary is
+# resolvable from loot-core.
+COPY --chown=node:node install-lint-deps.sh /home/node/install-lint-deps.sh
+RUN bash /home/node/install-lint-deps.sh

@@ -21,6 +21,12 @@ def _cmd_variant_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_variant_install(args: argparse.Namespace) -> int:
+    from aa.substrate import install_variant
+    print(install_variant(args.cond))
+    return 0
+
+
 def _suite_tree(cond: str) -> Path:
     # Condition A runs on the base checkout itself (the lint-script patch does not
     # touch tests and base already has node_modules); other conditions run on
@@ -296,6 +302,10 @@ def build_parser() -> argparse.ArgumentParser:
     vb = vp.add_parser("build", help="build work/variants/<cond>")
     vb.add_argument("cond", choices=config.CONDITIONS)
     vb.set_defaults(func=_cmd_variant_build)
+    vi = vp.add_parser("install", help="install work/variants/<cond> as the Docker image does "
+                                       "(yarn install --immutable + pinned eslint devDependencies)")
+    vi.add_argument("cond", choices=config.CONDITIONS)
+    vi.set_defaults(func=_cmd_variant_install)
 
     sup = sub.add_parser("suite", help="loot-core vitest suite").add_subparsers(dest="cmd", required=True)
     sb = sup.add_parser("baseline", help="run full suite, write work/baseline-<cond>.json")
