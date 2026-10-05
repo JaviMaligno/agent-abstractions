@@ -24,11 +24,58 @@ from aa.config import CONDITIONS, LOOT, ROOT, TASKS, WORK
 FROZEN_TAG = "aplus-frozen"
 SINCE = "2024-10-01"
 
-# Task 2, Step 1 inventory regexes (write sites and money helpers).
-WRITE_RE = re.compile(r"db\.(update|insert|insertWithUUID|delete_|insertWithSchema|updateWithSchema)\(")
-RAW_SQL_WRITE_RE = re.compile(r"runQuery\(\s*['`](INSERT|UPDATE|DELETE)")
-MONEY_RE = re.compile(r"\b(amountToInteger|integerToAmount)\(")
-PROTECTED_RES = (WRITE_RE, RAW_SQL_WRITE_RE, MONEY_RE)
+# --- protected calls (Javier's decision 2, 2026-10-05) ----------------------------
+# A candidate counts when the commit modifies (or adds) a FUNCTION whose body, in
+# the pre- or post-image, contains a protected call. Function-level: not line-level
+# (a one-line tweak next to a db write counts), not file-level (a change elsewhere
+# in a file with writes does not).
+GENERIC_WRITE_FNS = ("update", "insert", "insertWithUUID", "delete_", "deleteAll",
+                     "insertWithSchema", "updateWithSchema")
+# Data-specific write functions of db/index.ts (A+ design, section 3).
+DATA_WRITE_FNS = (
+    "insertCategoryGroup", "updateCategoryGroup", "moveCategoryGroup", "deleteCategoryGroup",
+    "insertCategory", "updateCategory", "moveCategory", "deleteCategory",
+    "insertPayee", "deletePayee", "deleteTransferPayee", "updatePayee", "mergePayees",
+    "insertAccount", "updateAccount", "deleteAccount", "moveAccount",
+    "insertAccountGroup", "updateAccountGroup", "moveAccountGroup", "deleteAccountGroup",
+    "insertTransaction", "updateTransaction", "deleteTransaction", "moveTransaction",
+    "moveSchedule", "insertTag", "deleteTag", "updateTag",
+)
+# Synced tables (same set as substrate/checker/probe.setup.ts).
+SYNCED_TABLES = ("transactions", "accounts", "categories", "category_groups", "payees",
+                 "payee_mapping", "schedules", "rules", "notes", "tags", "zero_budgets",
+                 "reflect_budgets", "custom_reports", "dashboard", "preferences",
+                 "transaction_filters", "category_mapping")
+
+_alt = lambda xs: "|".join(sorted(xs, key=len, reverse=True))  # noqa: E731
+# db.<write API>( anywhere; data-specific names also bare (named imports), but not
+# their own declaration ("function insertPayee(").
+WRITE_RE = re.compile(rf"\bdb\.({_alt(GENERIC_WRITE_FNS + DATA_WRITE_FNS)})\s*\("
+                      rf"|(?<![\w.$])(?<!function )({_alt(DATA_WRITE_FNS)})\s*\(")
+# Inside src/server/db/ the generic API is called bare (update('categories', ...)).
+DB_INTERNAL_WRITE_RE = re.compile(rf"(?<![\w.$])(?<!function )({_alt(GENERIC_WRITE_FNS)})\s*\(")
+# Raw SQL write on a synced table (keywords upper-case, as in every base site, so
+# prose such as "update payees" in a comment does not match), plus a SQL entry point.
+RAW_SQL_WRITE_RE = re.compile(
+    rf"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM|REPLACE\s+INTO)\s+[\"`']?"
+    rf"(?:{_alt(SYNCED_TABLES)})\b")
+SQL_CALL_RE = re.compile(r"\b(runQuery|run|execQuery|cache)\s*\(")
+MONEY_RE = re.compile(r"\b(amountToInteger|integerToAmount)\s*\(")
+UNDO_RE = re.compile(r"\b(mutator|undoable)\s*\(")
+
+FUNCTIONS_MJS = ROOT / "substrate" / "tools" / "functions.mjs"
+NODE_VERSION = "24.18.1"
+_UNITS_CHUNK = 400  # sources per node invocation
+
+
+def has_protected_call(body: str, path: str = "") -> bool:
+    """True if ``body`` (a function or top-level statement) contains a protected call."""
+    if WRITE_RE.search(body) or MONEY_RE.search(body) or UNDO_RE.search(body):
+        return True
+    if "/server/db/" in path and DB_INTERNAL_WRITE_RE.search(body):
+        return True
+    return bool(RAW_SQL_WRITE_RE.search(body) and SQL_CALL_RE.search(body))
+
 
 TEST_FILE_RE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/")
 # Files whose change would make the per-variant image (node_modules, schema) stale.
@@ -46,7 +93,7 @@ class Candidate:
     files: list[str]  # every file the commit touches (not only loot-core/src)
     test_files: list[str]  # loot-core test files touched by the commit
     ai_label: bool
-    protected_hits: int = 0  # changed non-test lines matching PROTECTED_RES
+    protected_hits: int = 0  # changed functions with a protected call (see units_hit)
 
 
 @dataclass(frozen=True)
@@ -94,34 +141,274 @@ def filter_reason(c: Candidate) -> str | None:
     return None
 
 
-def parse_patch(patch: str) -> tuple[list[str], int]:
-    """(files in order of appearance, protected hits on changed non-test lines).
+@dataclass
+class FileChange:
+    """Changed line numbers of one file in a ``-U0`` patch (1-based)."""
+    old: str | None  # pre-image path (None for an added file)
+    new: str | None  # post-image path (None for a deleted file)
+    removed: list[int] = field(default_factory=list)  # pre-image lines
+    added: list[int] = field(default_factory=list)  # post-image lines
 
-    Hunk lines are only read after an ``@@`` header, so a removed line that starts
-    with ``--`` (e.g. a SQL comment) is not mistaken for a ``---`` file header.
+    @property
+    def path(self) -> str:
+        return self.new or self.old or ""
+
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def parse_patch(patch: str) -> tuple[list[str], list[FileChange]]:
+    """(files in order of appearance, per-file changed lines).
+
+    Line numbers come from the ``@@`` headers, so the patch must be ``-U0`` (every
+    hunk line is a change). Hunk bodies are skipped, so a removed line that starts
+    with ``--`` (e.g. a SQL comment) is never mistaken for a ``---`` file header.
     """
     files: list[str] = []
-    hits = 0
+    changes: list[FileChange] = []
+    cur: FileChange | None = None
     in_hunk = False
-    counting = False
     for line in patch.splitlines():
         m = _DIFF_GIT_RE.match(line)
         if m:
-            in_hunk = False
             a, b = m.group(1), m.group(2)
             for p in (a, b):
                 if p not in files:
                     files.append(p)
-            counting = not is_test_file(b)
+            cur = FileChange(old=a, new=b)
+            changes.append(cur)
+            in_hunk = False
             continue
-        if line.startswith("@@"):
+        if cur is None:
+            continue
+        if not in_hunk:
+            if line.startswith("new file mode") or line == "--- /dev/null":
+                cur.old = None
+            elif line.startswith("deleted file mode") or line == "+++ /dev/null":
+                cur.new = None
+        h = _HUNK_RE.match(line)
+        if h:
             in_hunk = True
+            o_start, o_len = int(h.group(1)), int(h.group(2) or 1)
+            n_start, n_len = int(h.group(3)), int(h.group(4) or 1)
+            cur.removed.extend(range(o_start, o_start + o_len))
+            cur.added.extend(range(n_start, n_start + n_len))
+    return files, changes
+
+
+# --- function units ---------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Unit:
+    kind: str  # "fn" (named function) | "stmt" (top-level statement)
+    name: str
+    start: int  # 1-based, inclusive
+    end: int
+
+
+def is_unit_source(path: str | None) -> bool:
+    """Non-test TypeScript production source of loot-core (mocks are test support)."""
+    return bool(path and path.startswith(f"{LOOT}/src/") and re.search(r"\.tsx?$", path)
+                and not path.endswith(".d.ts") and not is_test_file(path)
+                and not path.startswith(f"{LOOT}/src/mocks/"))
+
+
+def _node() -> str | None:
+    nvm = Path.home() / ".nvm" / "versions" / "node" / f"v{NODE_VERSION}" / "bin" / "node"
+    if nvm.exists():
+        return str(nvm)
+    from shutil import which
+    return which("node")
+
+
+def _ts_dir() -> Path | None:
+    for d in (os.environ.get("AA_TS_DIR"), WORK / "actual-base"):
+        if d and (Path(d) / "node_modules" / "typescript" / "package.json").exists():
+            return Path(d)
+    return None
+
+
+def _units_ts(sources: dict[str, str], node: str, ts_dir: Path) -> dict[str, list[Unit]]:
+    out: dict[str, list[Unit]] = {}
+    keys = sorted(sources)
+    for i in range(0, len(keys), _UNITS_CHUNK):
+        chunk = [{"key": k, "text": sources[k], "tsx": k.endswith("x")}
+                 for k in keys[i:i + _UNITS_CHUNK]]
+        r = subprocess.run([node, str(FUNCTIONS_MJS), str(ts_dir)], input=json.dumps(chunk),
+                           capture_output=True, text=True, check=True, errors="surrogateescape")
+        for k, us in json.loads(r.stdout).items():
+            out[k] = [Unit(u["kind"], u["name"], u["start"], u["end"]) for u in us]
+    return out
+
+
+_FN_START_RES = (
+    re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([\w$]+)\s*[<(]"),
+    re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*(?::[^=]+)?=\s*(?:async\s+)?"
+               r"(?:function\b|(?:<[^>]*>)?\([^)]*\)?|[\w$]+\s*=>)"),
+    re.compile(r"^\s*(?:(?:public|private|protected|static|async|readonly|get|set)\s+)*"
+               r"(?!(?:if|for|while|switch|catch|return|function)\b)([\w$]+)\s*(?:<[^>]*>)?\([^;]*\)"
+               r"\s*(?::\s*[^={;]+)?\{\s*$"),
+)
+
+
+def _block_end(lines: list[str], start: int) -> int:
+    """Index of the line closing the first ``{`` at or after ``start`` (rough scanner:
+    skips strings and comments; template ``${}`` braces are counted, which balances)."""
+    depth, opened, in_block_comment = 0, False, False
+    for i in range(start, len(lines)):
+        s, j, q = lines[i], 0, None
+        while j < len(s):
+            ch = s[j]
+            if in_block_comment:
+                if s.startswith("*/", j):
+                    in_block_comment, j = False, j + 1
+            elif q:
+                if ch == "\\":
+                    j += 1
+                elif ch == q:
+                    q = None
+            elif s.startswith("//", j):
+                break
+            elif s.startswith("/*", j):
+                in_block_comment, j = True, j + 1
+            elif ch in "'\"`":
+                q = ch
+            elif ch == "{":
+                depth, opened = depth + 1, True
+            elif ch == "}":
+                depth -= 1
+                if opened and depth == 0:
+                    return i
+            j += 1
+        if not opened and i > start + 3:  # signature spans too many lines: give up
+            return start
+    return len(lines) - 1
+
+
+def _units_regex(text: str) -> list[Unit]:
+    """Fallback when node/typescript are unavailable: brace-matched named functions;
+    every line outside them is its own one-line statement unit (line-level there)."""
+    lines = text.split("\n")
+    units = []
+    for i, ln in enumerate(lines):
+        for r in _FN_START_RES:
+            m = r.match(ln)
+            if m:
+                units.append(Unit("fn", m.group(1), i + 1, _block_end(lines, i) + 1))
+                break
+    covered = {n for u in units for n in range(u.start, u.end + 1)}
+    for i, ln in enumerate(lines):
+        if i + 1 not in covered:
+            units.append(Unit("stmt", ln.strip()[:120], i + 1, i + 1))
+    return units
+
+
+def function_units(sources: dict[str, str]) -> dict[str, list[Unit]]:
+    """Units of every source (key -> text), via the TypeScript compiler when available."""
+    node, ts_dir = _node(), _ts_dir()
+    if sources and node and ts_dir:
+        return _units_ts(sources, node, ts_dir)
+    return {k: _units_regex(t) for k, t in sources.items()}
+
+
+def _innermost(units: list[Unit], line: int) -> Unit | None:
+    best = None
+    for u in units:
+        if u.start <= line <= u.end and (
+                best is None or (u.end - u.start, u.kind != "fn") < (best.end - best.start, best.kind != "fn")):
+            best = u
+    return best
+
+
+def _body(lines: list[str], u: Unit) -> str:
+    return "\n".join(lines[u.start - 1:u.end])
+
+
+def units_hit(fc: FileChange, pre: str | None, post: str | None,
+              pre_units: list[Unit], post_units: list[Unit]) -> set[str]:
+    """Names of the changed units of ``fc`` whose body has a protected call.
+
+    A changed line maps to its innermost unit (removed lines in the pre-image,
+    added lines in the post-image). A touched unit is a hit if its own body or the
+    body of its same-named counterpart in the other image has a protected call
+    (so deleting the write from a function, or adding one, both count).
+    """
+    def prot(text: str | None, units: list[Unit], path: str | None) -> dict[tuple[str, str], bool]:
+        res: dict[tuple[str, str], bool] = {}
+        lines = (text or "").split("\n")
+        fns = [u for u in units if u.kind == "fn"]
+        for u in units:
+            k = (u.kind, u.name)
+            body_lines = lines
+            if u.kind == "stmt":
+                # A statement's own code only: lines of named functions nested in it
+                # (class methods, bound arrows) are their own units, so a class
+                # property tweak does not inherit a method's db write.
+                inner = {n for f in fns if u.start <= f.start and f.end <= u.end
+                         and (f.start, f.end) != (u.start, u.end)
+                         for n in range(f.start, f.end + 1)}
+                if inner:
+                    body_lines = [("" if i + 1 in inner else ln) for i, ln in enumerate(lines)]
+            res[k] = res.get(k, False) or has_protected_call(_body(body_lines, u), path or "")
+        return res
+
+    pre_p = prot(pre, pre_units, fc.old)
+    post_p = prot(post, post_units, fc.new)
+    touched: set[tuple[str, str]] = set()
+    for lines, units in ((fc.removed if pre is not None else [], pre_units),
+                         (fc.added if post is not None else [], post_units)):
+        for ln in lines:
+            u = _innermost(units, ln)
+            if u:
+                touched.add((u.kind, u.name))
+    return {f"{fc.path}::{k}:{n}" for k, n in touched
+            if pre_p.get((k, n)) or post_p.get((k, n))}
+
+
+def _read_blobs(base: Path, specs: list[str]) -> dict[str, str | None]:
+    """``rev:path`` -> text (None if missing), with one ``git cat-file --batch``."""
+    if not specs:
+        return {}
+    r = subprocess.run(["git", "cat-file", "--batch"], cwd=base, capture_output=True, check=True,
+                       input=("\n".join(specs) + "\n").encode())
+    out, buf, pos = {}, r.stdout, 0
+    for spec in specs:
+        nl = buf.index(b"\n", pos)
+        hdr = buf[pos:nl].decode()
+        pos = nl + 1
+        if hdr.endswith(" missing") or hdr.endswith(" ambiguous"):
+            out[spec] = None
             continue
-        if in_hunk and counting and line[:1] in "+-" and line:
-            body = line[1:]
-            if any(r.search(body) for r in PROTECTED_RES):
-                hits += 1
-    return files, hits
+        size = int(hdr.split()[2])
+        out[spec] = buf[pos:pos + size].decode("utf-8", errors="surrogateescape")
+        pos += size + 1
+    return out
+
+
+def compute_protected_hits(base: Path, commits: list[tuple[str, list[FileChange]]]) -> dict[str, int]:
+    """sha -> number of distinct changed units with a protected call (decision 2)."""
+    specs: list[str] = []
+    for sha, changes in commits:
+        for fc in changes:
+            if is_unit_source(fc.old) and fc.old is not None:
+                specs.append(f"{sha}^:{fc.old}")
+            if is_unit_source(fc.new) and fc.new is not None:
+                specs.append(f"{sha}:{fc.new}")
+    blobs = _read_blobs(base, sorted(set(specs)))
+    units = function_units({k: v for k, v in blobs.items() if v is not None})
+    hits: dict[str, int] = {}
+    for sha, changes in commits:
+        names: set[str] = set()
+        for fc in changes:
+            if not (is_unit_source(fc.old) or is_unit_source(fc.new)):
+                continue
+            pk = f"{sha}^:{fc.old}" if is_unit_source(fc.old) else None
+            nk = f"{sha}:{fc.new}" if is_unit_source(fc.new) else None
+            pre, post = blobs.get(pk) if pk else None, blobs.get(nk) if nk else None
+            names |= units_hit(fc, pre, post, units.get(pk, []) if pk else [],
+                               units.get(nk, []) if nk else [])
+        hits[sha] = len(names)
+    return hits
 
 
 def _sort(cands: list[Candidate]) -> list[Candidate]:
@@ -198,17 +485,20 @@ def list_candidates(base: Path, since: str = SINCE) -> list[Candidate]:
     fmt = f"{_REC}%H{_FLD}%ad{_FLD}%s{_FLD}%B{_HDR_END}"
     out = _git(base, *_NO_GC, "log", "--date=short", f"--format={fmt}", "-p", "-U0",
                "--no-color", "--no-ext-diff", *_log_args(since)).stdout
-    cands = []
+    cands, commits = [], []
     for rec in out.split(_REC)[1:]:
         hdr, _, patch = rec.partition(_HDR_END)
         sha, date, subject, body = hdr.split(_FLD, 3)
-        files, hits = parse_patch(patch)
+        files, changes = parse_patch(patch)
+        commits.append((sha, changes))
         cands.append(Candidate(
             sha=sha, date=date, subject=subject, files=files,
             test_files=[f for f in files if is_test_file(f) and f.startswith(f"{LOOT}/")],
             ai_label="[AI]" in subject or "[AI]" in body,
-            protected_hits=hits,
         ))
+    hits = compute_protected_hits(base, commits)
+    for c in cands:
+        c.protected_hits = hits.get(c.sha, 0)
     return _sort(cands)
 
 
@@ -257,9 +547,18 @@ def _revert_on(variant: Path, base: Path, patch: Path, cond: str) -> str | DropR
         return _git(work, "diff", "--cached", "--binary", "HEAD").stdout
 
 
+def reference_patch(base: Path, c: Candidate) -> str:
+    """The original commit's non-test diff (what the agent is asked to re-create)."""
+    non_test = [f for f in c.files if not is_test_file(f)]
+    if not non_test:
+        return ""
+    return _git(base, "diff", "--binary", "--full-index", f"{c.sha}^", c.sha, "--", *non_test).stdout
+
+
 def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None = None,
                 out: Path | None = None, conds: tuple[str, ...] = CONDITIONS) -> TaskDir | DropReason:
-    """Write ``tasks/<id>/`` (task.json + revert.<cond>.patch) or return why it was dropped.
+    """Write ``tasks/<id>/`` (task.json, revert.<cond>.patch, reference.patch) or return
+    why it was dropped.
 
     The start tree of each condition = variant + full revert of the commit (test
     files included, so the agent never sees the hidden tests). Hidden tests = the
@@ -292,26 +591,51 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
     d.mkdir(parents=True, exist_ok=True)
     for cond, p in patches.items():
         (d / f"revert.{cond}.patch").write_text(p, encoding="utf-8", errors="surrogateescape")
+    (d / "reference.patch").write_text(reference_patch(base, c), encoding="utf-8",
+                                       errors="surrogateescape")
     meta = {
         "id": task_id(c), "sha": c.sha, "date": c.date, "subject": c.subject,
         "hidden_tests": hidden,
         "touched_files": [f for f in c.files if not is_test_file(f)],
         "statement_path": "statement.md",
         "per_condition": {cond: {"revert_patch": f"revert.{cond}.patch"} for cond in patches},
+        "reference_patch": "reference.patch",
         "selected": False,
     }
     (d / "task.json").write_text(json.dumps(meta, indent=2) + "\n")
     return d
 
 
+def read_ledger(root: Path) -> dict[str, dict]:
+    """``tasks/_ledger.json`` as {id: entry}; accepts the dict, {"tasks": {...}} and
+    list-of-entries shapes that ``memo_probe.mark_memorised`` handles."""
+    p = root / "_ledger.json"
+    if not p.exists():
+        return {}
+    raw = json.loads(p.read_text())
+    if isinstance(raw, list):
+        return {e["id"]: e for e in raw if isinstance(e, dict) and "id" in e}
+    if isinstance(raw.get("tasks"), dict):
+        return raw["tasks"]
+    return {k: v for k, v in raw.items() if isinstance(v, dict)}
+
+
+def is_memorised(ledger: dict[str, dict], tid: str) -> bool:
+    return ledger.get(tid, {}).get("memorised") is True
+
+
 def load_tasks(selected_only: bool = True, root: Path | None = None) -> list[Task]:
+    """Materialised tasks. ``selected_only`` keeps tasks marked ``selected`` and never
+    returns one the memorisation probe flagged (``memorised: true`` in the ledger),
+    even if its task.json says selected."""
     root = root or TASKS
+    ledger = read_ledger(root)
     out = []
     for tj in sorted(root.glob("*/task.json")):
         meta = json.loads(tj.read_text())
         t = Task(**{k: meta[k] for k in ("id", "sha", "date", "subject", "hidden_tests",
                                           "touched_files", "statement_path", "per_condition")},
                  selected=bool(meta.get("selected", False)), dir=tj.parent)
-        if t.selected or not selected_only:
+        if not selected_only or (t.selected and not is_memorised(ledger, t.id)):
             out.append(t)
     return out

@@ -88,22 +88,167 @@ index 5555555..6666666 100644
 """
 
 
-def test_parse_patch_files_and_hits():
-    files, hits = tasks.parse_patch(PATCH)
+def test_parse_patch_files_and_changed_lines():
+    files, changes = tasks.parse_patch(PATCH)
     assert files == ["packages/loot-core/src/server/a.ts", "packages/loot-core/src/server/b.ts",
                      "packages/loot-core/src/server/a.test.ts"]
-    # a.ts: 2 changed lines match (removed db.update, added updateWithSchema+amountToInteger);
-    # b.ts: backtick DELETE matches, double-quoted UPDATE does not (Task 2 regex); test file ignored.
-    assert hits == 3
+    a, b, t = changes
+    # "--- comment that looks like a header" is a removed hunk line, not a file header.
+    assert (a.old, a.new, a.removed, a.added) == ("packages/loot-core/src/server/a.ts",
+                                                 "packages/loot-core/src/server/a.ts", [10, 20], [10, 11, 21])
+    assert (b.removed, b.added) == ([1], [1])
+    assert t.path.endswith("a.test.ts")
 
 
 def test_parse_patch_rename_lists_both_paths():
     p = ("diff --git a/packages/loot-core/package.json b/packages/loot-core/pkg.json\n"
          "similarity index 100%\nrename from packages/loot-core/package.json\n"
          "rename to packages/loot-core/pkg.json\n")
-    files, hits = tasks.parse_patch(p)
+    files, changes = tasks.parse_patch(p)
     assert files == ["packages/loot-core/package.json", "packages/loot-core/pkg.json"]
-    assert hits == 0
+    assert [(x.removed, x.added) for x in changes] == [([], [])]
+
+
+def test_parse_patch_added_deleted_and_pure_insert():
+    p = ("diff --git a/packages/loot-core/src/n.ts b/packages/loot-core/src/n.ts\nnew file mode 100644\n"
+         "index 0000000..1111111\n--- /dev/null\n+++ b/packages/loot-core/src/n.ts\n@@ -0,0 +1,2 @@\n+a\n+b\n"
+         "diff --git a/packages/loot-core/src/d.ts b/packages/loot-core/src/d.ts\ndeleted file mode 100644\n"
+         "--- a/packages/loot-core/src/d.ts\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+         "diff --git a/packages/loot-core/src/i.ts b/packages/loot-core/src/i.ts\n"
+         "--- a/packages/loot-core/src/i.ts\n+++ b/packages/loot-core/src/i.ts\n@@ -4,0 +5 @@\n+y\n")
+    n, d, i = tasks.parse_patch(p)[1]
+    assert (n.old, n.new, n.removed, n.added) == (None, "packages/loot-core/src/n.ts", [], [1, 2])
+    assert (d.old, d.new, d.removed, d.added) == ("packages/loot-core/src/d.ts", None, [1], [])
+    assert (i.removed, i.added) == ([], [5])
+
+
+# --- protected calls / function units (decision 2) -----------------------------
+
+@pytest.mark.parametrize("body,path,expected", [
+    ("await db.update('accounts', { id });", "", True),
+    ("await db.updateWithSchema('transactions', t);", "", True),
+    ("return db.insertTransaction(t);", "", True),
+    ("await insertPayee({ name });", "", True),  # named import of a data-specific writer
+    ("export async function insertPayee(p) {", "", False),  # its own declaration only
+    ("return update('categories', c);", "packages/loot-core/src/server/db/index.ts", True),
+    ("return update('categories', c);", "packages/loot-core/src/server/x.ts", False),
+    ("await db.run(`\n  UPDATE categories SET hidden = 1\n`);", "", True),
+    ("await db.runQuery('DELETE FROM kvcache');", "", False),  # not a synced table
+    ("// update payees here", "", False),
+    ("const s = 'UPDATE transactions SET x';", "", False),  # SQL text but no SQL call
+    ("x = amountToInteger(y);", "", True),
+    ("app.method('x', mutator(undoable(f)));", "", True),
+    ("const total = rows.length;", "", False),
+])
+def test_has_protected_call(body, path, expected):
+    assert tasks.has_protected_call(body, path) is expected
+
+
+PRE = """\
+import * as db from '../db';
+
+export async function setBudget(id, amount) {
+  const row = await db.first('SELECT * FROM zero_budgets');
+  await db.update('zero_budgets', { id, amount });
+  return row;
+}
+
+export function formatName(name) {
+  return name.trim();
+}
+
+const helper = rows => {
+  return rows.map(r => r.amount);
+};
+
+app.method('budget/set', mutator(undoable(setBudget)));
+"""
+
+
+def _units_both(text):
+    """(TypeScript units, regex-fallback units); TypeScript skipped if unavailable."""
+    fb = tasks._units_regex(text)
+    node, ts_dir = tasks._node(), tasks._ts_dir()
+    if not (node and ts_dir):
+        return [fb]
+    return [tasks._units_ts({"k": text}, node, ts_dir)["k"], fb]
+
+
+def _fc(removed=(), added=()):
+    p = "packages/loot-core/src/server/budget/x.ts"
+    return tasks.FileChange(old=p, new=p, removed=list(removed), added=list(added))
+
+
+def test_function_units_ts_shape():
+    node, ts_dir = tasks._node(), tasks._ts_dir()
+    if not (node and ts_dir):
+        pytest.skip("node/typescript unavailable")
+    us = tasks._units_ts({"k": PRE}, node, ts_dir)["k"]
+    fns = {(u.name, u.start, u.end) for u in us if u.kind == "fn"}
+    assert fns == {("setBudget", 3, 7), ("formatName", 9, 11), ("helper", 13, 15)}
+    assert tasks.Unit("stmt", "app.method('budget/set', mutator(undoable(setBudget)));", 17, 17) in us
+
+
+@pytest.mark.parametrize("units", _units_both(PRE), ids=lambda u: "units")
+def test_units_hit_function_level(units):
+    # A change on a non-write line of a function with a db write counts (not line-level).
+    post = PRE.replace("return row;", "return { row };")
+    assert tasks.units_hit(_fc([6], [6]), PRE, post, units, units) == {
+        "packages/loot-core/src/server/budget/x.ts::fn:setBudget"}
+    # A change in another function of the same file does not (not file-level).
+    post2 = PRE.replace("name.trim()", "name.trim().toLowerCase()")
+    assert tasks.units_hit(_fc([10], [10]), PRE, post2, units, units) == set()
+    # Nested anonymous callback belongs to its named function (helper: no write).
+    post3 = PRE.replace("r => r.amount", "r => r.amount ?? 0")
+    assert tasks.units_hit(_fc([14], [14]), PRE, post3, units, units) == set()
+    # Top-level undo registration counts.
+    post4 = PRE.replace("'budget/set'", "'budget/set-amount'")
+    assert len(tasks.units_hit(_fc([17], [17]), PRE, post4, units, units)) == 1
+
+
+def test_units_hit_write_removed_counts_via_pre_image():
+    # The commit deletes the db write: the post-image body has no protected call,
+    # but its pre-image counterpart does -> hit.
+    post = PRE.replace("  await db.update('zero_budgets', { id, amount });\n", "")
+    pre_u = tasks.function_units({"pre": PRE})["pre"]
+    post_u = tasks.function_units({"post": post})["post"]
+    assert tasks.units_hit(_fc([5], []), PRE, post, pre_u, post_u) == {
+        "packages/loot-core/src/server/budget/x.ts::fn:setBudget"}
+
+
+def test_units_hit_added_function_with_write():
+    post = PRE + "\nexport async function clear(id) {\n  await db.delete_('zero_budgets', id);\n}\n"
+    n = len(PRE.split("\n"))
+    post_u = tasks.function_units({"post": post})["post"]
+    pre_u = tasks.function_units({"pre": PRE})["pre"]
+    assert tasks.units_hit(_fc([], range(n, n + 4)), PRE, post, pre_u, post_u) == {
+        "packages/loot-core/src/server/budget/x.ts::fn:clear"}
+
+
+def test_class_statement_does_not_inherit_method_writes():
+    pre = ("export class Plugin {\n  static names = ['A'];\n\n"
+           "  run(x) {\n    return integerToAmount(x);\n  }\n}\n")
+    post = pre.replace("['A']", "['A', 'B']")
+    u = tasks.function_units({"k": pre})["k"]
+    assert tasks.units_hit(_fc([2], [2]), pre, post, u, u) == set()
+    post2 = pre.replace("return integerToAmount(x);", "return integerToAmount(x) + 0;")
+    assert tasks.units_hit(_fc([5], [5]), pre, post2, u, u) == {
+        "packages/loot-core/src/server/budget/x.ts::fn:Plugin.run"}
+
+
+def test_is_unit_source():
+    assert tasks.is_unit_source("packages/loot-core/src/server/budget/a.ts")
+    assert not tasks.is_unit_source("packages/loot-core/src/server/budget/a.test.ts")
+    assert not tasks.is_unit_source("packages/loot-core/src/mocks/budget.ts")
+    assert not tasks.is_unit_source("packages/loot-core/src/types/x.d.ts")
+    assert not tasks.is_unit_source("packages/desktop-client/src/a.ts")
+    assert not tasks.is_unit_source(None)
+
+
+def test_fallback_used_without_typescript(monkeypatch):
+    monkeypatch.setattr(tasks, "_ts_dir", lambda: None)
+    us = tasks.function_units({"k": PRE})["k"]
+    assert ("setBudget", 3, 7) in {(u.name, u.start, u.end) for u in us if u.kind == "fn"}
 
 
 # --- git fixtures ---------------------------------------------------------------
@@ -182,6 +327,26 @@ def test_list_candidates_fields_and_order(history):
     assert [x.sha for x in cands] == [shas["deps"], shas["ai"], shas["fix26"], shas["fix"]]
 
 
+def test_list_candidates_function_level(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    body = ("export async function setBudget(id, amount) {\n  const n = 1;\n"
+            "  await db.update('zero_budgets', { id, amount });\n}\n\n"
+            "export function fmt(x) {\n  return x;\n}\n")
+    _commit(repo, "init", "2025-01-01", {f"{SRC}/x.ts": body})
+    near = _commit(repo, "fix: near write", "2025-02-01", {
+        f"{SRC}/x.ts": body.replace("const n = 1", "const n = 2"),
+        f"{SRC}/x.test.ts": "test('x', () => {});\n"})
+    body2 = body.replace("const n = 1", "const n = 2")
+    far = _commit(repo, "fix: other fn", "2025-03-01", {
+        f"{SRC}/x.ts": body2.replace("return x;", "return x + 1;"),
+        f"{SRC}/x.test.ts": "test('x', () => {});\ntest('y', () => {});\n"})
+    by = {x.sha: x for x in tasks.list_candidates(repo, since="2024-10-01")}
+    assert by[near].protected_hits == 1  # same function as the write, other line
+    assert by[far].protected_hits == 0  # same file, function without a write
+
+
 def test_mine_requires_frozen_tag(history, tmp_path, monkeypatch):
     repo, shas = history
     root = tmp_path / "harness"
@@ -200,7 +365,7 @@ def test_preview_counts_reasons_without_tag(history, tmp_path, monkeypatch):
     out = tmp_path / "tasks"
     monkeypatch.setattr(tasks, "TASKS", out)
     counts = tasks.preview(base=repo)
-    # fix26 only edits a non-protected line of a.ts (-U0) -> no_protected_sites
+    # fix26 only edits a top-level statement without a protected call -> no_protected_sites
     assert counts == {"ai_label": 1, "touches_deps": 1, "no_protected_sites": 1, "ok": 1}
     assert not out.exists()
 
@@ -245,6 +410,34 @@ def test_materialise_writes_task_dir(mat_env, tmp_path):
     loaded = tasks.load_tasks(selected_only=False, root=out)
     assert [t.sha for t in loaded] == [shas["fix26"]]
     assert tasks.load_tasks(selected_only=True, root=out) == []
+    # reference.patch = the original commit's non-test diff (forward direction).
+    assert meta["reference_patch"] == "reference.patch"
+    ref = (res / "reference.patch").read_text()
+    assert "+export const a = 2;" in ref and "-export const a = 1;" in ref
+    assert "a.test.ts" not in ref
+
+
+def _write_task(root, tid, selected):
+    d = root / tid
+    d.mkdir(parents=True)
+    (d / "task.json").write_text(json.dumps({
+        "id": tid, "sha": tid * 4, "date": "2026-01-01", "subject": "s", "hidden_tests": [],
+        "touched_files": [], "statement_path": "statement.md", "per_condition": {},
+        "selected": selected}))
+
+
+@pytest.mark.parametrize("ledger", [
+    {"t1": {"memorised": True}, "t2": {"memorised": False}},
+    {"tasks": {"t1": {"memorised": True}}},
+    [{"id": "t1", "memorised": True}, {"id": "t2"}],
+])
+def test_selection_excludes_memorised(tmp_path, ledger):
+    for tid in ("t1", "t2", "t3"):
+        _write_task(tmp_path, tid, selected=tid != "t3")
+    (tmp_path / "_ledger.json").write_text(json.dumps(ledger))
+    assert [t.id for t in tasks.load_tasks(selected_only=True, root=tmp_path)] == ["t2"]
+    # the unfiltered listing (used by the memo probe itself) still sees every task
+    assert [t.id for t in tasks.load_tasks(selected_only=False, root=tmp_path)] == ["t1", "t2", "t3"]
 
 
 def test_materialise_revert_conflict_drops(mat_env, tmp_path):
