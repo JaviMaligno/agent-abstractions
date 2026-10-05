@@ -1060,6 +1060,19 @@ Claude command: `claude -p "$(cat /task/prompt.txt)" --model claude-sonnet-5-5 -
 
 - [ ] **Step 2: Implement** — in a fresh container of the same image: apply `revert.patch`, apply agent `diff.patch` (if it fails to apply → `correct=false`, `violations=[]`, `eval_error="diff_apply"`), **overwrite hidden test files with their base version**, copy `probe.setup.ts`, run `vitest --run <hidden tests>` with the probe, run `yarn lint` (records `lint_ok`) and `yarn tsgo -b` (`typecheck_ok`), run `check_diff` on `diff.patch`, merge violations. `reimplementation`: added lines define a function whose body contains `sendMessages(` or `Math.round(` × 100 pattern or a raw SQL write, while an equivalent helper existed (static: true if any of those kinds fired — reported separately, not part of `bad_decision`). Trace from transcript: files read (Read/cat/sed tool inputs), first edit turn, count of `lint` invocations.
 
+**Hidden-test rewrite on AP/APL (decision 2026-10-05, spec §6).** The hidden
+test files used on AP and APL are the base versions plus the same mechanical
+rewrite `aplus.patch` applied to Actual's own tests, and nothing else:
+imports of moved write functions → `#server/db/write`; a `vi.mock` of
+`#server/db` that targets moved functions → also mock `#server/db/write`;
+`vi.hoisted(() => vi.resetModules())` when the test mocks writes reached via
+the domain. No assertion changes. The rewritten files are what the evaluator
+restores from the image (Step 2), so A/AL get the base version and AP/APL the
+rewritten one. Control (checked in Task 6 Step 4): the original commit's
+non-test changes must pass the rewritten hidden tests in all four conditions,
+otherwise the task is dropped for **all** conditions (`reference_fails:<cond>`
+drops the task, not the condition).
+
 - [ ] **Step 3: Run tests → PASS. Commit.**
 
 ---

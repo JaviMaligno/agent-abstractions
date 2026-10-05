@@ -202,6 +202,17 @@ Per run:
    headline table is also reported restricted to unflagged tasks, and a
    result that holds only on flagged tasks is reported as such.
 
+**Hidden tests on A⁺ (decision 2026-10-05).** On AP and APL the hidden
+tests get the same mechanical rewrite that `aplus.patch` applied to Actual's
+own tests (`docs/a-plus-design.md` §5 item 10, §8 item 5), and nothing else:
+(1) imports of a moved write function from `#server/db` are repointed to
+`#server/db/write`; (2) a `vi.mock('#server/db')` that targets moved functions
+also mocks `#server/db/write`; (3) `vi.hoisted(() => vi.resetModules())` is
+added when the test mocks writes that the code under test reaches through the
+domain layer. No assertion changes. **Control:** the original commit's
+solution must pass the rewritten hidden tests in all four conditions; if it
+fails in any one, the task is dropped for **all** conditions, never adapted.
+
 Run status: `ok` / `timeout` (25 min wall or 60 turns → counts as failure,
 flagged) / `infra` (429, usage limit, crash → retried with backoff, never
 counted as agent failure).

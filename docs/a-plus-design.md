@@ -102,6 +102,10 @@ export const cents: {
   accepts.
 - "Cents" means integer minor units of the budget currency (`decimals`
   defaults to 2, as `amountToInteger` does), not literally hundredths.
+- `cents.fromInteger` throws on a non-integer (including `NaN`). Where base
+  wrote an amount without any integer check, A⁺ now throws instead of storing
+  the value; the call sites where this can differ at runtime are listed in
+  §8, item 6.
 
 ## 3. Boundary (structural, not lint)
 
@@ -194,7 +198,7 @@ delete) keeps its `batchMessages` and calls `updateTransaction`,
 ```ts
 export type NewPayee = WithRequired<Partial<DbPayee>, 'name'>;
 
-export function createPayee(p: NewPayee): Promise<PayeeEntity['id']>;                  // [insertPayee: payees/app, accounts/{app,sync,payees}]
+export function createPayee(p: NewPayee): Promise<PayeeEntity['id']>;                  // [insertPayee: payees/app, accounts/{app,sync,payees}, transaction-rules]
 export function updatePayee(p: WithRequired<Partial<DbPayee>, 'id'>): Promise<void>;   // [updatePayee]
 export function deletePayee(p: { id: Id }): Promise<void>;                             // [deletePayee]
 export function deleteTransferPayee(p: { id: Id }): Promise<void>;                     // [deleteTransferPayee]
@@ -263,6 +267,10 @@ three take `month` as `YYYY-MM`; `setCarryover` converts it with `dbMonth`
 and writes the row id and `month` value exactly as base did (the `dbMonth`
 string).
 
+These four commands are deliberately not `async`: base ran the existence
+check synchronously (`firstSync`) and returned the write promise, and callers
+rely on that inside `batchMessages` (`void setBudget(...)` in loops).
+
 ### 4.6 `domain/schedules.ts` — `schedules`, `schedules_next_date`
 
 ```ts
@@ -272,10 +280,16 @@ export function createScheduleRows(s: {
 }): Promise<void>;                                                                     // generic insertWithUUID schedules_next_date + insertWithSchema schedules [schedules/app create]
 export function updateScheduleRow(s: Patch<ScheduleEntity>): Promise<void>;            // generic updateWithSchema [schedules/app update]
 export function setScheduleNextDate(n: Patch<DbScheduleNextDate>): Promise<void>;      // generic update [schedules/app setNextDate]
-export function replaceScheduleRule(id: Id, oldRuleId: Id | null, newRuleId: Id): Promise<void>; // generic delete_ rules + updateWithSchema [fixRuleForSchedule]
+export function replaceScheduleRule(id: Id, oldRuleId: Id | null, newRuleId: Id): Promise<void>; // generic delete_ old rule (if any) + updateWithSchema schedules.rule [fixRuleForSchedule]
 export function deleteScheduleWithRule(id: Id, ruleId: Id): Promise<void>;             // generic delete_ rules + schedules in batchMessages [deleteSchedule]
 export function moveSchedule(id: Id, targetId: Id | null): Promise<void>;              // [moveSchedule]
 ```
+
+`createScheduleRows` takes `nextDate` as `YYYY-MM-DD` (or `null`) and stores
+it as its date repr (`toDateRepr`), as base did. `replaceScheduleRule` is
+called by `fixRuleForSchedule` after the new rule is created
+(`insertRule`), so the old rule is now deleted after the insert instead of
+before it (§8, item 3).
 
 Schedule amounts live inside rule conditions (`_amount` JSON); they are not
 typed as `Cents` (see §5).
@@ -326,8 +340,8 @@ export function updateWidget(w: Patch<DashboardWidgetEntity>
   opts?: { schema?: boolean }): Promise<void>;                                     // generic update / updateWithSchema (base uses both)
 export function deleteWidget(id: Id): Promise<void>;                               // generic delete_
 export function createReport(r: CustomReportEntity): Promise<Id>;                  // generic insertWithSchema(reportModel.fromJS) [reports/app, dashboard import]
-export function updateReport(r: Patch<CustomReportEntity>): Promise<void>;         // generic updateWithSchema
-export function restoreReport(r: CustomReportEntity): Promise<void>;               // generic updateWithSchema, undefined->null + tombstone false [dashboard/app import of an existing report]
+export function updateReport(r: Patch<CustomReportEntity>): Promise<void>;         // generic updateWithSchema(reportModel.fromJS) [reports/app]
+export function restoreReport(r: CustomReportEntity): Promise<void>;               // generic updateWithSchema(reportModel.fromJS, undefined->null) + tombstone false [dashboard/app import of an existing report]
 export function deleteReport(id: Id): Promise<void>;                               // generic delete_
 // FilterInput = Omit<TransactionFilterEntity, 'tombstone'> & Partial<Pick<TransactionFilterEntity, 'tombstone'>>
 export function createFilter(f: FilterInput): Promise<Id>;                         // generic insertWithSchema(filterModel.fromJS)
@@ -478,3 +492,83 @@ After migration, no `mutator(undoable(` remains outside `domain/mutation.ts`.
   `src/server/domain/`).
 - No command signature differs from §4 without updating this document
   before the freeze.
+
+## 8. Implementation adjustments (before freeze)
+
+Adjustments found while implementing `aplus.patch` against this document.
+None came from a task (no task existed when they were made); each is derived
+from base code or from Actual's own test suite. §2–§5 above already reflect
+them; this section records what changed relative to the approved draft
+(commit `faa3731`) and why.
+
+1. **`mutation()` returns a tuple.** `mutation(name, handler, meta?)` returns
+   `readonly [name, mutator(undoable(handler, meta))]` and is spread into the
+   registration: `app.method(...mutation('x', h))`. The return type was in
+   the approved draft; the implementation fixes the call-site form, which is
+   what the APL `mutator-required` rule and the hidden checker recognise as a
+   wrapped user-facing mutation (§4.12).
+2. **`workspace.restoreReport` and a wider `createWidget`.** Dashboard import
+   of a report that already exists used a raw `updateWithSchema` in base with
+   its own transformation, so it gets its own command (exported from
+   `domain/workspace.ts`):
+
+   ```ts
+   export function restoreReport(r: CustomReportEntity): Promise<void>;
+   // = updateWithSchema('custom_reports', { ...reportModel.fromJS(r) with every
+   //   undefined value replaced by null, tombstone: false })
+   export function createWidget(
+     widget: WithOptional<NewDashboardWidgetEntity, 'x' | 'y'> & { id?: Id; dashboard_page_id: Id },
+   ): Promise<Id>;
+   ```
+
+   The approved draft had no `restoreReport` and typed `createWidget` as
+   `NewDashboardWidgetEntity & { id?: Id; dashboard_page_id: Id }`.
+   `createWidget` now takes `x`/`y` as optional because
+   `addDashboardWidget` passes a widget typed
+   `WithOptional<…, 'x' | 'y'>`: base `addDashboardWidget` computes the position only when both
+   are missing and writes the widget as given otherwise.
+3. **`fixRuleForSchedule` order.** Base deleted the schedule's old rule,
+   inserted the new rule and then linked it. A⁺ inserts the new rule first
+   (`insertRule`) and then calls `schedules.replaceScheduleRule(id, oldRuleId,
+   newRuleId)`, which deletes the old rule (if any) and links the new one.
+   The CRDT messages are emitted in a different order; the end state (rows and
+   message set) is the same and the suite results are identical.
+4. **Leaf module `budget/template-prefixes.ts`.** `TEMPLATE_PREFIX` and
+   `GOAL_PREFIX` moved there (re-exported by `template-notes.ts`) so that
+   `domain/categories.ts` (`resetGoalDefsWithoutTemplates`) does not import
+   the template engine and create an import cycle (§5, item 11).
+5. **Two Actual tests need `vi.hoisted(() => vi.resetModules())` on A⁺.**
+   `budget/template-notes.test.ts` and `budget/cleanup-template-notes.test.ts`
+   mock db writes that the code under test now reaches through the domain
+   layer, which the vitest setup file has already loaded; without a module
+   reset the domain keeps the unmocked `db/write`. The edit is mechanical and
+   changes no assertion (§5, item 10). The same rule applies to hidden tests
+   (spec §6, plan Task 9).
+6. **`cents.fromInteger` throws where base accepted non-integers.** Call sites
+   in the A⁺ tree (`grep -rnE "cents\.from(Integer|Amount)"`, non-domain):
+
+   | Site | Value | Base behaviour on a non-integer | A⁺ |
+   |---|---|---|---|
+   | `budget/actions.ts` `setBudget` | `safeNumber(amount)` | `safeNumber` already throws | same |
+   | `budget/actions.ts` `setGoal` | `goal` from goal/cleanup templates | stored (plain `update`/`insert`, no schema check) | **throws**; integer in practice (`amountToInteger`, sheet values) |
+   | `budget/actions.ts` `setBuffer` | `holdForNextMonth` amount (handler/API `budget-hold-for-next-month` argument, clamped against sheet values) | stored | **throws** if a client passes a float |
+   | `api.ts` `api/account-update` | `balance_current` from the API caller | stored (`updateAccount` validates required fields only) | **throws** on a float |
+   | `accounts/sync.ts` `updateAccountBalance` | bank current balance from the sync server | stored (plain `update`) | **throws** if a provider returns a non-integer |
+   | `accounts/sync.ts` initial sync starting balance | `balanceToUse` (custom or computed) | insert schema throws (`Can't convert to integer`) | throws earlier, different message |
+   | `transactions/index.ts` `withCents`, `transactions/transfer.ts` (2) | transaction `amount` (`null` passed through) | insert/update schema throws | same point, different message |
+   | `accounts/app.ts` create account, `accounts/sync.ts` import | `cents.fromAmount(...)` (rounds) | `NaN` reaches the schema check and throws | `NaN` throws earlier, different message |
+
+   The four **throws** rows are the only places where A⁺ can reject a value
+   that base stored; none is exercised by the base suite (equivalence holds).
+   A hidden test that writes a float there would fail on A⁺ but not on A; the
+   control of spec §6 (the original solution must pass the hidden tests in
+   all four conditions) drops such a task for all conditions.
+7. **§4 signatures checked against the code.** Every signature of §4 was
+   diffed against the exports of `src/server/domain/*.ts` in the AP tree. The
+   parameter and return types match; the corrections were to the comments:
+   `createPayee` also replaces `insertPayee` in `transaction-rules`;
+   `updateReport` and `restoreReport` go through `reportModel.fromJS`;
+   `replaceScheduleRule` deletes only when there is an old rule; the four
+   budget-cell commands are not `async` (§4.5); `createScheduleRows` stores
+   `nextDate` as its date repr (§4.6). `cents` is declared as an object
+   literal whose inferred type is the one in §2.
