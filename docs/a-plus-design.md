@@ -213,7 +213,7 @@ export function createCategory(c: WithRequired<Partial<DbCategory>, 'name' | 'ca
   opts?: { atEnd?: boolean }): Promise<CategoryEntity['id']>;                                        // [insertCategory]
 export function updateCategory(c: WithRequired<Partial<DbCategory>, 'name' | 'is_income' | 'cat_group'>): Promise<void>; // [updateCategory]
 export function setCategoryTemplateFields(p: Pick<DbCategory, 'id'>
-  & Partial<Pick<DbCategory, 'goal_def' | 'cleanup_def' | 'template_settings'>>): Promise<void>;   // generic updateWithSchema [cleanup-template-notes, goal-template]
+  & { goal_def?: string | null; cleanup_def?: string | null; template_settings?: unknown }): Promise<void>;   // generic updateWithSchema [cleanup-template-notes, goal-template]
 export function moveCategory(id: Id, groupId: Id, targetId?: Id | null): Promise<void>;             // [moveCategory: budget/app, sort-categories]
 export function deleteCategory(c: { id: Id }, transferId?: Id | null): Promise<void>;               // [deleteCategory]
 export function createCategoryGroup(g: WithRequired<Partial<DbCategoryGroup>, 'name'>): Promise<CategoryGroupEntity['id']>; // [insertCategoryGroup]
@@ -268,7 +268,7 @@ string).
 ```ts
 export function createScheduleRows(s: {
   schedule: Omit<Partial<DbSchedule>, 'id' | 'rule'>; id: Id; ruleId: Id;
-  nextDate: string; now: number;
+  nextDate: string | null; now: number;
 }): Promise<void>;                                                                     // generic insertWithUUID schedules_next_date + insertWithSchema schedules [schedules/app create]
 export function updateScheduleRow(s: Patch<ScheduleEntity>): Promise<void>;            // generic updateWithSchema [schedules/app update]
 export function setScheduleNextDate(n: Patch<DbScheduleNextDate>): Promise<void>;      // generic update [schedules/app setNextDate]
@@ -319,14 +319,19 @@ export function saveSyncedPref(id: keyof SyncedPrefs, value: string | undefined)
 export function createDashboardPage(p: { id: Id; name: string }): Promise<Id>;     // generic insertWithSchema
 export function renameDashboardPage(p: { id: Id; name: string }): Promise<void>;   // generic updateWithSchema
 export function deleteDashboardPage(id: Id): Promise<void>;                        // generic delete_
-export function createWidget(w: NewDashboardWidgetEntity & { id?: Id; dashboard_page_id: Id }): Promise<Id>; // generic insertWithSchema
-export function updateWidget(w: Patch<DashboardWidgetEntity>, opts?: { schema?: boolean }): Promise<void>;   // generic update / updateWithSchema (base uses both)
+export function createWidget(w: WithOptional<NewDashboardWidgetEntity, 'x' | 'y'>
+  & { id?: Id; dashboard_page_id: Id }): Promise<Id>;                             // generic insertWithSchema (x/y filled only when both missing, as base)
+export function updateWidget(w: Patch<DashboardWidgetEntity>
+  | EverythingButIdOptional<Omit<DashboardWidgetEntity, 'tombstone'>>,
+  opts?: { schema?: boolean }): Promise<void>;                                     // generic update / updateWithSchema (base uses both)
 export function deleteWidget(id: Id): Promise<void>;                               // generic delete_
 export function createReport(r: CustomReportEntity): Promise<Id>;                  // generic insertWithSchema(reportModel.fromJS) [reports/app, dashboard import]
 export function updateReport(r: Patch<CustomReportEntity>): Promise<void>;         // generic updateWithSchema
+export function restoreReport(r: CustomReportEntity): Promise<void>;               // generic updateWithSchema, undefined->null + tombstone false [dashboard/app import of an existing report]
 export function deleteReport(id: Id): Promise<void>;                               // generic delete_
-export function createFilter(f: TransactionFilterEntity): Promise<Id>;             // generic insertWithSchema(filterModel.fromJS)
-export function updateFilter(f: TransactionFilterEntity): Promise<void>;           // generic updateWithSchema
+// FilterInput = Omit<TransactionFilterEntity, 'tombstone'> & Partial<Pick<TransactionFilterEntity, 'tombstone'>>
+export function createFilter(f: FilterInput): Promise<Id>;                         // generic insertWithSchema(filterModel.fromJS)
+export function updateFilter(f: FilterInput): Promise<void>;                       // generic updateWithSchema
 export function deleteFilter(id: Id): Promise<void>;                               // generic delete_
 ```
 
@@ -430,9 +435,23 @@ After migration, no `mutator(undoable(` remains outside `domain/mutation.ts`.
 9. **`Cents` is a type-level guarantee only.** `as Cents` casts compile in A⁺
    (forbidding them is part of A⁺+L), and `cents.fromAmount` accepts any
    `number`, so a float can still be converted explicitly.
-10. **Test files** keep direct access to `db/write` (the suite and hidden
-    tests run unchanged); mocks under `src/mocks/` are treated as test code.
-11. **Lint allow-list size:** recorded here once the lint rule sets are frozen (base sites that
+10. **Test files** keep direct access to `db/write`; mocks under `src/mocks/`
+    are treated as test code. Test files that imported a moved write function
+    from `#server/db` were repointed mechanically to `#server/db/write` (import
+    line and `db.<write>` → `dbWrite.<write>`, including `vi.mock`/`vi.mocked`);
+    no assertion changed. Because the vitest setup file already loads the
+    domain layer (through `#server/sync` → `budget/actions` and
+    `transactions/transaction-rules`, as base already loaded those modules), a
+    test-file `vi.mock('#server/db/write')` does not reach domain commands by
+    itself: the two tests that assert on mocked writes
+    (`budget/template-notes.test.ts`, `budget/cleanup-template-notes.test.ts`)
+    add `vi.hoisted(() => vi.resetModules())` so the code under test and the
+    domain load fresh with their mocks. A hidden test that mocks the db write
+    API needs the same two edits on A⁺.
+11. **Leaf module for template prefixes.** `TEMPLATE_PREFIX`/`GOAL_PREFIX`
+    move to `budget/template-prefixes.ts` (re-exported by `template-notes.ts`)
+    so `domain/categories.ts` does not load the template engine.
+12. **Lint allow-list size:** recorded here once the lint rule sets are frozen (base sites that
     trip a rule are allow-listed individually, never by weakening a rule).
 
 ## 6. Why this is "more than usual"

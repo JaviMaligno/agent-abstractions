@@ -21,6 +21,11 @@ class SuiteResult:
         return {"passed": sorted(self.passed), "failed": sorted(self.failed),
                 "skipped": sorted(self.skipped)}
 
+    @classmethod
+    def from_json(cls, d: dict) -> "SuiteResult":
+        return cls(passed=set(d.get("passed", [])), failed=set(d.get("failed", [])),
+                   skipped=set(d.get("skipped", [])))
+
 
 def parse_vitest_json(report: dict, root: str) -> SuiteResult:
     r = SuiteResult(raw=report)

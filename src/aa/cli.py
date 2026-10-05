@@ -47,6 +47,28 @@ def _cmd_suite_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_equivalence(args: argparse.Namespace) -> int:
+    """Compare work/baseline-<a>.json with work/baseline-<b>.json (Task 3, Step 7)."""
+    from aa.equivalence import DOMAIN_TEST_PREFIX, compare
+    from aa.suite import SuiteResult
+    res = {}
+    for cond in (args.a, args.b):
+        path = config.WORK / f"baseline-{cond}.json"
+        if not path.exists():
+            print(f"{path} missing; run `aa suite baseline --cond {cond}` first", file=sys.stderr)
+            return 2
+        res[cond] = SuiteResult.from_json(json.loads(path.read_text()))
+    diff = compare(res[args.a], res[args.b], excluded=config.EXCLUDED_TESTS,
+                   allow_new_passing_prefix=DOMAIN_TEST_PREFIX)
+    if not diff:
+        print("equivalent (0 differences)")
+        return 0
+    print(f"NOT equivalent ({len(diff)} differences)")
+    for t in diff:
+        print(f"  {t}")
+    return 1
+
+
 # --- checker (Task 5) -------------------------------------------------------------
 
 def _cmd_checker_baseline(args: argparse.Namespace) -> int:
@@ -246,6 +268,11 @@ def build_parser() -> argparse.ArgumentParser:
     sb.add_argument("--cond", default="A", choices=config.CONDITIONS)
     sb.add_argument("--timeout", type=int, default=3600)
     sb.set_defaults(func=_cmd_suite_baseline)
+
+    eq = sub.add_parser("equivalence", help="compare two suite baselines (A vs AP)")
+    eq.add_argument("a", choices=config.CONDITIONS)
+    eq.add_argument("b", choices=config.CONDITIONS)
+    eq.set_defaults(func=_cmd_equivalence)
 
     cp = sub.add_parser("checker", help="runtime probe").add_subparsers(dest="cmd", required=True)
     cb = cp.add_parser("baseline", help="write substrate/checker/baseline-writers.json")

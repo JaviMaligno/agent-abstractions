@@ -34,6 +34,7 @@ def test_parser_rejects_unknown_condition():
     (["view", "runs/x"], "_cmd_view"),
     (["status", "--watch"], "_cmd_status"),
     (["tables"], "_cmd_tables"),
+    (["equivalence", "A", "AP"], "_cmd_equivalence"),
 ])
 def test_parser_routes_later_subcommands(argv, func):
     assert build_parser().parse_args(argv).func.__name__ == func
