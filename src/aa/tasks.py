@@ -530,12 +530,26 @@ def task_id(c: Candidate) -> str:
     return c.sha[:10]
 
 
-def _revert_on(variant: Path, base: Path, patch: Path, cond: str) -> str | DropReason:
-    """Apply the reverse patch 3-way on a throwaway clone of ``variant``.
+def _read_worktree(work: Path, paths: list[str]) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for f in paths:
+        fp = work / f
+        out[f] = fp.read_text(encoding="utf-8", errors="surrogateescape") if fp.is_file() else None
+    return out
 
-    Returns ``git diff`` of the reverted tree vs the variant, or a DropReason.
-    The base clone's object store is added as an alternate so the 3-way merge
-    finds the commit's blobs (variants are history-less single-commit repos).
+
+def _revert_on(variant: Path, base: Path, patches: list[Path], cond: str, *,
+               test_files: list[str] = (),
+               test_overrides: dict[str, str | None] | None = None,
+               ) -> tuple[str, dict[str, str | None]] | DropReason:
+    """Apply reverse patches 3-way on a throwaway clone of ``variant``; then, if
+    ``test_overrides`` is given, set each listed test file to its content (None:
+    delete it) instead of reverting it.
+
+    Returns (``git diff`` of the reverted tree vs the variant, contents of
+    ``test_files`` in the reverted tree), or a DropReason. The base clone's object
+    store is added as an alternate so the 3-way merge finds the commit's blobs
+    (variants are history-less single-commit repos).
     """
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp) / "t"
@@ -544,14 +558,39 @@ def _revert_on(variant: Path, base: Path, patch: Path, cond: str) -> str | DropR
         base_objects = Path(_git(base, "rev-parse", "--path-format=absolute",
                                  "--git-common-dir").stdout.strip()) / "objects"
         alt.write_text(alt.read_text() + f"{base_objects}\n")
-        r = _git(work, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch), check=False)
-        unmerged = _git(work, "diff", "--name-only", "--diff-filter=U").stdout.strip()
-        if r.returncode != 0 or unmerged:
-            return DropReason(f"revert_conflict:{cond}")
+        for patch in patches:
+            if patch.stat().st_size == 0:
+                continue
+            r = _git(work, "apply", "--3way", "--index", "--whitespace=nowarn", str(patch),
+                     check=False)
+            unmerged = _git(work, "diff", "--name-only", "--diff-filter=U").stdout.strip()
+            if r.returncode != 0 or unmerged:
+                return DropReason(f"revert_conflict:{cond}")
+        for f, content in (test_overrides or {}).items():
+            fp = work / f
+            if content is None:
+                if fp.exists():
+                    _git(work, "rm", "-q", "--cached", "--ignore-unmatch", "--", f)
+                    fp.unlink()
+                continue
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(content, encoding="utf-8", errors="surrogateescape")
+            _git(work, "add", "--", f)
         changed = _git(work, "diff", "--cached", "--name-only", "HEAD").stdout.split()
         if not [f for f in changed if not is_test_file(f)]:
             return DropReason(f"empty_revert:{cond}")
-        return _git(work, "diff", "--cached", "--binary", "HEAD").stdout
+        return (_git(work, "diff", "--cached", "--binary", "HEAD").stdout,
+                _read_worktree(work, list(test_files)))
+
+
+def derive_start_tests(a_tests: dict[str, str | None], cond: str,
+                       names=None) -> dict[str, str | None]:
+    """Start-tree test files of ``cond`` from A's (3-way reverted) ones: identity on
+    A/AL, the A+ hidden-test rewrite (``aa.hidden_tests``) on AP/APL; a file absent
+    from A's start tree is absent everywhere."""
+    from aa.hidden_tests import rewrite_for_condition
+    return {f: None if t is None else rewrite_for_condition(t, cond, f, names)
+            for f, t in a_tests.items()}
 
 
 def reference_patch(base: Path, c: Candidate) -> str:
@@ -568,9 +607,12 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
     why it was dropped.
 
     The start tree of each condition = variant + full revert of the commit (test
-    files included, so the agent never sees the hidden tests). Hidden tests = the
-    commit's test files as they exist at base. Nothing is written unless every
-    condition reverts cleanly.
+    files included, so the agent never sees the hidden tests). Source files revert
+    3-way on every condition. Test files revert 3-way on A only; AL, AP and APL get
+    A's start-tree test files through ``derive_start_tests`` (the A+ rewrite on
+    AP/APL, as for the hidden tests). Hidden tests = the commit's test files as
+    they exist at base (the evaluator rewrites them per condition). Nothing is
+    written unless every condition reverts cleanly.
     """
     _assert_frozen()
     base = _base(base)
@@ -580,20 +622,49 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
               if _git(base, "cat-file", "-e", f"HEAD:{f}", check=False).returncode == 0]
     if not hidden:
         return DropReason("no_tests_at_base")
-    reverse = _git(base, "diff", "--binary", "--full-index", c.sha, f"{c.sha}^").stdout
+    test_paths = [f for f in c.files if is_test_file(f)]
+    source_paths = [f for f in c.files if not is_test_file(f)]
+
+    def reverse(paths: list[str]) -> str:
+        if not paths:
+            return ""
+        return _git(base, "diff", "--binary", "--full-index", "--no-renames", c.sha, f"{c.sha}^",
+                    "--", *(f":(literal){f}" for f in paths)).stdout
+
+    def tree(cond: str) -> Path:
+        vt = variants / cond
+        if not vt.exists():
+            from aa.substrate import build_variant
+            vt = build_variant(cond)
+        return vt
+
     patches: dict[str, str] = {}
     with tempfile.TemporaryDirectory() as tmp:
-        pf = Path(tmp) / "reverse.patch"
-        pf.write_text(reverse, encoding="utf-8", errors="surrogateescape")
+        src_pf, test_pf = Path(tmp) / "reverse.src.patch", Path(tmp) / "reverse.tests.patch"
+        src_pf.write_text(reverse(source_paths), encoding="utf-8", errors="surrogateescape")
+        test_pf.write_text(reverse(test_paths), encoding="utf-8", errors="surrogateescape")
+        # A first: its 3-way test revert defines every condition's start-tree tests
+        # (A+ rewrote Actual's tests, so reverting them 3-way on AP/APL would conflict
+        # for no reason). Source files revert 3-way on each condition: a conflict
+        # there is a real one.
+        res = _revert_on(tree("A"), base, [src_pf, test_pf], "A", test_files=test_paths)
+        if isinstance(res, DropReason):
+            return res
+        a_patch, a_tests = res
+        if "A" in conds:
+            patches["A"] = a_patch
+        names = None
+        if test_paths and REWRITTEN_CONDS & set(conds):
+            from aa.hidden_tests import moved_names
+            names = moved_names(variants)
         for cond in conds:
-            vt = variants / cond
-            if not vt.exists():
-                from aa.substrate import build_variant
-                vt = build_variant(cond)
-            res = _revert_on(vt, base, pf, cond)
+            if cond == "A":
+                continue
+            res = _revert_on(tree(cond), base, [src_pf], cond,
+                             test_overrides=derive_start_tests(a_tests, cond, names))
             if isinstance(res, DropReason):
                 return res
-            patches[cond] = res
+            patches[cond] = res[0]
     d = out / task_id(c)
     d.mkdir(parents=True, exist_ok=True)
     for cond, p in patches.items():
@@ -612,6 +683,7 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         "touched_files": [f for f in c.files if not is_test_file(f)],
         "statement_path": "statement.md",
         "per_condition": {cond: {"revert_patch": f"revert.{cond}.patch"} for cond in patches},
+        "start_tests": "A: 3-way revert; other conditions: derived from A (A+ rewrite on AP/APL)",
         "reference_patch": "reference.patch",
         "hidden_dir": HIDDEN_DIR,
         "selected": False,
@@ -776,3 +848,31 @@ def load_tasks(selected_only: bool = True, root: Path | None = None) -> list[Tas
                                  and not is_dropped(ledger, t.id) and not meta.get("dropped")):
             out.append(t)
     return out
+
+
+def selection_preview(root: Path | None = None) -> list[dict]:
+    """Every task id known to the ledger or materialised under ``root``, with whether it
+    survives selection and, if not, why: the materialise drop reason, the sanity drop
+    reason, ``memorised``, or ``unchecked`` (materialised, sanity check not run yet).
+    ``memo`` is the memorisation-probe verdict (None: not probed). Read-only."""
+    root = root or TASKS
+    ledger = read_ledger(root)
+    metas = {tj.parent.name: json.loads(tj.read_text()) for tj in sorted(root.glob("*/task.json"))}
+    rows = []
+    for tid in sorted(set(ledger) | set(metas)):
+        e, meta = ledger.get(tid, {}), metas.get(tid)
+        if meta is None:
+            reason = e.get("reason") or ("not_materialised" if e.get("status") != "dropped"
+                                         else "dropped")
+        elif e.get("dropped") or meta.get("dropped"):
+            reason = e.get("dropped") or meta.get("dropped")
+        elif is_memorised(ledger, tid):
+            reason = "memorised"
+        elif e.get("sanity") != "ok":
+            reason = "unchecked"
+        else:
+            reason = None
+        rows.append({"id": tid, "survives": reason is None, "reason": reason,
+                     "memo": e.get("memorised"), "date": e.get("date") or (meta or {}).get("date"),
+                     "subject": e.get("subject") or (meta or {}).get("subject", "")})
+    return rows

@@ -186,6 +186,56 @@ def _cmd_tasks_materialise(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tasks_check(args: argparse.Namespace) -> int:
+    """Sanity check (plan Task 6 Step 4) of every materialised task, in the condition
+    images, on all four conditions; verdicts go to sanity.json, task.json and the ledger."""
+    from aa.runner import image_digest, image_tag
+    from aa.tasks import check_and_record
+    missing = [image_tag(c) for c in config.CONDITIONS if image_digest(image_tag(c)) is None]
+    if missing:
+        print(f"docker image(s) missing: {', '.join(missing)}; "
+              "run `aa image build <cond>` first", file=sys.stderr)
+        return 2
+    dirs = sorted(tj.parent for tj in config.TASKS.glob("*/task.json"))
+    if args.task:
+        dirs = [d for d in dirs if d.name in set(args.task)]
+    rc = 0
+    for d in dirs:
+        if not args.force and (d / "sanity.json").exists():
+            prev = json.loads((d / "sanity.json").read_text()).get("reason")
+            print(f"{d.name}\t{prev or 'ok'}\t(cached; --force to rerun)")
+            continue
+        try:
+            reason = check_and_record(d, root=config.TASKS)
+        except Exception as e:  # one broken task must not stop the batch
+            print(f"{d.name}\tERROR {type(e).__name__}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        print(f"{d.name}\t{reason.reason if reason else 'ok'}", flush=True)
+    return rc
+
+
+def _cmd_tasks_select_preview(args: argparse.Namespace) -> int:
+    from collections import Counter
+
+    from aa.tasks import selection_preview
+    rows = selection_preview(config.TASKS)
+    surv = [r for r in rows if r["survives"]]
+    print(f"survivors: {len(surv)} / {len(rows)}")
+    for r in surv:
+        memo = {True: "memorised", False: "clean", None: "not probed"}[r["memo"]]
+        print(f"  {r['id']}\t{r['date']}\tmemo={memo}\t{r['subject']}")
+    print("dropped / pending:")
+    for reason, n in sorted(Counter(r["reason"] for r in rows if not r["survives"]).items(),
+                            key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {reason}\t{n}")
+    if args.verbose:
+        for r in rows:
+            if not r["survives"]:
+                print(f"  {r['id']}\t{r['reason']}\t{r['subject']}")
+    return 0
+
+
 # --- memo probe (Task 7) ----------------------------------------------------------
 
 def _cmd_memo_estimate(args: argparse.Namespace) -> int:
@@ -337,6 +387,14 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "materialise":
             t.add_argument("--sha", nargs="*", default=[])
         t.set_defaults(func=fn)
+    tc = tp.add_parser("check", help="sanity-check every materialised task in the condition "
+                                     "images (all four conditions); records to the ledger")
+    tc.add_argument("--task", nargs="*", default=[])
+    tc.add_argument("--force", action="store_true", help="rerun tasks that have sanity.json")
+    tc.set_defaults(func=_cmd_tasks_check)
+    ts = tp.add_parser("select-preview", help="survivors + ledger drop reasons (read-only)")
+    ts.add_argument("-v", "--verbose", action="store_true", help="list every non-survivor")
+    ts.set_defaults(func=_cmd_tasks_select_preview)
 
     mp = sub.add_parser("memo-probe", help="memorisation probe").add_subparsers(dest="cmd", required=True)
     for name, fn in (("estimate", _cmd_memo_estimate), ("run", _cmd_memo_run)):

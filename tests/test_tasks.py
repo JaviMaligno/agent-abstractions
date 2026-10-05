@@ -587,3 +587,117 @@ def test_ledger_drop_keeps_memorised_flag(tmp_path):
     (root / "_ledger.json").write_text(json.dumps({"tasks": {"t01": {"memorised": False}}}))
     tasks.update_ledger(root, "t01", dropped="hidden_tests_not_portable")
     assert tasks.read_ledger(root)["t01"] == {"memorised": False, "dropped": "hidden_tests_not_portable"}
+
+
+# --- materialise: start-tree test files on A+ are derived, not reverted 3-way -------
+
+DBW = "packages/loot-core/src/server/db/write.ts"
+T_OLD = "import * as db from '#server/db';\n\ntest('a', () => db.insertAccount({}));\n"
+T_NEW = "import * as db from '#server/db';\n\ntest('a', () => db.insertAccount({ name: 'x' }));\n"
+
+
+@pytest.fixture
+def aplus_env(tmp_path, monkeypatch):
+    """Base history with a commit touching a source file and two tests (one edited, one
+    added), plus A and AP variants; AP has A+'s db/write.ts and its tests rewritten."""
+    from aa.hidden_tests import rewrite_for_condition
+    from aa.substrate import fresh_repo
+    repo = tmp_path / "actual-base"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _commit(repo, "init", "2025-01-01", {
+        f"{SRC}/a.ts": "export const a = 1;\nawait db.update('zero_budgets', { amount });\n",
+        f"{SRC}/a.test.ts": T_OLD,
+        DBW.replace("write.ts", "index.ts"): "export function insertAccount() {}\n",
+    })
+    sha = _commit(repo, "fix: accounts", "2026-02-01", {
+        f"{SRC}/a.ts": "export const a = 2;\nawait db.update('zero_budgets', { amount });\n",
+        f"{SRC}/a.test.ts": T_NEW,
+        f"{SRC}/new.test.ts": "import * as db from '#server/db';\n\ntest('n', () => db.insertAccount({}));\n",
+    })
+    root = tmp_path / "harness"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _commit(root, "x", "2026-10-05", {"f": "1\n"})
+    _git(root, "tag", "aplus-frozen")
+    monkeypatch.setattr(tasks, "ROOT", root)
+    variants = tmp_path / "variants"
+    fresh_repo(repo, variants / "A")
+    ap = fresh_repo(repo, variants / "AP")
+    (ap / DBW).write_text("export function insertAccount() {}\n")
+    for t in (f"{SRC}/a.test.ts", f"{SRC}/new.test.ts"):
+        (ap / t).write_text(rewrite_for_condition((ap / t).read_text(), "AP", t, {"insertAccount"}))
+    _git(ap, "add", "-A")
+    _git(ap, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "aplus")
+    cand = next(x for x in tasks.list_candidates(repo) if x.sha == sha)
+    return repo, variants, cand
+
+
+def _start_tree(variant: Path, patch: Path, dst: Path) -> Path:
+    """Clone of ``variant`` with the task's revert patch applied."""
+    _git(dst.parent, "clone", "-q", str(variant), str(dst))
+    if patch.read_text():
+        _git(dst, "apply", "--index", str(patch))
+    return dst
+
+
+def test_materialise_derives_aplus_start_tests_instead_of_3way(aplus_env, tmp_path):
+    from aa.hidden_tests import rewrite_for_condition
+    repo, variants, cand = aplus_env
+    # The naive 3-way revert of the test file on AP conflicts (A+ rewrote the same line).
+    full = _git(repo, "diff", "--binary", "--full-index", cand.sha, f"{cand.sha}^",
+                "--", f"{SRC}/a.test.ts")
+    (tmp_path / "full.patch").write_text(full)
+    probe = tmp_path / "probe"
+    _git(tmp_path, "clone", "-q", str(variants / "AP"), str(probe))
+    (probe / ".git" / "objects" / "info" / "alternates").write_text(f"{repo}/.git/objects\n")
+    r = subprocess.run(["git", "apply", "--3way", "--index", str(tmp_path / "full.patch")],
+                       cwd=probe, capture_output=True, text=True)
+    unmerged = _git(probe, "diff", "--name-only", "--diff-filter=U").split()
+    assert r.returncode != 0 and unmerged == [f"{SRC}/a.test.ts"]
+
+    res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks",
+                            conds=("A", "AP"))
+    assert isinstance(res, Path), res
+    a = _start_tree(variants / "A", res / "revert.A.patch", tmp_path / "sA")
+    ap = _start_tree(variants / "AP", res / "revert.AP.patch", tmp_path / "sAP")
+    # A: 3-way revert of tests and source.
+    assert (a / SRC / "a.test.ts").read_text() == T_OLD
+    assert not (a / SRC / "new.test.ts").exists()
+    assert (a / SRC / "a.ts").read_text().startswith("export const a = 1;")
+    # AP: source reverted 3-way; tests = A's start-tree tests rewritten for A+.
+    assert (ap / SRC / "a.ts").read_text().startswith("export const a = 1;")
+    assert (ap / SRC / "a.test.ts").read_text() == \
+        rewrite_for_condition(T_OLD, "AP", f"{SRC}/a.test.ts", {"insertAccount"})
+    assert "dbWrite.insertAccount({})" in (ap / SRC / "a.test.ts").read_text()
+    assert not (ap / SRC / "new.test.ts").exists()  # added by the commit -> absent on start
+    # hidden tests: base copies (the evaluator rewrites them per condition)
+    assert (res / "hidden" / SRC / "a.test.ts").read_text() == T_NEW
+
+
+def test_materialise_aplus_source_conflict_still_drops(aplus_env, tmp_path):
+    repo, variants, cand = aplus_env
+    ap = variants / "AP"
+    (ap / SRC / "a.ts").write_text("export const a = 2;\nawait domain.budget.set({ amount });\n")
+    _git(ap, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "variant")
+    res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks",
+                            conds=("A", "AP"))
+    assert res == DropReason("revert_conflict:AP")
+
+
+def test_materialise_without_a_in_conds_still_uses_a_tests(aplus_env, tmp_path):
+    repo, variants, cand = aplus_env
+    res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks",
+                            conds=("AP",))
+    assert isinstance(res, Path)
+    assert not (res / "revert.A.patch").exists()
+    ap = _start_tree(variants / "AP", res / "revert.AP.patch", tmp_path / "sAP")
+    assert "dbWrite.insertAccount({})" in (ap / SRC / "a.test.ts").read_text()
+
+
+def test_derive_start_tests_identity_off_aplus():
+    t = {f"{SRC}/a.test.ts": T_OLD, f"{SRC}/gone.test.ts": None}
+    assert tasks.derive_start_tests(t, "AL", {"insertAccount"}) == t
+    ap = tasks.derive_start_tests(t, "APL", {"insertAccount"})
+    assert ap[f"{SRC}/gone.test.ts"] is None
+    assert "from '#server/db/write'" in ap[f"{SRC}/a.test.ts"]
