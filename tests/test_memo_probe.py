@@ -257,3 +257,15 @@ def test_tool_use_detected_in_raw_output():
     assert claude_tool_use({"num_turns": 3, "usage": {}})
     assert not claude_tool_use({"num_turns": 1, "usage": {"server_tool_use": {
         "web_search_requests": 0, "web_fetch_requests": 0}}})
+
+
+def test_reference_diff_of_issue_task_reads_reference_a_without_tests(tmp_path):
+    from aa.memo_probe import reference_diff
+    d = tmp_path / "issue-1"
+    d.mkdir()
+    (d / "reference.A.patch").write_text(
+        "diff --git a/src/x.ts b/src/x.ts\n--- a/src/x.ts\n+++ b/src/x.ts\n@@ -1 +1 @@\n+keepMe();\n"
+        "diff --git a/src/x.test.ts b/src/x.test.ts\n--- a/src/x.test.ts\n+++ b/src/x.test.ts\n"
+        "@@ -1 +1 @@\n+dropMe();\n")
+    ref = reference_diff({"id": "issue-1", "sha": "", "dir": d, "hidden_tests": []})
+    assert "keepMe" in ref and "dropMe" not in ref

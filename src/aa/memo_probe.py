@@ -108,10 +108,29 @@ def _is_test_file(path: str) -> bool:
     return ".test." in path or "__tests__/" in path
 
 
+_DIFF_FILE = re.compile(r"^diff --git a/\S+ b/(\S+)", re.M)
+
+
+def _filter_patch(patch: str, keep: Callable[[str], bool]) -> str:
+    """The sections of a `git diff` patch whose b/ path satisfies ``keep``."""
+    starts = [(m.start(), m.group(1)) for m in _DIFF_FILE.finditer(patch)]
+    out = []
+    for i, (pos, path) in enumerate(starts):
+        end = starts[i + 1][0] if i + 1 < len(starts) else len(patch)
+        if keep(path):
+            out.append(patch[pos:end])
+    return "".join(out)
+
+
 def reference_diff(task: Any, repo: Path | None = None) -> str:
-    """The original commit's non-test changes, from the base clone."""
-    repo = repo or config.WORK / "actual-base"
+    """The reference change without test files. Mined tasks: the original commit's
+    non-test changes, from the base clone. Issue tasks (no upstream commit): the
+    task's ``reference.A.patch`` (plan Task 6b Step 8)."""
     hidden = set(_get(task, "hidden_tests", []) or [])
+    if not _get(task, "sha"):
+        patch = (_task_dir(task, config.TASKS) / "reference.A.patch").read_text()
+        return _filter_patch(patch, lambda f: f not in hidden and not _is_test_file(f))
+    repo = repo or config.WORK / "actual-base"
     files = [f for f in _get(task, "touched_files", []) if f not in hidden and not _is_test_file(f)]
     return subprocess.run(
         ["git", "-C", str(repo), "show", "--format=", _get(task, "sha"), "--", *files],
