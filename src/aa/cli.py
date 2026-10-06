@@ -278,9 +278,15 @@ def _cmd_memo_run(args: argparse.Namespace) -> int:
     if image_digest(PROBE_IMAGE) is None:
         print(f"docker image {PROBE_IMAGE} missing; run `aa image build-cli` first", file=sys.stderr)
         return 2
+    from aa.memo_probe import missing_entries
     tasks = load_tasks(selected_only=False)
-    print(estimate(len(tasks), workers=args.workers))
-    verdicts = run_probe(tasks, workers=args.workers)
+    only = missing_entries(tasks) if args.missing_only else None
+    if only is not None:
+        print(f"re-probing {len(only)} missing entr{'y' if len(only) == 1 else 'ies'}: "
+              f"{sorted(only)} (~1 min/call)")
+    else:
+        print(estimate(len(tasks), workers=args.workers))
+    verdicts = run_probe(tasks, workers=args.workers, only=only)
     for tid, v in sorted(verdicts.items()):
         print(f"{tid}\t{'memorised' if v else 'clean' if v is False else 'RETRY (call failed)'}")
     return 1 if any(v is None for v in verdicts.values()) else 0
@@ -428,6 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name, fn in (("estimate", _cmd_memo_estimate), ("run", _cmd_memo_run)):
         m = mp.add_parser(name)
         m.add_argument("--workers", type=int, default=4)
+        if name == "run":
+            m.add_argument("--missing-only", action="store_true",
+                           help="only re-probe (task, agent) pairs without a similarity")
         m.set_defaults(func=fn)
 
     ip = sub.add_parser("image", help="docker images").add_subparsers(dest="cmd", required=True)

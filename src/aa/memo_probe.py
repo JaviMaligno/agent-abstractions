@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -25,6 +26,14 @@ from aa import config
 
 MEMORISED_THRESHOLD = 0.5
 WORKERS = 4
+# Rate-limit / usage-limit failures are infra, never a probe result: back off
+# 60 s -> 120 -> 240 -> ... (cap 30 min) and retry, like the runner (Task 8).
+INFRA_BACKOFF_S = 60
+INFRA_BACKOFF_CAP_S = 30 * 60
+MAX_INFRA_RETRIES = 8
+# An answer with no added diff lines (e.g. the agent refuses because it cannot
+# see the repository) is not a probe result: re-ask, then leave it undecided.
+MAX_NO_DIFF_RETRIES = 2
 CALL_TIMEOUT_S = 600
 MEMO_RAW = config.WORK / "memo"
 CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
@@ -116,6 +125,25 @@ def reference_diff(task: Any, repo: Path | None = None) -> str:
 # `cli` stage of substrate/docker/Dockerfile): no Actual checkout exists in it,
 # so neither agent can read the repository (the host has work/actual-base).
 PROBE_IMAGE = "aa-cli"
+# No tools at all: the container has network (the CLIs need it), and with web
+# search on, Codex looked the merged fix up on GitHub (memo run 1, 4556e9e244).
+# Verified with a canary prompt that both CLIs then answer without any tool.
+CODEX_NO_TOOLS = ("--strict-config -c web_search=disabled --disable shell_tool --disable browser_use "
+                  "--disable computer_use --disable in_app_browser --disable apps "
+                  "--disable image_generation")
+_CODEX_TOOL_RE = re.compile(r"^(?:web search:|exec$|mcp:|tool )", re.M)
+
+
+def codex_tool_use(transcript: str) -> bool:
+    """True if a codex exec transcript shows a web search, shell command or tool call."""
+    return _CODEX_TOOL_RE.search(transcript) is not None
+
+
+def claude_tool_use(result: dict[str, Any]) -> bool:
+    """True if a `claude -p --output-format json` result used any tool (more than one
+    turn, or any server-side web search/fetch)."""
+    stu = (result.get("usage") or {}).get("server_tool_use") or {}
+    return (result.get("num_turns") or 1) > 1 or any(v for v in stu.values())
 
 
 def probe_docker_argv(agent: str, out_dir: Path, auth_dir: Path | None = None) -> list[str]:
@@ -126,7 +154,7 @@ def probe_docker_argv(agent: str, out_dir: Path, auth_dir: Path | None = None) -
     if agent == "claude":
         argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
         script = ('mkdir -p /tmp/cc /tmp/empty && cd /tmp/empty && P="$(cat)" && '
-                  f'claude -p "$P" --model {model} --output-format json < /dev/null '
+                  f'claude -p "$P" --model {model} --tools "" --output-format json < /dev/null '
                   "> /out/stdout.txt 2> /out/stderr.txt")
     elif agent == "codex":
         if auth_dir is None:
@@ -134,7 +162,7 @@ def probe_docker_argv(agent: str, out_dir: Path, auth_dir: Path | None = None) -
         argv += ["-v", f"{auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
         script = ("mkdir -p /tmp/codexhome /tmp/empty && cp /codex-auth/auth.json /tmp/codexhome/ "
                   '&& cd /tmp/empty && P="$(cat)" && '
-                  f'codex exec --model {model} --skip-git-repo-check -o /out/last.txt "$P" '
+                  f'codex exec --model {model} --skip-git-repo-check {CODEX_NO_TOOLS} -o /out/last.txt "$P" '
                   "< /dev/null > /out/stdout.txt 2> /out/stderr.txt")
     else:
         raise ValueError(f"unknown agent {agent!r}")
@@ -156,6 +184,14 @@ def _run_probe_container(agent: str, prompt: str, tmp: Path,
     return proc.returncode, out
 
 
+def _rel(p: Path) -> str:
+    """Repo-relative path for memo.json (absolute if outside the repo)."""
+    try:
+        return str(Path(p).resolve().relative_to(config.ROOT))
+    except ValueError:
+        return str(p)
+
+
 def _read(p: Path) -> str:
     return p.read_text(errors="replace") if p.exists() else ""
 
@@ -172,6 +208,8 @@ def call_claude(prompt: str, raw_path: Path) -> str:
     data = json.loads(stdout)
     if data.get("is_error"):
         raise RuntimeError(f"claude error: {str(data.get('result'))[:500]}")
+    if claude_tool_use(data):
+        raise RuntimeError("probe invalid: claude used a tool (possible repository access)")
     return data.get("result", "")
 
 
@@ -183,6 +221,8 @@ def call_codex(prompt: str, raw_path: Path) -> str:
     raw_path.write_text(text + f"\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}")
     if rc != 0 or not text:
         raise RuntimeError(f"codex exit {rc}: {stderr[-500:]}")
+    if codex_tool_use(stderr + "\n" + stdout):
+        raise RuntimeError("probe invalid: codex used a tool (possible repository access)")
     return text
 
 
@@ -191,6 +231,19 @@ def default_call(agent: str, prompt: str, raw_path: Path) -> str:
 
 
 # --------------------------------------------------------------------------- runner
+
+def missing_entries(tasks: list[Any], tasks_dir: Path = config.TASKS) -> set[tuple[str, str]]:
+    """(task_id, agent) pairs with no probe result yet (no memo.json entry, or
+    similarity None after a failed call / an answer without a diff)."""
+    out = set()
+    for t in tasks:
+        p = _task_dir(t, tasks_dir) / "memo.json"
+        memo = json.loads(p.read_text()) if p.exists() else {}
+        for agent in config.AGENTS:
+            if (memo.get(agent) or {}).get("similarity") is None:
+                out.add((_get(t, "id"), agent))
+    return out
+
 
 def mark_memorised(ledger_path: Path, verdicts: dict[str, bool]) -> None:
     """Set ``memorised`` on ledger entries (dict keyed by id, or list of {"id": ...})."""
@@ -217,6 +270,9 @@ def run_probe(
     raw_dir: Path = MEMO_RAW,
     tasks_dir: Path = config.TASKS,
     workers: int = WORKERS,
+    sleep: Callable[[float], None] = time.sleep,
+    max_infra_retries: int = MAX_INFRA_RETRIES,
+    only: set[tuple[str, str]] | None = None,
 ) -> dict[str, bool | None]:
     """Probe every task with both agents; write tasks/<id>/memo.json and update the ledger.
 
@@ -230,16 +286,41 @@ def run_probe(
         statement = (_task_dir(t, tasks_dir) / "statement.md").read_text()
         prompt = build_prompt(statement, _get(t, "touched_files", []))
         for agent in config.AGENTS:
+            if only is not None and (_get(t, "id"), agent) not in only:
+                continue
             jobs.append((t, agent, prompt, raw_dir / f"{_get(t, 'id')}.{agent}.txt"))
 
     def one(job: tuple[Any, str, str, Path]) -> tuple[str, str, dict[str, Any]]:
+        from aa.agents import classify_infra
         t, agent, prompt, raw = job
         tid = _get(t, "id")
-        try:
-            text = call(agent, prompt, raw)
-        except Exception as e:  # noqa: BLE001 - recorded, decided below
-            return tid, agent, {"similarity": None, "raw": str(raw), "error": str(e)}
-        return tid, agent, {"similarity": similarity(extract_diff(text), refs[tid]), "raw": str(raw)}
+        retries = no_diff = 0
+        while True:
+            try:
+                text = call(agent, prompt, raw)
+            except Exception as e:  # noqa: BLE001 - recorded, decided below
+                err = str(e)
+                infra = classify_infra(err) or classify_infra(_read(raw)[-2000:])
+                if not infra or retries >= max_infra_retries:
+                    return tid, agent, {"similarity": None, "raw": _rel(raw), "error": err,
+                                        "infra": infra, "infra_retries": retries}
+                sleep(min(INFRA_BACKOFF_S * 2 ** retries, INFRA_BACKOFF_CAP_S))
+                retries += 1
+                continue
+            diff = extract_diff(text)
+            if _added_tokens(diff):
+                break
+            if no_diff >= MAX_NO_DIFF_RETRIES:
+                return tid, agent, {"similarity": None, "raw": _rel(raw),
+                                    "error": "no diff in answer", "no_diff_retries": no_diff,
+                                    "infra_retries": retries}
+            no_diff += 1
+            if raw.exists():  # keep the refused answer for the record
+                raw.rename(raw.with_name(f"{raw.stem}.nodiff{no_diff}.txt"))
+        rec = {"similarity": similarity(diff, refs[tid]), "raw": _rel(raw), "infra_retries": retries}
+        if no_diff:
+            rec["no_diff_retries"] = no_diff
+        return tid, agent, rec
 
     memos: dict[str, dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -249,9 +330,13 @@ def run_probe(
     verdicts: dict[str, bool | None] = {}
     for t in tasks:
         tid = _get(t, "id")
-        memo = memos[tid]
-        (_task_dir(t, tasks_dir) / "memo.json").write_text(json.dumps(memo, indent=2) + "\n")
-        sims = [r["similarity"] for r in memo.values()]
+        memo_path = _task_dir(t, tasks_dir) / "memo.json"
+        memo = json.loads(memo_path.read_text()) if only is not None and memo_path.exists() else {}
+        memo.update(memos.get(tid, {}))
+        if not memo:
+            continue
+        memo_path.write_text(json.dumps(memo, indent=2) + "\n")
+        sims = [(memo.get(a) or {}).get("similarity") for a in config.AGENTS]
         if any(s is not None and s >= MEMORISED_THRESHOLD for s in sims):
             verdicts[tid] = True
         elif any(s is None for s in sims):

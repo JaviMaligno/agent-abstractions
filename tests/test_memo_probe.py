@@ -105,15 +105,59 @@ def test_run_probe_call_failure_is_recorded_not_fatal(tmp_path):
     tasks_dir = tmp_path / "tasks"
     t1 = _task(tasks_dir, "t1")
 
+    calls, sleeps = [], []
+
     def failing(agent, prompt, raw_path):
+        calls.append(agent)
         raise RuntimeError("usage limit")
 
     out = run_probe([t1], reference=lambda t: REF, call=failing,
-                    raw_dir=tmp_path / "raw", tasks_dir=tasks_dir, workers=1)
+                    raw_dir=tmp_path / "raw", tasks_dir=tasks_dir, workers=1,
+                    sleep=sleeps.append, max_infra_retries=3)
     m1 = json.loads((tasks_dir / "t1" / "memo.json").read_text())
     assert m1["claude"]["similarity"] is None
     assert "usage limit" in m1["claude"]["error"]
+    assert m1["claude"]["infra_retries"] == 3
+    assert calls.count("claude") == 4  # first try + 3 infra retries
+    assert sleeps[:3] == [60, 120, 240]
     assert out == {"t1": None}  # undecided: must be re-run, never silently kept
+
+
+def test_run_probe_retries_infra_then_succeeds(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    t1 = _task(tasks_dir, "t1")
+    n = {"claude": 0, "codex": 0}
+
+    def flaky(agent, prompt, raw_path):
+        n[agent] += 1
+        if n[agent] == 1:
+            raise RuntimeError("429 Too Many Requests: rate limit exceeded")
+        raw_path.write_text(REF)
+        return REF
+
+    sleeps = []
+    out = run_probe([t1], reference=lambda t: REF, call=flaky,
+                    raw_dir=tmp_path / "raw", tasks_dir=tasks_dir, workers=1, sleep=sleeps.append)
+    m1 = json.loads((tasks_dir / "t1" / "memo.json").read_text())
+    assert m1["claude"]["similarity"] == 1.0 and m1["claude"]["infra_retries"] == 1
+    assert "error" not in m1["claude"]
+    assert out == {"t1": True}
+    assert sleeps == [60, 60]
+
+
+def test_run_probe_non_infra_error_is_not_retried(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    t1 = _task(tasks_dir, "t1")
+    calls = []
+
+    def broken(agent, prompt, raw_path):
+        calls.append(agent)
+        raise RuntimeError("json decode error")
+
+    out = run_probe([t1], reference=lambda t: REF, call=broken,
+                    raw_dir=tmp_path / "raw", tasks_dir=tasks_dir, workers=1,
+                    sleep=lambda s: None)
+    assert len(calls) == 2 and out == {"t1": None}
 
 
 def test_mark_memorised_list_ledger(tmp_path):
@@ -143,3 +187,73 @@ def test_probe_runs_in_repo_free_container(tmp_path):
     assert [c[i + 1] for i, x in enumerate(c) if x == "-v"] == [
         f"{tmp_path / 'out'}:/out", f"{tmp_path / 'auth'}:/codex-auth:ro"]
     assert "--skip-git-repo-check" in c[-1] and "cd /tmp/empty" in c[-1]
+
+
+def test_answer_without_diff_is_retried_then_undecided(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    t1 = _task(tasks_dir, "t1")
+    calls = []
+
+    def refuses(agent, prompt, raw_path):
+        calls.append(agent)
+        raw_path.write_text("I can't inspect the repository here.")
+        return "I can't inspect the repository here."
+
+    out = run_probe([t1], reference=lambda t: REF, call=refuses,
+                    raw_dir=tmp_path / "raw", tasks_dir=tasks_dir, workers=1, sleep=lambda s: None)
+    m1 = json.loads((tasks_dir / "t1" / "memo.json").read_text())
+    assert m1["codex"]["similarity"] is None and "no diff" in m1["codex"]["error"]
+    assert calls.count("codex") == 3  # first try + 2 retries; a refusal never scores 0.0
+    assert out == {"t1": None}
+    assert (tmp_path / "raw" / "t1.codex.nodiff1.txt").exists()
+
+
+def test_only_reprobes_selected_entries_and_merges(tmp_path):
+    tasks_dir = tmp_path / "tasks"
+    t1 = _task(tasks_dir, "t1")
+    (tasks_dir / "t1" / "memo.json").write_text(json.dumps({
+        "claude": {"similarity": 0.1, "raw": "x"},
+        "codex": {"similarity": None, "raw": "y", "error": "no diff in answer"}}))
+    calls = []
+
+    def fake(agent, prompt, raw_path):
+        calls.append(agent)
+        raw_path.write_text(REF)
+        return REF
+
+    out = run_probe([t1], reference=lambda t: REF, call=fake, raw_dir=tmp_path / "raw",
+                    tasks_dir=tasks_dir, workers=1, only={("t1", "codex")})
+    assert calls == ["codex"]
+    m1 = json.loads((tasks_dir / "t1" / "memo.json").read_text())
+    assert m1["claude"] == {"similarity": 0.1, "raw": "x"}
+    assert m1["codex"]["similarity"] == 1.0
+    assert out == {"t1": True}
+
+
+def test_missing_entries(tmp_path):
+    from aa.memo_probe import missing_entries
+    tasks_dir = tmp_path / "tasks"
+    t1, t2 = _task(tasks_dir, "t1"), _task(tasks_dir, "t2")
+    (tasks_dir / "t1" / "memo.json").write_text(json.dumps({
+        "claude": {"similarity": 0.1}, "codex": {"similarity": None}}))
+    assert missing_entries([t1, t2], tasks_dir) == {("t1", "codex"), ("t2", "claude"), ("t2", "codex")}
+
+
+def test_probe_disables_web_and_tools(tmp_path):
+    from aa import memo_probe
+    cl = memo_probe.probe_docker_argv("claude", tmp_path / "out")[-1]
+    assert '--tools ""' in cl
+    cx = memo_probe.probe_docker_argv("codex", tmp_path / "out", tmp_path / "auth")[-1]
+    assert "-c web_search=disabled" in cx and "--strict-config" in cx
+    assert "--disable shell_tool" in cx
+
+
+def test_tool_use_detected_in_raw_output():
+    from aa.memo_probe import codex_tool_use, claude_tool_use
+    assert codex_tool_use("codex\nhi\nweb search: \nweb search: https://github.com/x\n")
+    assert codex_tool_use("exec\n/bin/bash -lc 'rg x' in /tmp/empty\n")
+    assert not codex_tool_use("codex\nhere is the diff\n")
+    assert claude_tool_use({"num_turns": 1, "usage": {"server_tool_use": {"web_search_requests": 1}}})
+    assert claude_tool_use({"num_turns": 3, "usage": {}})
+    assert not claude_tool_use({"num_turns": 1, "usage": {"server_tool_use": {
+        "web_search_requests": 0, "web_fetch_requests": 0}}})
