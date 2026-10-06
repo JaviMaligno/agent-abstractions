@@ -333,7 +333,9 @@ def test_eval_script_order_and_contents():
     i_probed = s.index("yarn vitest", i_probe)
     assert i_rev < i_diff < i_restore < i_lint < i_tc < i_clean < i_clean_done < i_probe < i_probed
     clean_line = s[s.rindex("\n", 0, i_clean):s.index("\n", i_clean)]
-    assert "--config" not in clean_line and "AA_PROBE_OUT" not in clean_line
+    assert "--config vitest.aa-seed.config.ts" in clean_line and "AA_PROBE_OUT" not in clean_line
+    i_seed = s.index("cp /checker/seed.setup.ts src/mocks/aa-seed.setup.ts")
+    assert i_tc < i_seed < i_clean and "cp /checker/vitest.aa-seed.config.ts" in s
     assert "--testTimeout" not in clean_line and "/out/report.json" in clean_line
     probe_line = s[s.rindex("\n", 0, i_probed):s.index("\n", i_probed)]
     assert "--config vitest.aa.config.ts" in probe_line and "--setupFiles" not in s
@@ -359,12 +361,13 @@ def _exe(p: Path, body: str) -> None:
 
 FAKE_YARN = """#!/bin/bash
 case "$1" in
-  lint) [ -e src/mocks/aa-probe.setup.ts ] && exit 3; exit 0;;
+  lint) [ -e src/mocks/aa-probe.setup.ts ] || [ -e src/mocks/aa-seed.setup.ts ] && exit 3; exit 0;;
   tsgo) exit 0;;
   vitest)
     for a in "$@"; do case $a in --outputFile=*) OUT=${a#--outputFile=};; esac; done
     if grep -q ORIGINAL src/server/budget/a.test.ts 2>/dev/null; then st=passed; else st=failed; fi
-    # the clean pass must run without the probe, the probe pass with it
+    # both passes are seeded; the clean pass must run without the probe, the probe pass with it
+    [ -e vitest.aa-seed.config.ts ] && [ -e src/mocks/aa-seed.setup.ts ] || st=failed
     if [[ " $* " == *" --config vitest.aa.config.ts "* ]]; then
       [ -e vitest.aa.config.ts ] && [ -e src/mocks/aa-probe.setup.ts ] || st=failed
     else

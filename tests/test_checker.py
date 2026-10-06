@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -78,10 +79,12 @@ def test_probe_installed_copies_and_always_removes(tmp_path):
     (loot / "src" / "server").mkdir(parents=True)
     with pytest.raises(RuntimeError):
         with checker.probe_installed(loot, canary=True):
-            for d in (checker.PROBE_DST, checker.CONFIG_DST, checker.CANARY_DST):
+            for d in (checker.PROBE_DST, checker.CONFIG_DST, checker.CANARY_DST,
+                      checker.SEED_DST, checker.SEED_CONFIG_DST):
                 assert (loot / d).exists()
             raise RuntimeError("boom")
-    for d in (checker.PROBE_DST, checker.CONFIG_DST, checker.CANARY_DST):
+    for d in (checker.PROBE_DST, checker.CONFIG_DST, checker.CANARY_DST,
+              checker.SEED_DST, checker.SEED_CONFIG_DST):
         assert not (loot / d).exists()
 
 
@@ -99,8 +102,20 @@ def test_vitest_probe_cmd_uses_wrapper_config_not_setupfiles_flag():
 
 def test_vitest_clean_cmd_has_no_probe_and_default_timeouts():
     cmd = checker.vitest_clean_cmd("/out/report.json", ["src/a.test.ts"])
-    assert "--config" not in cmd and not any("Timeout" in a for a in cmd)
+    assert cmd[cmd.index("--config") + 1] == "vitest.aa-seed.config.ts"  # seed only, no probe
+    assert not any("Timeout" in a for a in cmd)
     assert "--outputFile=/out/report.json" in cmd and cmd[-1] == "src/a.test.ts"
+
+
+def test_probe_config_extends_seed_config_and_seed_is_fixed():
+    probe_cfg = checker.CONFIG_SRC.read_text()
+    assert "from './vitest.aa-seed.config'" in probe_cfg
+    seed_cfg = checker.SEED_CONFIG_SRC.read_text()
+    assert "from './vitest.config'" in seed_cfg and "./src/mocks/aa-seed.setup.ts" in seed_cfg
+    assert checker.SEED_DST == "src/mocks/aa-seed.setup.ts"
+    seed = checker.SEED_SRC.read_text()
+    assert re.search(r"AA_FAST_CHECK_SEED = \d+;", seed)
+    assert "fc.configureGlobal({ ...fc.readConfigureGlobal(), seed: AA_FAST_CHECK_SEED })" in seed
 
 
 @pytest.mark.integration

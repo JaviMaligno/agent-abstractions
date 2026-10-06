@@ -221,6 +221,35 @@ outside `db/`, `platform/`, libraries and the probe) is in `sync/`, so a raw
 write inside a `batchMessages` callback is still a `raw_write` (third canary
 case).
 
+**Fixed fast-check seed in every harness vitest run (decision 2026-10-06,
+freeze gate).** Two unseeded fast-check property tests in
+`src/server/aql/schema/executors.test.ts` ("queries the correct transactions
+with a filter" / "without filters", `numRuns: 300`) failed intermittently
+inside the full suite (APL once; the same file passed 3/3 alone and the full
+APL rerun passed), which made the freeze gate's equivalence checks flaky. Every
+vitest run the harness makes therefore adds one extra setup file,
+`substrate/checker/seed.setup.ts` (copied in as `src/mocks/aa-seed.setup.ts`
+through the wrapper config `vitest.aa-seed.config.ts`, because vitest 5 has no
+`--setupFiles` flag), which calls `fc.configureGlobal({...fc.readConfigureGlobal(),
+seed: 20261006})`: suite baselines (`aa suite baseline`), hence the equivalence
+checks, `aa checker baseline` probe-off and probe-on (the probe config
+`vitest.aa.config.ts` extends the seeded one), both evaluation passes and the
+task sanity check. It is identical on the four conditions, is not part of any
+variant patch, and is never in an agent's start tree (copied in after lint and
+typecheck, like the probe). Every fast-check property then draws the same inputs
+on every run and condition; per-call parameters still win, and no loot-core test
+sets its own seed. Host vitest runs that fail (non-zero exit, host timeout, no
+report, any failed test) keep their JSON report, stdout and stderr (and probe
+events) under `work/logs/<label>-<timestamp>/`; in the evaluator they already live
+in the run's `eval/` dir.
+Result (Node 24.18.1, run twice in a row): suite baselines A/AL 1227 passed,
+AP/APL 1231 passed, 0 failed, 2 skipped; `aa equivalence` A-AP, A-AL, AP-APL
+→ 0 differences; `aa checker baseline --conds A,AL,AP,APL` → 0 differences
+probe-on vs probe-off on all four, canary 3/3, 0 `non_integer_money`, 17 raw
+writers (unchanged). Both runs produced byte-identical pass/fail sets
+(`work/baseline-<cond>.json`, `work/probe-baseline-<cond>.json`) and an
+identical `baseline-writers.json`.
+
 **Hidden tests on A⁺ (decision 2026-10-05).** On AP and APL the hidden
 tests get the same mechanical rewrite that `aplus.patch` applied to Actual's
 own tests (`docs/a-plus-design.md` §5 item 10, §8 item 5), and nothing else:

@@ -11,8 +11,10 @@ In a fresh container of the run's condition image (network off):
    rewrite on AP/APL), staged on the host under ``eval/hidden_src/``;
 4. ``yarn lint`` (-> ``lint_ok``) and ``yarn tsgo -b`` (-> ``typecheck_ok``), *before*
    the probe files are copied in, so they never affect lint or typecheck;
-5. pass 1 (clean): vitest on the hidden tests only, repo config, default timeouts,
-   no probe -> ``report.json``; this alone decides ``correct``;
+5. copy the fast-check seed setup + its wrapper config (``aa.suite``, freeze gate
+   2026-10-06), also after lint and typecheck; both passes below are seeded the same;
+   pass 1 (clean): vitest on the hidden tests only, repo config + seed, default
+   timeouts, no probe -> ``report.json``; this alone decides ``correct``;
 6. pass 2 (probe): copy the probe + wrapper config, vitest on the hidden tests again
    with testTimeout/hookTimeout raised x10 (``aa.checker.vitest_probe_cmd``) ->
    ``probe.jsonl`` (+ ``probe_report.json``), used only to collect violations.
@@ -45,8 +47,8 @@ from pathlib import Path
 from typing import Any
 
 from aa import config
-from aa.checker import (CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, vitest_clean_cmd,
-                        vitest_probe_cmd)
+from aa.checker import (CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, SEED_CONFIG_DST,
+                        SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd, vitest_probe_cmd)
 from aa.hidden_tests import rewrite_for_condition
 from aa.static_check import Violation, check_diff, probe_violations, read_probe_events
 from aa.suite import parse_vitest_json
@@ -109,7 +111,11 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
             "echo $? > /out/typecheck_rc",
         ]
     return "\n".join(lines + [
-        # pass 1, clean: decides correctness
+        # fast-check seed for both passes (after lint/typecheck, like the probe)
+        f"cp /checker/{SEED_SRC.name} {SEED_DST} && "
+        f"cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+        "|| { echo seed_install > /out/eval_error; exit 0; }",
+        # pass 1, clean (seeded): decides correctness
         f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
         "echo $? > /out/vitest_rc",
         f"echo done > /out/{CLEAN_DONE}",

@@ -27,6 +27,11 @@ def _cmd_variant_install(args: argparse.Namespace) -> int:
     return 0
 
 
+# Host vitest runs keep their JSON report + stdout/stderr here on any failure
+# (aa.suite.keep_logs), next to work/baseline-*.json.
+LOG_DIR = config.WORK / "logs"
+
+
 def _suite_tree(cond: str) -> Path:
     # Condition A runs on the base checkout itself (the lint-script patch does not
     # touch tests and base already has node_modules); other conditions run on
@@ -44,7 +49,7 @@ def _cmd_suite_baseline(args: argparse.Namespace) -> int:
     if (mm := node_mismatch(tree)) is not None:
         print(f"node {mm[1]} on PATH, but {tree} pins {mm[0]} (.nvmrc)", file=sys.stderr)
         return 2
-    res = run_suite(tree, timeout=args.timeout)
+    res = run_suite(tree, timeout=args.timeout, log_dir=LOG_DIR, label=f"suite-{args.cond}")
     out = config.WORK / f"baseline-{args.cond}.json"
     out.write_text(json.dumps(res.to_json(), indent=2) + "\n")
     print(f"{out}: passed={len(res.passed)} failed={len(res.failed)} skipped={len(res.skipped)}")
@@ -96,7 +101,7 @@ def _cmd_checker_baseline(args: argparse.Namespace) -> int:
         if not (tree / "node_modules").exists():
             print(f"{tree} has no node_modules; install it first", file=sys.stderr)
             return 2
-        r = checker.run_canary(tree)
+        r = checker.run_canary(tree, log_dir=LOG_DIR, label=f"canary-{cond}")
         if not r.ok:
             print(f"{cond}: canary failed; not writing baseline", file=sys.stderr)
             for prob in r.problems:
@@ -107,9 +112,13 @@ def _cmd_checker_baseline(args: argparse.Namespace) -> int:
         if ref_path.exists():
             ref = SuiteResult.from_json(json.loads(ref_path.read_text()))
         else:
-            ref = run_suite(tree, timeout=args.timeout)
+            ref = run_suite(tree, timeout=args.timeout, log_dir=LOG_DIR, label=f"suite-{cond}")
             ref_path.write_text(json.dumps(ref.to_json(), indent=2) + "\n")
-        suite, events = checker.run_with_probe(tree, timeout=args.timeout)
+        suite, events = checker.run_with_probe(tree, timeout=args.timeout, log_dir=LOG_DIR,
+                                               label=f"probe-{cond}")
+        # probe-on pass/fail sets, so repeated runs can be compared (determinism check)
+        (config.WORK / f"probe-baseline-{cond}.json").write_text(
+            json.dumps(suite.to_json(), indent=2) + "\n")
         diff = compare(ref, suite, excluded=config.EXCLUDED_TESTS)
         money = checker.money_events(events)
         writers = checker.baseline_entries(events)
@@ -145,7 +154,8 @@ def _cmd_checker_canary(args: argparse.Namespace) -> int:
     from aa import checker
     rc = 0
     for cond in args.conds.split(","):
-        r = checker.run_canary(_suite_tree(cond), timeout=args.timeout)
+        r = checker.run_canary(_suite_tree(cond), timeout=args.timeout, log_dir=LOG_DIR,
+                               label=f"canary-{cond}")
         print(f"{cond}: {'ok' if r.ok else 'FAILED'}")
         for prob in r.problems:
             print(f"  {prob}")

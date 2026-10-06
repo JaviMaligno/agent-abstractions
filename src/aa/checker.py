@@ -16,6 +16,11 @@ probe and raised timeouts (only collects violations); ``aa checker baseline`` co
 a probe run with raised timeouts against the probe-free baseline. The probe itself
 only builds a formatted stack when it emits an event (see probe.setup.ts).
 
+fast-check seed (freeze gate 2026-10-06): every vitest run here, clean or probed, also
+gets ``substrate/checker/seed.setup.ts`` (fixed ``fc.configureGlobal`` seed) through
+``vitest.aa-seed.config.ts``; ``vitest.aa.config.ts`` extends that config, so the probe
+pass is seeded identically. See :mod:`aa.suite`.
+
 Canary (review finding 5): ``substrate/checker/canary.test.ts`` performs one raw
 ``UPDATE categories``, one raw ``UPDATE category_groups`` inside a ``batchMessages``
 callback, and one non-integer ``transactions.amount`` write through the
@@ -28,10 +33,7 @@ writes as ``raw_write``; the current probe passes.
 """
 from __future__ import annotations
 
-import json
 import os
-import shutil
-import subprocess
 import tempfile
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -40,9 +42,10 @@ from pathlib import Path
 
 from aa import config
 from aa.static_check import read_probe_events
-from aa.suite import SuiteResult, parse_vitest_json
+from aa.suite import (CHECKER_DIR, SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_COPIES,  # noqa: F401
+                      SEED_DST, SEED_SRC, SuiteResult, files_installed, keep_logs,
+                      result_from_report, run_vitest, vitest_seeded_cmd)
 
-CHECKER_DIR = config.ROOT / "substrate" / "checker"
 PROBE_SRC = CHECKER_DIR / "probe.setup.ts"
 CONFIG_SRC = CHECKER_DIR / "vitest.aa.config.ts"
 CANARY_SRC = CHECKER_DIR / "canary.test.ts"
@@ -63,9 +66,9 @@ PROBE_HOOK_TIMEOUT_MS = 10_000 * PROBE_TIMEOUT_FACTOR
 
 
 def vitest_clean_cmd(report: str, files: list[str] = ()) -> list[str]:
-    """vitest argv (run from packages/loot-core), repo config, default timeouts, JSON
-    report: the pass that decides correctness."""
-    return ["yarn", "vitest", "--run", "--reporter=json", f"--outputFile={report}", *files]
+    """vitest argv (run from packages/loot-core), repo config + fast-check seed, default
+    timeouts, no probe, JSON report: the pass that decides correctness."""
+    return vitest_seeded_cmd(report, files)
 
 
 def vitest_probe_cmd(report: str, files: list[str] = (), raised_timeouts: bool = True) -> list[str]:
@@ -79,36 +82,34 @@ def vitest_probe_cmd(report: str, files: list[str] = (), raised_timeouts: bool =
 
 @contextmanager
 def probe_installed(loot: Path, canary: bool = False) -> Iterator[None]:
-    """Copy probe + wrapper config (and optionally the canary) into ``loot``; always remove."""
-    copies = [(PROBE_SRC, loot / PROBE_DST), (CONFIG_SRC, loot / CONFIG_DST)]
+    """Copy the seed setup + its config, probe + wrapper config (and optionally the
+    canary) into ``loot``; always remove."""
+    copies = [*SEED_COPIES, (PROBE_SRC, PROBE_DST), (CONFIG_SRC, CONFIG_DST)]
     if canary:
-        copies.append((CANARY_SRC, loot / CANARY_DST))
-    try:
-        for src, dst in copies:
-            shutil.copy(src, dst)
+        copies.append((CANARY_SRC, CANARY_DST))
+    with files_installed(loot, copies):
         yield
-    finally:
-        for _, dst in copies:
-            dst.unlink(missing_ok=True)
 
 
 def run_with_probe(tree: Path, files: list[str] | None = None, timeout: int = 1200,
-                   canary: bool = False,
-                   raised_timeouts: bool = True) -> tuple[SuiteResult, list[dict]]:
-    """Run vitest in ``tree``'s loot-core with the probe (raised vitest timeouts by
-    default); returns (suite result, probe events)."""
+                   canary: bool = False, raised_timeouts: bool = True,
+                   log_dir: Path | None = None,
+                   label: str = "probe") -> tuple[SuiteResult, list[dict]]:
+    """Run vitest in ``tree``'s loot-core with the fast-check seed and the probe (raised
+    vitest timeouts by default); returns (suite result, probe events). On any failure
+    the report, stdout/stderr and probe events are kept under ``log_dir``."""
     loot = tree / config.LOOT
     with tempfile.TemporaryDirectory() as tmp, probe_installed(loot, canary=canary):
         report = Path(tmp) / "report.json"
         events_file = Path(tmp) / "probe.jsonl"
         env = {**os.environ, "ENV": "node", "AA_PROBE_OUT": str(events_file)}
         env.pop("AA_PROBE_SETUP", None)
-        subprocess.run(vitest_probe_cmd(str(report), files or [], raised_timeouts), cwd=loot, env=env,
-                       capture_output=True, text=True, timeout=timeout)
+        run = run_vitest(vitest_probe_cmd(str(report), files or [], raised_timeouts), loot, env,
+                         timeout)
         events = read_probe_events(events_file)
-        if not report.exists():
-            return SuiteResult(failed={"<suite>::<no report>"}), events
-        return parse_vitest_json(json.loads(report.read_text()), root=str(loot)), events
+        res = result_from_report(report, loot, run)
+        keep_logs(log_dir, label, run, res, {"report.json": report, "probe.jsonl": events_file})
+        return res, events
 
 
 # --------------------------------------------------------------------------- canary
@@ -161,10 +162,11 @@ def canary_problems(events: list[dict], suite: SuiteResult | None = None) -> lis
 Runner = Callable[..., tuple[SuiteResult, list[dict]]]
 
 
-def run_canary(tree: Path, timeout: int = 600, runner: Runner = run_with_probe) -> CanaryResult:
+def run_canary(tree: Path, timeout: int = 600, runner: Runner = run_with_probe,
+               **kw) -> CanaryResult:
     """Run only the canary test with the probe on ``tree``. Call before (and refuse to
     write) ``baseline-writers.json`` if it fails."""
-    suite, events = runner(tree, files=[CANARY_DST], timeout=timeout, canary=True)
+    suite, events = runner(tree, files=[CANARY_DST], timeout=timeout, canary=True, **kw)
     return CanaryResult(canary_problems(events, suite), events, suite)
 
 

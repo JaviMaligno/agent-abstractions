@@ -1082,6 +1082,18 @@ clean; its violations are kept either way. A container that dies (or a host
 timeout) after `clean_done` is not an `eval_error`. The task sanity check
 (Task 6) reads `report.json`, i.e. the clean pass.
 
+**fast-check seed (decision 2026-10-06, spec §6).** Before pass 1 (after lint
+and typecheck) the container copies `seed.setup.ts` → `src/mocks/aa-seed.setup.ts`
+and `vitest.aa-seed.config.ts`; pass 1 runs with `--config vitest.aa-seed.config.ts`
+(`aa.checker.vitest_clean_cmd`), pass 2 with `vitest.aa.config.ts`, which extends
+it. A failed copy → `eval_error="seed_install"`. Host runs (`aa.suite.run_suite`,
+`aa.checker.run_with_probe`) install the same files for the run only and keep the
+report + stdout/stderr under `work/logs/` on any failure.
+Freeze-gate rerun with the seed (2026-10-06, twice): suite baselines A/AL 1227,
+AP/APL 1231 passed, 0 failed; equivalence A-AP, A-AL, AP-APL = 0; checker
+baseline probe-on vs off = 0 differences on all four; both runs' pass sets
+identical (`aa checker baseline` now also writes `work/probe-baseline-<cond>.json`).
+
 **Hidden-test rewrite on AP/APL (decision 2026-10-05, spec §6).** The hidden
 test files used on AP and APL are the base versions plus the same mechanical
 rewrite `aplus.patch` applied to Actual's own tests, and nothing else:
