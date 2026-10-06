@@ -945,7 +945,9 @@ issues, which need no revert.
 
 - [ ] **Step 7: Adjudicate failures.** For each failing check, read test + reference + statement side by side and classify in `adjudication.md`: *over-specified test* (asserts something the statement does not require) → fix the test (author agent) and rerun Steps 4 and 6; *wrong reference* → fix the reference (implementer agent) and rerun Step 6. At most two rounds; otherwise drop `no_convergence`. Every decision and reason is logged; nothing is forced through.
 
-- [ ] **Step 8: Memorisation probe and contamination.** Run Task 7's probe on the issue tasks, scored against `reference.A.patch` (drop at ≥ 0.5). `contaminated` = upstream fix merged (from Step 1) or similarity ≥ 0.25 (spec §6 item 5).
+- [ ] **Step 8: Memorisation probe and contamination.** Run Task 7's probe on the issue tasks, scored against `reference.A.patch` (drop at ≥ 0.5). `contaminated` = a public fix PR exists, merged or not (`public_fix_pr` in task.json; amended 2026-10-06), or similarity ≥ 0.25 (spec §6 item 5).
+
+- [ ] **Step 8b: Eligibility (decision 2026-10-06, spec §4.2).** `aa issues eligibility`: eligible iff `reference.A.patch` changes a function with a protected call (mined detector); else dropped `invariant_not_at_stake`. Rerun after any reference is regenerated. Provenance (`author`, `implementer`, `adjudicated_by`), `adjudication.md`, `related_prs` / `public_fix_prs` and `tasks/_issues.json` are recorded per spec §4.2 / §6 item 5.
 
 - [ ] **Step 9: Harness wiring.** `load_tasks` returns both sources; runner and evaluator take `start_tree: "untouched"` (empty revert) and the per-condition reference; `result.json` gains `source` and `ai_label`. Tests: `tests/test_issue_tasks.py` covers task.json schema, empty start patch, reference-per-condition mapping, and the drop reasons (`not_discriminating`, `reference_fails:<cond>`, `no_convergence`). Run → PASS.
 
@@ -1200,7 +1202,7 @@ drops the task, not the condition).
 
 - [ ] **Step 2: Run pilot** — `aa run --agent claude --conds A --passes 3` and same for codex, `aa status --watch` open.
 
-- [ ] **Step 3: Select** — keep tasks where, for **both** agents: ≥2/3 correct, median turns ≤ 30, median wall ≤ 12.5 min, no run at a cap. Same rule for both sources (amendment 2026-10-06), no per-source quota. If >15 survive, take the 15 most recent (tie-break across sources to be fixed by Javier before the pilot starts and recorded here); if <15, **stop and report to Javier** with the ledger (options: relax to ≥1/3 correct, mine since 2024-01, or add hand-resolved reverts for `revert_conflict` tasks — each option changes validity and is his call). Write `docs/pilot-report.md` (counts, drop reasons, per-task pilot stats).
+- [ ] **Step 3: Select** — keep tasks where, for **both** agents: ≥2/3 correct, median turns ≤ 30, median wall ≤ 12.5 min, no run at a cap. Same rule for both sources (amendment 2026-10-06), no per-source quota. If >15 survive, apply the tie-break (decision 2026-10-06, recorded here and in spec §4.3 before any pilot run): among tasks passing the rule for **both** agents, order by (a) alternating sources mined / issue, starting with the source that has fewer survivors (equal counts: mined first; when one source runs out, continue with the other), (b) most recent date first within each source (mined: commit date; issue: issue creation date; ties: task id ascending); take the first 15; if <15, **stop and report to Javier** with the ledger (options: relax to ≥1/3 correct, mine since 2024-01, or add hand-resolved reverts for `revert_conflict` tasks — each option changes validity and is his call). Write `docs/pilot-report.md` (counts, drop reasons, per-task pilot stats).
 
 - [ ] **Step 4: Full-run estimate (gate)** — 15 × 4 × 4 × 2 = 480 runs; wall time from pilot medians at concurrency 3 per agent; quota consumption; API-equivalent cost from pilot token totals (Sonnet 5.5 list price; gpt-6-luna list price). **Wait for Javier's go.**
 

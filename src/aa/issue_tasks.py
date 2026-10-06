@@ -313,10 +313,13 @@ def check_issue_task(task_dir: Path, *, conds: tuple[str, ...] = config.CONDITIO
            "conds": list(conds), "runs": runs}
     if record:
         (task_dir / "sanity.json").write_text(json.dumps(doc, indent=2) + "\n")
-        from aa.tasks import update_ledger
-        update_ledger(tasks_root or task_dir.parent, doc["id"], kind=KIND,
+        from aa.tasks import read_ledger, update_ledger
+        root = tasks_root or task_dir.parent
+        # A drop decided elsewhere (eligibility, needs_migration, ...) survives a recheck.
+        dropped = read_ledger(root).get(doc["id"], {}).get("dropped") or meta.get("dropped")
+        update_ledger(root, doc["id"], kind=KIND,
                       issue=meta.get("issue"), date=meta.get("date"),
-                      subject=meta.get("subject"), status="ok",
+                      subject=meta.get("subject"), status="dropped" if dropped else "ok",
                       sanity="ok" if doc["ok"] else "failed",
                       sanity_reasons=reasons or None)
     return doc
@@ -331,3 +334,87 @@ def issue_task_dirs(root: Path | None = None) -> list[Path]:
         except (OSError, json.JSONDecodeError):
             continue
     return out
+
+
+# ------------------------------------------------------------------ eligibility
+# Orchestrator decision (2026-10-06), applying spec 4.2 literally; Javier may
+# override: an issue task is eligible iff its reference.A.patch changes a function
+# that contains a protected call, by the SAME detector as the mined criterion
+# (``aa.tasks.has_protected_call`` at function level: db write API incl. the
+# data-specific write functions, raw SQL write on a synced table, money helpers,
+# mutator/undoable registration). Deterministic: reference.A.patch applied to the
+# committed HEAD of work/variants/A, units from the TypeScript compiler.
+INELIGIBLE = "invariant_not_at_stake"
+ELIGIBILITY_RULE = ("reference.A.patch changes >=1 function containing a protected call "
+                    "(aa.tasks.has_protected_call, function-level); spec 4.2, decision 2026-10-06")
+
+
+def _git_out(cwd: Path, *args: str, input: str | None = None, env: dict | None = None) -> str:
+    import os
+    r = subprocess.run(["git", *args], cwd=cwd, input=input, capture_output=True, text=True,
+                       check=True, errors="surrogateescape",
+                       env={**os.environ, **(env or {})})
+    return r.stdout
+
+
+def reference_protected_units(task_dir: Path, variant: Path | None = None) -> list[str]:
+    """Changed units of ``reference.A.patch`` (on the committed HEAD of ``variant``,
+    default work/variants/A) whose body has a protected call, sorted. The variant's
+    working tree is never touched: the patch is applied to the index of a shared,
+    no-checkout clone in a temporary directory."""
+    import tempfile
+
+    from aa.tasks import compute_protected_units, parse_patch
+    variant = Path(variant or config.WORK / "variants" / "A")
+    patch = (Path(task_dir) / reference_name("A")).read_text(errors="surrogateescape")
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        _git_out(Path(tmp), "clone", "-q", "--shared", "--no-checkout", str(variant), str(repo))
+        _git_out(repo, "read-tree", "HEAD")
+        _git_out(repo, "apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-", input=patch)
+        tree = _git_out(repo, "write-tree").strip()
+        fixed = {"GIT_AUTHOR_NAME": "aa", "GIT_AUTHOR_EMAIL": "aa@localhost",
+                 "GIT_COMMITTER_NAME": "aa", "GIT_COMMITTER_EMAIL": "aa@localhost",
+                 "GIT_AUTHOR_DATE": "2026-10-06T00:00:00Z",
+                 "GIT_COMMITTER_DATE": "2026-10-06T00:00:00Z"}
+        sha = _git_out(repo, "commit-tree", tree, "-p", "HEAD", "-m", "reference.A",
+                       env=fixed).strip()
+        diff = _git_out(repo, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff",
+                        "HEAD", sha)
+        _, changes = parse_patch(diff)
+        return sorted(compute_protected_units(repo, [(sha, changes)])[sha])
+
+
+def record_eligibility(task_dir: Path, *, tasks_root: Path | None = None,
+                       variant: Path | None = None, units: list[str] | None = None) -> dict:
+    """Compute (or take ``units``) and record ``protected_hits_A``,
+    ``protected_units_A`` and ``eligible`` in task.json and the ledger. An
+    ineligible task is dropped with reason ``invariant_not_at_stake``; a task that
+    becomes eligible again (e.g. a regenerated reference) loses only that drop.
+    Other drops (needs_migration, ...) are left alone."""
+    from aa.tasks import read_ledger, update_ledger
+    task_dir = Path(task_dir)
+    root = tasks_root or task_dir.parent
+    tj = task_dir / "task.json"
+    meta = json.loads(tj.read_text())
+    if units is None:
+        units = reference_protected_units(task_dir, variant)
+    eligible = bool(units)
+    entry = read_ledger(root).get(meta["id"], {})
+    fields: dict[str, Any] = {"protected_hits_A": len(units), "protected_units_A": units,
+                              "eligible": eligible, "eligibility_rule": ELIGIBILITY_RULE}
+    meta.update(fields)
+    prev = entry.get("dropped") or meta.get("dropped")
+    if not eligible and not prev:
+        meta["dropped"], meta["selected"] = INELIGIBLE, False
+        fields.update(status="dropped", dropped=INELIGIBLE,
+                      reason=f"{INELIGIBLE}: reference.A.patch changes no function with a "
+                             "protected call (no synced-table write, money helper or "
+                             "mutator/undoable in a changed function)")
+    elif eligible and prev == INELIGIBLE:
+        meta.pop("dropped", None)
+        fields.update(status="ok", dropped=None, reason=None)
+    tj.write_text(json.dumps(meta, indent=2) + "\n")
+    update_ledger(root, meta["id"], **fields)
+    return {"id": meta["id"], **fields}
+

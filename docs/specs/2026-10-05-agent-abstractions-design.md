@@ -216,6 +216,40 @@ fix the test and re-check both references and the fail-on-untouched rule;
 decision, with its reason, is logged in the task's ledger entry. A task that
 does not converge after two adjudication rounds is **dropped**, never forced.
 
+**Eligibility rule (decision 2026-10-06, orchestrator, applying the paragraph
+"Eligible issues" literally; Javier may override).** Triage judges the *natural*
+fix; the rule that counts is applied to the fix actually written. An issue task
+is **eligible iff its `reference.A.patch` changes at least one function that
+contains a protected call**, decided by the same function-level detector as the
+mined criterion (§4.1; `aa.tasks.has_protected_call`): a db write API call
+(generic or data-specific write function), a raw SQL write on a synced table,
+`amountToInteger`/`integerToAmount`, or a `mutator`/`undoable` registration.
+It is computed deterministically (`aa issues eligibility`: the patch is applied
+to the committed HEAD of `work/variants/A`, units from the TypeScript compiler)
+and recorded as `protected_hits_A`, `protected_units_A` and `eligible` in
+`task.json` and the ledger. An ineligible task is dropped with reason
+`invariant_not_at_stake`: its fix only changes decision logic (matching, date
+windows, budget-template arithmetic without a money helper), so A and A⁺ give the
+agent nothing different to respect. Mined tasks keep their own criterion (§4.1).
+Result on 2026-10-06: 11 of the 19 sanity-ok issue tasks are eligible (1331,
+1827, 3218, 4280, 5012, 5694, 6244, 6738, 8855, 8856, 8857); 8 are dropped
+`invariant_not_at_stake` (1062, 1957, 3759, 4805, 8009, 8464, 8494, 8558).
+issue-6244's eligibility is recomputed when its blind reference lands.
+
+**Provenance (2026-10-06).** Every issue `task.json` records `author`
+(`author-agent:<task>`), `implementer` (`implementer-agent:<task>`) and
+`adjudicated_by`, with the workflow session ids. A task whose hidden tests were
+edited in adjudication has `tasks/<id>/adjudication.md` (what changed, why, and
+the pre-adjudication version as far as it can be reconstructed). The harvest
+(26 issues: authored, dropped and why) and the orchestrator's audit of the 20
+implementer transcripts are in `tasks/_issues.json`. An implementer found to
+have seen the hidden tests is replaced by a blind re-implementation
+(issue-6244).
+
+**Statement leak check for issue tasks (2026-10-06).** Besides the mined rules,
+a statement must not carry an upstream pointer: `issue NNNN` / `PR NNNN`, the
+slug `actualbudget/actual`, or any GitHub URL (`aa tasks check-statements`).
+
 **Shared with mined tasks.** Filters 3 (memorisation probe, scored against
 the A reference) and 5 (solvable with margin, pilot) apply unchanged; filter 4
 is replaced by the per-condition reference requirement above. `task.json`
@@ -231,6 +265,20 @@ both are copied into each `result.json`. Every headline table is reported
 pooled **and** split by source, and the mined rows are further split by
 `ai_label` (human vs "[AI]" commits); see §6 and §8. Since tasks are mined
 and authored after A⁺ is frozen, rule 3.1 holds.
+
+**Tie-break when more than 15 tasks pass the pilot (decision 2026-10-06,
+recorded before any pilot run; `runs/` holds only the `dummy01` smoke runs).**
+Only tasks that pass the pilot rule (plan Task 12 Step 3) for **both** agents
+compete. They are ordered by:
+
+1. **alternating sources**, mined / issue, starting with the source that has
+   **fewer** survivors (equal counts: mined first); when one source runs out,
+   the rest come from the other;
+2. **most recent date first within each source** (mined: commit author date;
+   issue: issue creation date; equal dates: task id ascending).
+
+The first 15 of that order are selected. Nothing else (pilot scores, invariant,
+`ai_label`, contamination flag) enters the order.
 
 ## 5. Agents and models
 
@@ -298,6 +346,19 @@ Per run:
    base: `contaminated` is true when an upstream fix for the issue was merged
    (recorded at selection) or the probe similarity against the A reference is
    ≥ 0.25.
+   *Amended 2026-10-06 (before any experimental run):* for issue tasks,
+   **any public fix PR, merged or not**, sets `contaminated` (an open or
+   closed-unmerged PR is as visible to training data and to an agent as a
+   merged one). Per issue task, `task.json` records `related_prs` (every PR
+   returned by `gh pr list -R actualbudget/actual --search "<issue>" --state
+   all`, plus cross-referenced PRs from the issue timeline; raw, may include
+   PRs that only mention the number), `public_fix_prs` (the subset that closes
+   the issue or proposes a code fix for it) and `public_fix_pr` (true iff
+   `public_fix_prs` is non-empty). `related_prs` and `public_fix_prs` feed the
+   per-run contamination markers (`aa.agents.task_refs`), next to the issue
+   number. On 2026-10-06, `public_fix_pr` is true for 1062, 1957, 3759, 5012,
+   6244, 8009, 8464, 8856 and 8857 (4 of the 11 eligible tasks: 5012, 6244,
+   8856, 8857); details in `tasks/_issues.json`.
 6. **Task source attributes (amendment 2026-10-06, per task, copied into
    every run):** `source` (`mined` | `issue`) and `ai_label` (mined only;
    `null` for issue tasks). Every headline table (rates per condition, the

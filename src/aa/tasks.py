@@ -412,6 +412,12 @@ def _read_blobs(base: Path, specs: list[str]) -> dict[str, str | None]:
 
 def compute_protected_hits(base: Path, commits: list[tuple[str, list[FileChange]]]) -> dict[str, int]:
     """sha -> number of distinct changed units with a protected call (decision 2)."""
+    return {sha: len(names) for sha, names in compute_protected_units(base, commits).items()}
+
+
+def compute_protected_units(base: Path, commits: list[tuple[str, list[FileChange]]]
+                            ) -> dict[str, set[str]]:
+    """sha -> the distinct changed units (``path::kind:name``) with a protected call."""
     specs: list[str] = []
     for sha, changes in commits:
         for fc in changes:
@@ -421,7 +427,7 @@ def compute_protected_hits(base: Path, commits: list[tuple[str, list[FileChange]
                 specs.append(f"{sha}:{fc.new}")
     blobs = _read_blobs(base, sorted(set(specs)))
     units = function_units({k: v for k, v in blobs.items() if v is not None})
-    hits: dict[str, int] = {}
+    hits: dict[str, set[str]] = {}
     for sha, changes in commits:
         names: set[str] = set()
         for fc in changes:
@@ -432,7 +438,7 @@ def compute_protected_hits(base: Path, commits: list[tuple[str, list[FileChange]
             pre, post = blobs.get(pk) if pk else None, blobs.get(nk) if nk else None
             names |= units_hit(fc, pre, post, units.get(pk, []) if pk else [],
                                units.get(nk, []) if nk else [])
-        hits[sha] = len(names)
+        hits[sha] = names
     return hits
 
 
@@ -848,10 +854,19 @@ _PATH_HINT = re.compile(r"\.|\b(?:src|server|packages|shared|client|platform|bud
                         r"transactions|db|sync|types|loot-core|desktop-client)/")
 
 
+# Upstream pointers (decision 2026-10-06): an issue/PR number in prose ("issue 5694",
+# "PR 8877"), the upstream repo slug, and any GitHub URL let the agent look the fix up.
+UPSTREAM_REF_RE = re.compile(
+    r"\b(?:issues?|bugs?|tickets?|PRs?|pull(?:\s+requests?)?|pulls?)\s*(?:no\.?\s*|number\s*)?#?\s*\d{3,}\b"
+    r"|actualbudget/actual"
+    r"|(?:https?://)?(?:[\w-]+\.)*github(?:usercontent)?\.com\b\S*", re.I)
+
+
 def statement_leaks(text: str) -> list[str]:
     """Leak-check findings for one statement (empty = clean)."""
     found = [f"forbidden: {m.group(0)!r}" for m in FORBIDDEN.finditer(text)]
     found += [f"PR number: {m.group(0)!r}" for m in _PR_ANY_RE.finditer(text)]
+    found += [f"upstream reference: {m.group(0)!r}" for m in UPSTREAM_REF_RE.finditer(text)]
     for m in FILE_PATH_RE.finditer(text):
         tok = m.group(0)
         if "/" in tok and not _PATH_HINT.search(tok):

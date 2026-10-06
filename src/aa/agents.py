@@ -311,13 +311,16 @@ _REF_CONTEXT = (r"(?:#|\bpulls?/|\bissues?/|\b(?:pr|pull|issue)s?\b[\s:#=-]*"
 
 def task_refs(task: dict[str, Any]) -> list[str]:
     """Upstream PR/issue numbers of a task: ``#NNNN`` in its subject (the merged PR)
-    plus optional ``pr`` / ``issue`` / ``issues`` fields in task.json."""
+    plus optional ``pr`` / ``issue`` / ``issues`` fields in task.json, and for issue
+    tasks the public PRs found for the issue (``related_prs``, ``public_fix_prs``;
+    spec 6 item 5, amendment 2026-10-06)."""
     refs = set(_REF_RE.findall(str(task.get("subject") or "")))
     for k in ("pr", "issue"):
         if task.get(k):
             refs.add(str(task[k]).lstrip("#"))
-    for i in task.get("issues") or []:
-        refs.add(str(i).lstrip("#"))
+    for k in ("issues", "related_prs", "public_fix_prs", "related_issues"):
+        for i in task.get(k) or []:
+            refs.add(str(i).lstrip("#"))
     return sorted(r for r in refs if r.isdigit())
 
 

@@ -755,6 +755,16 @@ def test_is_non_code(path, expected):
     ("the logic lives in actions.ts", True),
     ("see server/accounts/sync for details", True),
     ("e.g. a 3-month average, i.e. the mean", False),
+    ("Reported by users (actualbudget/actual issue 5694):", True),
+    ("as discussed in issue 5694", True),
+    ("see Issue #1062 for context", True),
+    ("fixed upstream by PR 8877", True),
+    ("the actualbudget/actual repository", True),
+    ("https://github.com/actualbudget/actual/issues/1062", True),
+    ("see github.com/foo/bar", True),
+    ("raw.githubusercontent.com/x/y", True),
+    ("Report the issue to the user when 300 rows fail", False),
+    ("Two issues remain: 100 rows and the total.", False),
 ])
 def test_statement_leaks(text, bad):
     assert bool(tasks.statement_leaks(text)) is bad

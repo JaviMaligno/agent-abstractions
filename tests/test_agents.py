@@ -452,6 +452,9 @@ def test_contamination_task_refs():
     from aa.agents import task_refs
     assert task_refs({"subject": "Fix sync (#8392)", "issues": ["#8100"]}) == ["8100", "8392"]
     assert task_refs({"subject": "no number"}) == []
+    assert task_refs({"subject": "Bug", "issue": 6244, "related_prs": [7544, 8606],
+                      "public_fix_prs": [7544], "related_issues": [6737]}) == [
+        "6244", "6737", "7544", "8606"]
     bash = lambda c: {"type": "tool_use", "id": c, "name": "Bash", "input": {"command": c}}  # noqa: E731
     edit = {"type": "tool_use", "id": "e", "name": "Edit",
             "input": {"file_path": "a.ts", "old_string": "x", "new_string": "amount: 8392"}}

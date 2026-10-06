@@ -1,6 +1,6 @@
 # Splitting a transfer: the other account should get one matching split, not loose pieces
 
-Reported by users (actualbudget/actual issue 5694):
+Reported by users:
 
 > I split a transaction that is a transfer to an off budget account. In the off
 > budget account, it does not allow you to link to the transfer, but ends up adding

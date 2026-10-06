@@ -207,6 +207,20 @@ def _cmd_issues_check(args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_issues_eligibility(args: argparse.Namespace) -> int:
+    """Eligibility rule (spec 4.2, decision 2026-10-06): reference.A.patch must change
+    a function with a protected call; ineligible -> dropped invariant_not_at_stake."""
+    from aa.issue_tasks import issue_task_dirs, record_eligibility
+    dirs = issue_task_dirs(config.TASKS)
+    if args.task:
+        dirs = [d for d in dirs if d.name in set(args.task)]
+    for d in dirs:
+        r = record_eligibility(d, tasks_root=config.TASKS)
+        print(f"{d.name}\t{'eligible' if r['eligible'] else 'ineligible'}\t"
+              f"{r['protected_hits_A']}\t{','.join(r['protected_units_A'])}")
+    return 0
+
+
 # --- tasks (Task 6) ---------------------------------------------------------------
 
 def _cmd_tasks_preview(args: argparse.Namespace) -> int:
@@ -503,6 +517,10 @@ def build_parser() -> argparse.ArgumentParser:
     ic.add_argument("--workers", type=int, default=1, help="containers in parallel")
     ic.add_argument("--force", action="store_true", help="rerun tasks that have sanity.json")
     ic.set_defaults(func=_cmd_issues_check)
+    ie = isp.add_parser("eligibility", help="protected-call eligibility of reference.A.patch "
+                                            "(records task.json + ledger)")
+    ie.add_argument("--task", nargs="*", default=[])
+    ie.set_defaults(func=_cmd_issues_eligibility)
 
     mp = sub.add_parser("memo-probe", help="memorisation probe").add_subparsers(dest="cmd", required=True)
     for name, fn in (("estimate", _cmd_memo_estimate), ("run", _cmd_memo_run)):

@@ -319,3 +319,88 @@ def test_reference_patch_per_family_and_viewer(tmp_path):
     run.mkdir(parents=True)
     html = viewer.render_run(run, tasks_dir=tmp_path / "tasks")
     assert "a = 2" in html and "No reference diff" not in html
+
+
+# --- eligibility (spec 4.2, decision 2026-10-06) -------------------------------------------
+
+SRC = "packages/loot-core/src/server/budget/cat.ts"
+SRC_BODY = """\
+import * as db from '#server/db';
+
+export async function rename(id: string, name: string) {
+  const clean = name.trim();
+  await db.update('categories', { id, name: clean });
+}
+
+export function label(name: string) {
+  return name.trim();
+}
+"""
+
+
+def _variant(tmp_path: Path) -> Path:
+    v = tmp_path / "variantA"
+    (v / SRC).parent.mkdir(parents=True)
+    (v / SRC).write_text(SRC_BODY)
+    g = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(v)], check=True)
+    subprocess.run([*g, "-C", str(v), "add", "-A"], check=True)
+    subprocess.run([*g, "-C", str(v), "commit", "-qm", "variant"], check=True)
+    # A dirty working tree must not matter: the rule reads the committed HEAD.
+    (v / SRC).write_text("garbage\n")
+    return v
+
+
+def _ref(old: str, new: str) -> str:
+    lines = SRC_BODY.split("\n")
+    i = lines.index(old) + 1
+    return (f"diff --git a/{SRC} b/{SRC}\n--- a/{SRC}\n+++ b/{SRC}\n"
+            f"@@ -{i} +{i} @@\n-{old}\n+{new}\n")
+
+
+def test_eligible_when_reference_changes_a_function_with_a_db_write(tmp_path):
+    v = _variant(tmp_path)
+    d = make_issue_task(tmp_path / "tasks", ref_a=_ref("  const clean = name.trim();",
+                                                       "  const clean = (name ?? '').trim();"))
+    assert issue_tasks.reference_protected_units(d, v) == [f"{SRC}::fn:rename"]
+    r = issue_tasks.record_eligibility(d, tasks_root=tmp_path / "tasks", variant=v)
+    assert r["eligible"] and r["protected_hits_A"] == 1
+    meta = json.loads((d / "task.json").read_text())
+    assert meta["eligible"] is True and "dropped" not in meta
+
+
+def test_ineligible_is_dropped_invariant_not_at_stake_and_reversible(tmp_path):
+    from aa.tasks import load_tasks, read_ledger
+    root = tmp_path / "tasks"
+    v = _variant(tmp_path)
+    d = make_issue_task(root, ref_a=_ref("  return name.trim();", "  return name.trim() || '?';"))
+    meta = json.loads((d / "task.json").read_text())
+    meta["selected"] = True
+    (d / "task.json").write_text(json.dumps(meta))
+    r = issue_tasks.record_eligibility(d, tasks_root=root, variant=v)
+    assert not r["eligible"] and r["protected_hits_A"] == 0
+    meta = json.loads((d / "task.json").read_text())
+    assert meta["dropped"] == issue_tasks.INELIGIBLE and meta["selected"] is False
+    e = read_ledger(root)["issue-1234"]
+    assert e["dropped"] == "invariant_not_at_stake" and e["status"] == "dropped"
+    assert load_tasks(selected_only=True, root=root) == []
+    # a regenerated reference that touches the write makes it eligible again
+    (d / "reference.A.patch").write_text(_ref("  const clean = name.trim();",
+                                              "  const clean = name.trim() || '?';"))
+    assert issue_tasks.record_eligibility(d, tasks_root=root, variant=v)["eligible"]
+    e = read_ledger(root)["issue-1234"]
+    assert e["dropped"] is None and e["status"] == "ok"
+    assert "dropped" not in json.loads((d / "task.json").read_text())
+
+
+def test_eligibility_keeps_other_drops_and_recheck_keeps_drop(tmp_path):
+    from aa.tasks import read_ledger, update_ledger
+    root = tmp_path / "tasks"
+    v = _variant(tmp_path)
+    d = make_issue_task(root, ref_a=_ref("  return name.trim();", "  return name;"))
+    update_ledger(root, "issue-1234", status="dropped", dropped="needs_migration")
+    issue_tasks.record_eligibility(d, tasks_root=root, variant=v)
+    assert read_ledger(root)["issue-1234"]["dropped"] == "needs_migration"
+    _check(d, tmp_path)  # a sanity recheck must not resurrect a dropped task
+    e = read_ledger(root)["issue-1234"]
+    assert e["status"] == "dropped" and e["dropped"] == "needs_migration"
