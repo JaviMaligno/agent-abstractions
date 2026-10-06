@@ -1,0 +1,156 @@
+diff --git a/packages/desktop-client/src/components/accounts/Account.tsx b/packages/desktop-client/src/components/accounts/Account.tsx
+index 8cc8dcb..102575c 100644
+--- a/packages/desktop-client/src/components/accounts/Account.tsx
++++ b/packages/desktop-client/src/components/accounts/Account.tsx
+@@ -1560,8 +1560,11 @@ class AccountInternal extends PureComponent<
+ 
+     switch (name) {
+       case 'post-transaction':
+-        for (const id of scheduleIds) {
+-          await send('schedule/post-transaction', { id });
++        // Preview IDs are `preview/<schedule_id>/<date>`: post the occurrence
++        // the user picked on its own date
++        for (const previewId of ids) {
++          const [, id, date] = previewId.split('/');
++          await send('schedule/post-transaction', { id, date });
+         }
+         void this.refetchTransactions();
+         break;
+diff --git a/packages/desktop-client/src/components/mobile/accounts/AccountTransactions.tsx b/packages/desktop-client/src/components/mobile/accounts/AccountTransactions.tsx
+index 445faa8..3359b51 100644
+--- a/packages/desktop-client/src/components/mobile/accounts/AccountTransactions.tsx
++++ b/packages/desktop-client/src/components/mobile/accounts/AccountTransactions.tsx
+@@ -194,6 +194,7 @@ function TransactionListWithPreviews({
+                   await send('schedule/post-transaction', {
+                     id: parts[1],
+                     today,
++                    date: today ? undefined : parts[2],
+                   });
+                   dispatch(
+                     collapseModals({
+diff --git a/packages/desktop-client/src/components/mobile/accounts/AllAccountTransactions.tsx b/packages/desktop-client/src/components/mobile/accounts/AllAccountTransactions.tsx
+index e5f2679..9678a80 100644
+--- a/packages/desktop-client/src/components/mobile/accounts/AllAccountTransactions.tsx
++++ b/packages/desktop-client/src/components/mobile/accounts/AllAccountTransactions.tsx
+@@ -116,6 +116,7 @@ function TransactionListWithPreviews() {
+                   await send('schedule/post-transaction', {
+                     id: parts[1],
+                     today,
++                    date: today ? undefined : parts[2],
+                   });
+                   dispatch(
+                     collapseModals({
+diff --git a/packages/desktop-client/src/components/mobile/accounts/OffBudgetAccountTransactions.tsx b/packages/desktop-client/src/components/mobile/accounts/OffBudgetAccountTransactions.tsx
+index 7bf23ba..787a171 100644
+--- a/packages/desktop-client/src/components/mobile/accounts/OffBudgetAccountTransactions.tsx
++++ b/packages/desktop-client/src/components/mobile/accounts/OffBudgetAccountTransactions.tsx
+@@ -90,6 +90,7 @@ function TransactionListWithPreviews() {
+                   await send('schedule/post-transaction', {
+                     id: parts[1],
+                     today,
++                    date: today ? undefined : parts[2],
+                   });
+                   dispatch(
+                     collapseModals({
+diff --git a/packages/desktop-client/src/components/mobile/accounts/OnBudgetAccountTransactions.tsx b/packages/desktop-client/src/components/mobile/accounts/OnBudgetAccountTransactions.tsx
+index 5c1a8b7..feacb96 100644
+--- a/packages/desktop-client/src/components/mobile/accounts/OnBudgetAccountTransactions.tsx
++++ b/packages/desktop-client/src/components/mobile/accounts/OnBudgetAccountTransactions.tsx
+@@ -90,6 +90,7 @@ function TransactionListWithPreviews() {
+                   await send('schedule/post-transaction', {
+                     id: parts[1],
+                     today,
++                    date: today ? undefined : parts[2],
+                   });
+                   dispatch(
+                     collapseModals({
+diff --git a/packages/loot-core/src/server/schedules/app.ts b/packages/loot-core/src/server/schedules/app.ts
+index de582a9..0d569e8 100644
+--- a/packages/loot-core/src/server/schedules/app.ts
++++ b/packages/loot-core/src/server/schedules/app.ts
+@@ -214,11 +214,15 @@ export async function setNextDate({
+   conditions,
+   reset,
+   advance,
++  after,
+ }: {
+   id: string;
+   conditions?;
+   reset?: boolean;
+   advance?: boolean;
++  // Advance to the first occurrence strictly after this date instead of
++  // after the current next date
++  after?: string;
+ }) {
+   if (conditions == null) {
+     const rule = await getRuleForSchedule(id);
+@@ -236,9 +240,12 @@ export async function setNextDate({
+ 
+   // Only do this if a date condition exists
+   if (dateCond) {
+-    const newNextDate = advance
+-      ? getNextDateAfter(dateCond, nextDate)
+-      : getNextDate(dateCond, new Date());
++    const newNextDate =
++      after != null
++        ? getNextDateAfter(dateCond, after)
++        : advance
++          ? getNextDateAfter(dateCond, nextDate)
++          : getNextDate(dateCond, new Date());
+ 
+     if (newNextDate != null && newNextDate !== nextDate) {
+       // Our `update` functon requires the id of the item and we don't
+@@ -575,9 +582,12 @@ function onApplySync(oldValues, newValues) {
+ async function postTransactionForSchedule({
+   id,
+   today,
++  date,
+ }: {
+   id: string;
+   today?: boolean;
++  // The occurrence to post (YYYY-MM-DD); defaults to the next date
++  date?: string;
+ }) {
+   const { data } = await aqlQuery(q('schedules').filter({ id }).select('*'));
+   const schedule = data[0];
+@@ -585,11 +595,17 @@ async function postTransactionForSchedule({
+     return;
+   }
+ 
++  if (date != null && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
++    throw new Error(`Invalid occurrence date: ${date}`);
++  }
++
++  const occurrenceDate = today ? null : (date ?? null);
++
+   const transaction = {
+     payee: schedule._payee,
+     account: schedule._account,
+     amount: getScheduledAmount(schedule._amount),
+-    date: today ? currentDay() : schedule.next_date,
++    date: today ? currentDay() : (occurrenceDate ?? schedule.next_date),
+     schedule: schedule.id,
+     cleared: false,
+   };
+@@ -597,6 +613,21 @@ async function postTransactionForSchedule({
+   if (transaction.account) {
+     await addTransactions(transaction.account, [transaction]);
+   }
++
++  // Posting an occurrence that is on or after the current next date: the
++  // schedule must not keep offering it (or an earlier one) as its next date.
++  if (
++    occurrenceDate != null &&
++    schedule.next_date != null &&
++    occurrenceDate >= schedule.next_date &&
++    isRecurringSchedule(schedule)
++  ) {
++    try {
++      await setNextDate({ id: schedule.id, after: occurrenceDate });
++    } catch {
++      // This might error if the rule is corrupted and it can't find the rule
++    }
++  }
+ }
+ 
+ async function getSchedule(id: string): Promise<ScheduleEntity | null> {
