@@ -266,6 +266,18 @@ pooled **and** split by source, and the mined rows are further split by
 `ai_label` (human vs "[AI]" commits); see §6 and §8. Since tasks are mined
 and authored after A⁺ is frozen, rule 3.1 holds.
 
+**Amendment 2026-10-06 14:10 BST (margin rule; Javier's decision, recorded
+after the Codex pilot and BEFORE the Claude pilot).** The pilot margin rule is
+measured in wall time, not turns: a task passes for an agent if it is correct
+in ≥2/3 pilot runs, its median wall time is ≤ 12.5 min (50 % of the 25 min
+budget), and no run hits either cap (25 min wall, 60 turns). The former
+"median turns ≤ 30" clause is dropped because turns are not comparable across
+agents: the harness counts every Codex command item as a turn, while Claude
+Code reports model turns. Disclosure: under the old clause 4 tasks would have
+failed for Codex (median 35, 42, 35, 36 counted turns; max 46, all ≤ 6 min wall),
+leaving 9 instead of 13 Codex-passing tasks. Also recorded from the Codex pilot
+(60 runs on A): 0 violations of any kind; the probe recorded only base writers.
+
 **Tie-break when more than 15 tasks pass the pilot (decision 2026-10-06,
 recorded before any pilot run; `runs/` holds only the `dummy01` smoke runs).**
 Only tasks that pass the pilot rule (plan Task 12 Step 3) for **both** agents
