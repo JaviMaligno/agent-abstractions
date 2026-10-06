@@ -236,7 +236,7 @@ def _cmd_tasks_materialise(args: argparse.Namespace) -> int:
             res = materialise(c)
             reason = res.reason if isinstance(res, DropReason) else None
         entry = ledger.setdefault(task_id(c), {})
-        entry.update({"sha": c.sha, "date": c.date, "subject": c.subject,
+        entry.update({"sha": c.sha, "date": c.date, "subject": c.subject, "ai_label": c.ai_label,
                       "status": "ok" if reason is None else "dropped", "reason": reason})
         print(f"{task_id(c)}\t{reason or 'ok'}")
     config.TASKS.mkdir(parents=True, exist_ok=True)
@@ -327,7 +327,17 @@ def _cmd_memo_run(args: argparse.Namespace) -> int:
         return 2
     from aa.memo_probe import missing_entries
     tasks = load_tasks(selected_only=False)
+    if args.task:
+        tasks = [t for t in tasks if t.id in set(args.task)]
     only = missing_entries(tasks) if args.missing_only else None
+    if args.agents:
+        agents = set(args.agents.split(","))
+        unknown = agents - set(config.AGENTS)
+        if unknown:
+            print(f"unknown agent(s): {sorted(unknown)}", file=sys.stderr)
+            return 2
+        pairs = {(t.id, a) for t in tasks for a in agents}
+        only = pairs if only is None else only & pairs
     if only is not None:
         print(f"re-probing {len(only)} missing entr{'y' if len(only) == 1 else 'ies'}: "
               f"{sorted(only)} (~1 min/call)")
@@ -501,6 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "run":
             m.add_argument("--missing-only", action="store_true",
                            help="only re-probe (task, agent) pairs without a similarity")
+            m.add_argument("--agents", default="",
+                           help="comma-separated agents to probe (default: all); the other "
+                                "agents' entries are left as they are")
+            m.add_argument("--task", nargs="*", default=[], help="only these task ids")
         m.set_defaults(func=fn)
 
     ip = sub.add_parser("image", help="docker images").add_subparsers(dest="cmd", required=True)

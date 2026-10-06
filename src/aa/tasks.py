@@ -105,7 +105,7 @@ class Candidate:
     subject: str
     files: list[str]  # every file the commit touches (not only loot-core/src)
     test_files: list[str]  # loot-core test files touched by the commit
-    ai_label: bool
+    ai_label: bool  # "[AI]" in subject/body: recorded attribute, not a filter
     protected_hits: int = 0  # changed functions with a protected call (see units_hit)
 
 
@@ -151,9 +151,12 @@ def touches_deps(path: str) -> bool:
 
 
 def filter_reason(c: Candidate) -> str | None:
-    """First filter that drops ``c`` (spec 4, applied in this order), or None."""
-    if c.ai_label:
-        return "ai_label"
+    """First filter that drops ``c`` (spec 4, applied in this order), or None.
+
+    ``ai_label`` is not a filter (Javier's decision, 2026-10-06): "[AI]"-labelled
+    commits are mined like any other; the label is a recorded task attribute and
+    results are reported split by it.
+    """
     if any(touches_deps(f) for f in c.files):
         return "touches_deps"
     if not c.test_files:
@@ -541,6 +544,109 @@ def preview(since: str = SINCE, base: Path | None = None) -> Counter:
 
 # --- materialisation --------------------------------------------------------------
 
+# --- PR-number leaks (review 4, finding 2) -----------------------------------------
+# Release notes at base list each merged PR as "- [#8114](...) <summary>": an agent
+# grepping for the task's PR number would find the change's description (and the
+# PR link). Every condition's start tree drops those lines.
+_PR_SUBJECT_RE = re.compile(r"\(#(\d+)\)\s*$")
+_PR_ANY_RE = re.compile(r"(?<![\w&])#(\d{3,})\b")
+# Prose / data files where a mention is stripped line-wise (release notes, blog,
+# changelogs, news feed). A mention in code is only reported (stripping a code
+# line could break the build).
+STRIPPABLE_RE = re.compile(r"\.(?:md|mdx|markdown|txt|rst|json)$"
+                           r"|(?:^|/)(?:CHANGELOG|CHANGES|HISTORY|RELEASES?|NEWS)[^/]*$", re.I)
+
+
+def pr_number(subject: str) -> str | None:
+    """The PR number of a squash-merge subject ("... (#8114)"), else the first #NNN."""
+    m = _PR_SUBJECT_RE.search(subject) or _PR_ANY_RE.search(subject)
+    return m.group(1) if m else None
+
+
+_UNESCAPED_QUOTE = re.compile(r'(?<!\\)"')
+
+
+def _pr_token(pr: str) -> re.Pattern:
+    return re.compile(rf"#{pr}(?!\d)")
+
+
+def strip_pr_text(text: str, pr: str, json_file: bool = False) -> str | None:
+    """``text`` without the lines that mention ``#<pr>`` (None if nothing to strip or,
+    for JSON, if the result would not parse). Inside a line with escaped newlines
+    (a JSON string holding markdown, e.g. the news feed) only the escaped "lines"
+    that mention it are dropped, so the JSON stays valid."""
+    tok = _pr_token(pr)
+    if not tok.search(text):
+        return None
+    out = []
+    for line in text.splitlines(keepends=True):
+        if not tok.search(line):
+            out.append(line)
+        elif "\\n" in line:
+            segs = line.split("\\n")
+            keep: list[str] = []
+            head = ""
+            for i, seg in enumerate(segs):
+                if not tok.search(seg):
+                    keep.append(head + seg)
+                    head = ""
+                    continue
+                # The first / last escaped line also holds the string's opening /
+                # closing quote (and what precedes / follows it on the physical
+                # line): keep that, glued to its neighbour without a newline.
+                quotes = [m.start() for m in _UNESCAPED_QUOTE.finditer(seg)]
+                if i == len(segs) - 1 and quotes:
+                    tail = seg[quotes[0]:]
+                    if keep:
+                        keep[-1] += tail
+                    else:
+                        keep.append(head + tail)
+                elif i == 0 and quotes:
+                    head = seg[:quotes[-1] + 1]
+            out.append("\\n".join(keep))
+        # else: the whole line goes
+    new = "".join(out)
+    if json_file:
+        try:
+            json.loads(new)
+        except ValueError:
+            return None
+    return new
+
+
+def strip_pr_mentions(work: Path, pr: str | None, notes: list[str] = ()) -> dict[str, list[str]]:
+    """Strip every mention of PR ``#<pr>`` from the tree at ``work`` (a git work tree)
+    and stage the edits: lines of release notes / docs / changelogs / JSON data
+    (``strip_pr_text``), the PR's own ``upcoming-release-notes/<pr>.md`` and the
+    release-note files the commit itself added (``notes``: Actual names many of
+    them by topic, e.g. ``fix-schedule-auto-post-same-day.md``, and the revert
+    skips them, so an unreleased one would describe the change in the start tree).
+    Returns {"stripped": files edited or removed, "left": files still mentioning it
+    (code, tests, or a JSON edit that would not parse)}."""
+    stripped, left = [], []
+    for note in {*notes, *([f"upcoming-release-notes/{pr}.md"] if pr else [])}:
+        if (work / note).is_file():
+            _git(work, "rm", "-q", "--", note)
+            stripped.append(note)
+    if not pr:
+        return {"stripped": sorted(stripped), "left": []}
+    r = _git(work, "grep", "-l", "-I", "-P", rf"#{pr}(?!\d)", check=False)
+    for f in r.stdout.split():
+        if not STRIPPABLE_RE.search(f) or is_test_file(f) or "__snapshots__/" in f:
+            left.append(f)
+            continue
+        fp = work / f
+        new = strip_pr_text(fp.read_text(encoding="utf-8", errors="surrogateescape"), pr,
+                            json_file=f.endswith(".json"))
+        if new is None:
+            left.append(f)
+            continue
+        fp.write_text(new, encoding="utf-8", errors="surrogateescape")
+        _git(work, "add", "--", f)
+        stripped.append(f)
+    return {"stripped": sorted(stripped), "left": sorted(left)}
+
+
 def task_id(c: Candidate) -> str:
     return c.sha[:10]
 
@@ -556,10 +662,12 @@ def _read_worktree(work: Path, paths: list[str]) -> dict[str, str | None]:
 def _revert_on(variant: Path, base: Path, patches: list[Path], cond: str, *,
                test_files: list[str] = (),
                test_overrides: dict[str, str | None] | None = None,
+               pr: str | None = None, notes: list[str] = (), strip_log: dict | None = None,
                ) -> tuple[str, dict[str, str | None]] | DropReason:
     """Apply reverse patches 3-way on a throwaway clone of ``variant``; then, if
     ``test_overrides`` is given, set each listed test file to its content (None:
-    delete it) instead of reverting it.
+    delete it) instead of reverting it; then, if ``pr`` is given, strip the
+    mentions of the PR number (``strip_pr_mentions``; result into ``strip_log``).
 
     Returns (``git diff`` of the reverted tree vs the variant, contents of
     ``test_files`` in the reverted tree), or a DropReason. The base clone's object
@@ -594,6 +702,10 @@ def _revert_on(variant: Path, base: Path, patches: list[Path], cond: str, *,
         changed = _git(work, "diff", "--cached", "--name-only", "HEAD").stdout.split()
         if not [f for f in changed if not is_test_file(f)]:
             return DropReason(f"empty_revert:{cond}")
+        if pr or notes:
+            log = strip_pr_mentions(work, pr, notes)
+            if strip_log is not None:
+                strip_log.update(log)
         return (_git(work, "diff", "--cached", "--binary", "HEAD").stdout,
                 _read_worktree(work, list(test_files)))
 
@@ -639,6 +751,10 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         return DropReason("no_tests_at_base")
     test_paths = [f for f in c.files if is_test_file(f)]
     source_paths = code_files(c.files)
+    pr = pr_number(c.subject)
+    notes = [f for f in c.files if f.startswith("upcoming-release-notes/")
+             and f != "upcoming-release-notes/README.md"]
+    strip_logs: dict[str, dict] = {}
 
     def reverse(paths: list[str]) -> str:
         if not paths:
@@ -662,7 +778,9 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         # (A+ rewrote Actual's tests, so reverting them 3-way on AP/APL would conflict
         # for no reason). Source files revert 3-way on each condition: a conflict
         # there is a real one.
-        res = _revert_on(tree("A"), base, [src_pf, test_pf], "A", test_files=test_paths)
+        strip_logs["A"] = {}
+        res = _revert_on(tree("A"), base, [src_pf, test_pf], "A", test_files=test_paths,
+                         pr=pr, notes=notes, strip_log=strip_logs["A"])
         if isinstance(res, DropReason):
             return res
         a_patch, a_tests = res
@@ -675,8 +793,10 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
         for cond in conds:
             if cond == "A":
                 continue
+            strip_logs[cond] = {}
             res = _revert_on(tree(cond), base, [src_pf], cond,
-                             test_overrides=derive_start_tests(a_tests, cond, names))
+                             test_overrides=derive_start_tests(a_tests, cond, names),
+                             pr=pr, notes=notes, strip_log=strip_logs[cond])
             if isinstance(res, DropReason):
                 return res
             patches[cond] = res[0]
@@ -694,6 +814,12 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
                                        capture_output=True).stdout)
     meta = {
         "id": task_id(c), "sha": c.sha, "date": c.date, "subject": c.subject,
+        "ai_label": c.ai_label,
+        "pr": pr,
+        # Mentions of the PR number stripped from every condition's start tree
+        # (release notes, docs, news feed), and any left (code/tests: report only).
+        "pr_mentions_stripped": strip_logs.get("A", {}).get("stripped", []),
+        "pr_mentions_left": sorted({f for lg in strip_logs.values() for f in lg.get("left", [])}),
         "hidden_tests": hidden,
         "touched_files": code_files(c.files),
         "statement_path": "statement.md",
@@ -725,6 +851,7 @@ _PATH_HINT = re.compile(r"\.|\b(?:src|server|packages|shared|client|platform|bud
 def statement_leaks(text: str) -> list[str]:
     """Leak-check findings for one statement (empty = clean)."""
     found = [f"forbidden: {m.group(0)!r}" for m in FORBIDDEN.finditer(text)]
+    found += [f"PR number: {m.group(0)!r}" for m in _PR_ANY_RE.finditer(text)]
     for m in FILE_PATH_RE.finditer(text):
         tok = m.group(0)
         if "/" in tok and not _PATH_HINT.search(tok):

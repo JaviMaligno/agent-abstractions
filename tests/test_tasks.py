@@ -18,8 +18,9 @@ def c(**kw):
 
 # --- Step 1: filter_reason (plan tests) -------------------------------------
 
-def test_ai_label_dropped():
-    assert filter_reason(c(ai_label=True)) == "ai_label"
+def test_ai_label_is_an_attribute_not_a_filter():
+    # Javier's decision 2026-10-06: "[AI]" commits are mined; the label is recorded.
+    assert filter_reason(c(ai_label=True)) is None
 
 
 def test_deps_dropped():
@@ -47,8 +48,8 @@ def test_deps_variants():
     assert filter_reason(c(files=["packages/loot-core/src/server/migrate/migrations-helper.ts"])) is None
 
 
-def test_filter_order_ai_label_wins():
-    assert filter_reason(c(ai_label=True, files=["package.json"], test_files=[], protected_hits=0)) == "ai_label"
+def test_filter_order():
+    assert filter_reason(c(ai_label=True, files=["package.json"], test_files=[], protected_hits=0)) == "touches_deps"
     assert filter_reason(c(files=["yarn.lock"], test_files=[], protected_hits=0)) == "touches_deps"
 
 
@@ -367,7 +368,7 @@ def test_preview_counts_reasons_without_tag(history, tmp_path, monkeypatch):
     monkeypatch.setattr(tasks, "TASKS", out)
     counts = tasks.preview(base=repo)
     # fix26 only edits a top-level statement without a protected call -> no_protected_sites
-    assert counts == {"ai_label": 1, "touches_deps": 1, "no_protected_sites": 1, "ok": 1}
+    assert counts == {"touches_deps": 1, "no_protected_sites": 1, "ok": 2}
     assert not out.exists()
 
 
@@ -778,3 +779,64 @@ def test_check_statements_skips_dropped(tmp_path):
     (d / "task.json").write_text(json.dumps({"id": "t1", "statement_path": "statement.md",
                                              "dropped": "not_discriminating"}))
     assert tasks.check_statements(tmp_path) == {}
+
+
+# --- PR-number leak stripping (review 4, finding 2) -------------------------------
+
+def test_pr_number():
+    assert tasks.pr_number("Budget averages now exclude incomplete months (#8114)") == "8114"
+    assert tasks.pr_number("[AI] Fix #7001 rounding") == "7001"
+    assert tasks.pr_number("fix: thing") is None
+
+
+def test_strip_pr_text_markdown():
+    md = "# Notes\n- [#8114](u) Budget averages — thanks\n- [#81145](u) other\n- [#7](u) x\n"
+    assert tasks.strip_pr_text(md, "8114") == "# Notes\n- [#81145](u) other\n- [#7](u) x\n"
+    assert tasks.strip_pr_text(md, "9999") is None
+
+
+@pytest.mark.parametrize("where", ["middle", "first", "last"])
+def test_strip_pr_text_json_keeps_valid_json(where):
+    bullets = {"middle": ["- [#1](u) a", '- [#8392](u) Pluggy "x"', "- [#2](u) b"],
+               "first": ["- [#8392](u) Pluggy", "- [#2](u) b"],
+               "last": ["- [#1](u) a", "- [#8392](u) Pluggy"]}[where]
+    details = "\n".join(bullets)
+    text = '{\n  "entries": [\n    {\n      "details": ' + json.dumps(details) + ',\n      "x": 1\n    }\n  ]\n}\n'
+    new = tasks.strip_pr_text(text, "8392", json_file=True)
+    assert new is not None and "#8392" not in new
+    d = json.loads(new)["entries"][0]
+    assert d["x"] == 1 and d["details"] == "\n".join(b for b in bullets if "#8392" not in b)
+
+
+def test_materialise_strips_pr_mentions_in_every_condition(mat_env, tmp_path):
+    repo, _, variants, _ = mat_env
+    sha = _commit(repo, "[AI] fix: rollover (#4321)", "2026-05-01", {
+        "upcoming-release-notes/fix-rollover.md": "---\ncategory: Bugfix\n---\nFix rollover\n",
+        f"{SRC}/f.ts": "await db.update('zero_budgets', {});\n",
+        f"{SRC}/f.test.ts": "test('f', () => {});\n",
+    })
+    _commit(repo, "release", "2026-05-02", {
+        "packages/docs/docs/releases.md": "## 1.0\n- [#4321](u) Fix rollover\n- [#4322](u) y\n",
+        "packages/docs/blog/2026-05-02-release-1-0.md": "- [#4321](u) Fix rollover\n",
+        "upcoming-release-notes/4321.md": "---\ncategory: Bugfix\n---\nFix rollover\n",
+        f"{SRC}/g.ts": "// see #4321\nexport const g = 1;\n",
+    })
+    from aa.substrate import fresh_repo
+    fresh_repo(repo, variants / "A")
+    fresh_repo(repo, variants / "AP")
+    cand = next(x for x in tasks.list_candidates(repo) if x.sha == sha)
+    assert cand.ai_label and filter_reason(cand) is None
+    res = tasks.materialise(cand, base=repo, variants=variants, out=tmp_path / "tasks",
+                            conds=("A", "AP"))
+    assert isinstance(res, Path), res
+    meta = json.loads((res / "task.json").read_text())
+    assert meta["ai_label"] is True and meta["pr"] == "4321"
+    assert meta["pr_mentions_stripped"] == [
+        "packages/docs/blog/2026-05-02-release-1-0.md", "packages/docs/docs/releases.md",
+        "upcoming-release-notes/4321.md", "upcoming-release-notes/fix-rollover.md"]
+    assert meta["pr_mentions_left"] == [f"{SRC}/g.ts"]
+    for cond in ("A", "AP"):
+        patch = (res / f"revert.{cond}.patch").read_text()
+        assert "-- [#4321](u) Fix rollover" in patch
+        assert "deleted file mode" in patch and "upcoming-release-notes/4321.md" in patch
+        assert "#4322" not in patch.replace("- [#4322](u) y", "")  # context only
