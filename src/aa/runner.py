@@ -160,7 +160,7 @@ def container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S) -> str
     return "\n".join([
         "set -u",
         f"cd /work/actual || exit {SETUP_EXIT}",
-        f"git apply --whitespace=nowarn - || {{ echo 'aa: revert patch does not apply' >&2; exit {SETUP_EXIT}; }}",
+        f"git apply --allow-empty --whitespace=nowarn - || {{ echo 'aa: revert patch does not apply' >&2; exit {SETUP_EXIT}; }}",
         "rm -rf .git && git init -q -b main && git add -A && git commit -qm start "
         f"|| {{ echo 'aa: start commit failed' >&2; exit {SETUP_EXIT}; }}",
         "touch /out/setup_ok",

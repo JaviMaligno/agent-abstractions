@@ -451,7 +451,8 @@ def render_run(run_dir: Path, tasks_dir: Path | None = None) -> str:
     else:
         agent_diff, hit = render_diff(patch, violations)
 
-    ref = _read_text(Path(tasks_dir) / ident.get("task", "?") / "reference.patch")
+    from aa.issue_tasks import reference_patch_path  # per-family reference on issue tasks
+    ref = _read_text(reference_patch_path(Path(tasks_dir) / ident.get("task", "?"), ident.get("cond")))
     reference_diff = render_diff(ref)[0] if ref is not None else '<p class="empty">No reference diff for this task.</p>'
 
     title = " / ".join(ident.get(k, "?") for k in ("agent", "cond", "task", "pass"))

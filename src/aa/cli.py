@@ -163,6 +163,50 @@ def _cmd_checker_canary(args: argparse.Namespace) -> int:
     return rc
 
 
+# --- issue tasks (aa.issue_tasks) ---------------------------------------------------
+
+def _cmd_issues_init(args: argparse.Namespace) -> int:
+    from aa.issue_tasks import init_issue_task
+    d = init_issue_task(args.issue, args.title, args.date, args.hidden)
+    print(d)
+    return 0
+
+
+def _cmd_issues_check(args: argparse.Namespace) -> int:
+    """Sanity check of issue tasks on all four conditions: untouched + hidden must
+    fail, + the family's reference must pass with lint and typecheck green."""
+    from aa.issue_tasks import check_issue_task, issue_task_dirs
+    from aa.runner import image_digest, image_tag
+    conds = tuple(args.conds.split(","))
+    missing = [image_tag(c) for c in conds if image_digest(image_tag(c)) is None]
+    if missing:
+        print(f"docker image(s) missing: {', '.join(missing)}; "
+              "run `aa image build <cond>` first", file=sys.stderr)
+        return 2
+    dirs = issue_task_dirs(config.TASKS)
+    if args.task:
+        dirs = [d for d in dirs if d.name in set(args.task)]
+    rc = 0
+    for d in dirs:
+        if not args.force and (d / "sanity.json").exists():
+            prev = json.loads((d / "sanity.json").read_text())
+            print(f"{d.name}\t{'ok' if prev.get('ok') else ','.join(prev.get('reasons') or [])}"
+                  "\t(cached; --force to rerun)")
+            continue
+        try:
+            doc = check_issue_task(d, conds=conds, workers=args.workers, tasks_root=config.TASKS)
+        except Exception as e:  # one broken task must not stop the batch
+            print(f"{d.name}\tERROR {type(e).__name__}: {e}", file=sys.stderr)
+            rc = 1
+            continue
+        line = "ok" if doc["ok"] else ",".join(doc["reasons"])
+        if doc["warnings"]:
+            line += "\twarnings: " + ",".join(doc["warnings"])
+        print(f"{d.name}\t{line}", flush=True)
+        rc = rc or (0 if doc["ok"] else 1)
+    return rc
+
+
 # --- tasks (Task 6) ---------------------------------------------------------------
 
 def _cmd_tasks_preview(args: argparse.Namespace) -> int:
@@ -210,7 +254,10 @@ def _cmd_tasks_check(args: argparse.Namespace) -> int:
         print(f"docker image(s) missing: {', '.join(missing)}; "
               "run `aa image build <cond>` first", file=sys.stderr)
         return 2
-    dirs = sorted(tj.parent for tj in config.TASKS.glob("*/task.json"))
+    from aa.issue_tasks import issue_task_dirs
+    issue_dirs = set(issue_task_dirs(config.TASKS))  # checked by `aa issues check`
+    dirs = sorted(tj.parent for tj in config.TASKS.glob("*/task.json")
+                  if tj.parent not in issue_dirs)
     if args.task:
         dirs = [d for d in dirs if d.name in set(args.task)]
     rc = 0
@@ -429,6 +476,23 @@ def build_parser() -> argparse.ArgumentParser:
     ts = tp.add_parser("select-preview", help="survivors + ledger drop reasons (read-only)")
     ts.add_argument("-v", "--verbose", action="store_true", help="list every non-survivor")
     ts.set_defaults(func=_cmd_tasks_select_preview)
+
+    isp = sub.add_parser("issues", help="tasks authored from open GitHub issues"
+                         ).add_subparsers(dest="cmd", required=True)
+    ii = isp.add_parser("init", help="scaffold tasks/issue-<n>/ (task.json, empty reverts)")
+    ii.add_argument("--issue", type=int, required=True)
+    ii.add_argument("--title", required=True)
+    ii.add_argument("--date", required=True, help="issue creation date, YYYY-MM-DD")
+    ii.add_argument("--hidden", nargs="+", required=True,
+                    help="new hidden test paths under packages/loot-core")
+    ii.set_defaults(func=_cmd_issues_init)
+    ic = isp.add_parser("check", help="sanity-check issue tasks in the condition images; "
+                                      "writes sanity.json and the ledger")
+    ic.add_argument("--task", nargs="*", default=[])
+    ic.add_argument("--conds", default=",".join(config.CONDITIONS))
+    ic.add_argument("--workers", type=int, default=1, help="containers in parallel")
+    ic.add_argument("--force", action="store_true", help="rerun tasks that have sanity.json")
+    ic.set_defaults(func=_cmd_issues_check)
 
     mp = sub.add_parser("memo-probe", help="memorisation probe").add_subparsers(dest="cmd", required=True)
     for name, fn in (("estimate", _cmd_memo_estimate), ("run", _cmd_memo_run)):

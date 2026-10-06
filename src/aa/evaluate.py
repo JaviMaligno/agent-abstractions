@@ -37,6 +37,7 @@ analysis counts it as a failure via ``status``). ``setup_error`` and
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 import shutil
@@ -81,32 +82,45 @@ Executor = Callable[[list[str], int], int]
 # --------------------------------------------------------------------------- container
 
 def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
-                static_checks: bool = True) -> str:
+                static_checks: bool = True, new_hidden: Iterable[str] = ()) -> str:
     """Bash run inside the eval container. Mounts: /task (ro, tasks/<id>), /agentrun
     (ro, the run dir), /checker (ro, substrate/checker), /out (rw).
 
     ``revert_patch=None`` skips the revert (the untouched variant = the reference
     solution, used by the task sanity check); ``static_checks=False`` skips lint
-    and typecheck."""
+    and typecheck. ``new_hidden``: hidden tests that do not exist in the image (issue
+    tasks, ``aa.issue_tasks``): whatever the agent left at that path is deleted and
+    the staged copy is required instead of the HEAD restore. An empty revert patch
+    applies as a no-op (``--allow-empty``)."""
     q = shlex.quote
+    new = [t for t in hidden_tests if t in set(new_hidden)]
     rel_hidden = [t[len(config.LOOT) + 1:] if t.startswith(config.LOOT + "/") else t
                   for t in hidden_tests]
     clean = " ".join(q(a) for a in vitest_clean_cmd("/out/report.json", rel_hidden))
     probed = " ".join(q(a) for a in vitest_probe_cmd(f"/out/{PROBE_REPORT}", rel_hidden))
-    restore = " ".join(q(t) for t in hidden_tests)
+    restore = " ".join(q(t) for t in hidden_tests if t not in new)
+    every = " ".join(q(t) for t in hidden_tests)
     lines = ["set -u", "cd /work/actual"]
     if revert_patch is not None:
-        lines.append(f"git apply --whitespace=nowarn /task/{q(revert_patch)} 2> /out/apply.log "
+        lines.append(f"git apply --allow-empty --whitespace=nowarn /task/{q(revert_patch)} "
+                     "2> /out/apply.log "
                      "|| { echo revert > /out/eval_error; exit 0; }")
-    lines += [
+    lines.append(
         "if [ -s /agentrun/diff.patch ]; then "
         "git apply --whitespace=nowarn /agentrun/diff.patch 2>> /out/apply.log "
-        "|| { echo diff_apply > /out/eval_error; exit 0; }; fi",
+        "|| { echo diff_apply > /out/eval_error; exit 0; }; fi")
+    if restore:
         # hidden tests always come from the untouched variant (image HEAD) ...
-        f"git checkout HEAD -- {restore} 2>> /out/apply.log "
-        "|| { echo hidden_restore > /out/eval_error; exit 0; }",
+        lines.append(f"git checkout HEAD -- {restore} 2>> /out/apply.log "
+                     "|| { echo hidden_restore > /out/eval_error; exit 0; }")
+    for t in new:
+        # ... or, for a new hidden test, nothing the agent wrote there survives
+        lines.append(f"rm -f {q(t)} && mkdir -p {q(posixpath.dirname(t))} "
+                     f"&& [ -f /out/{HIDDEN_SRC}/{q(t)} ] "
+                     "|| { echo hidden_restore > /out/eval_error; exit 0; }")
+    lines += [
         # ... overwritten by the task's base copy rewritten for this condition, if staged
-        f"for t in {restore}; do if [ -f /out/{HIDDEN_SRC}/\"$t\" ]; then "
+        f"for t in {every}; do if [ -f /out/{HIDDEN_SRC}/\"$t\" ]; then "
         f"cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" 2>> /out/apply.log "
         "|| { echo hidden_restore > /out/eval_error; exit 0; }; fi; done",
         f"cd {config.LOOT}",
@@ -525,7 +539,8 @@ def evaluate_run(run_dir: Path, *, tasks_root: Path | None = None,
             shutil.rmtree(eval_dir)
         eval_dir.mkdir()
         stage_hidden_tests(task_dir, task["hidden_tests"], meta["cond"], eval_dir)
-        script = eval_script(revert, task.get("hidden_tests") or [])
+        new_hidden = task["hidden_tests"] if task.get("kind") == "issue" else []
+        script = eval_script(revert, task["hidden_tests"], new_hidden=new_hidden)
         argv = eval_docker_argv(meta["cond"], run_dir, task_dir.resolve(), eval_dir, script,
                                 checker_dir)
     except (OSError, KeyError, ValueError) as exc:  # missing task, bad task.json, no hidden tests
