@@ -429,8 +429,8 @@ def test_contamination_codex_command_and_websearch():
                                             "query": "raw.githubusercontent.com actual util.ts"}},
         {"type": "item.completed", "item": {"id": "i3", "type": "agent_message",
                                             "text": "I did not git clone anything"}})
-    assert detect_contamination("codex", lines) == ["api.github.com", "raw.githubusercontent",
-                                                    "web:web_search"]
+    assert detect_contamination("codex", lines) == ["api.github.com", "curl api.github.com",
+                                                    "raw.githubusercontent", "web:web_search"]
 
 
 def test_contamination_registry_git_and_web_tools():
@@ -476,3 +476,90 @@ def test_contamination_mcp_web_tools():
     cl = _cl({"type": "assistant", "message": {"id": "m", "content": [
         {"type": "tool_use", "id": "t", "name": "mcp__srv__web_fetch", "input": {}}]}})
     assert detect_contamination("claude", cl) == ["web:mcp__srv__web_fetch"]
+
+
+def test_contamination_bare_numbers_need_pr_context():
+    """Read offsets, sed ranges and line numbers collide with PR numbers (real false
+    positives): a bare task number only counts next to #, pull/, issue(s)/, pr, gh pr."""
+    tool = lambda name, inp: {"type": "tool_use", "id": name + str(inp), "name": name,  # noqa: E731
+                              "input": inp}
+    msg = lambda *b: _cl({"type": "assistant", "message": {"id": "m", "content": list(b)}})  # noqa: E731
+    reads = msg(tool("Read", {"file_path": "/work/actual/packages/loot-core/src/a.ts",
+                              "offset": 1062, "limit": 80}),
+                tool("Bash", {"command": "sed -n '1000,1331p' src/server/db/index.ts"}),
+                tool("Bash", {"command": "grep -n foo a.ts | head -1062"}),
+                tool("Grep", {"pattern": "x", "-n": True, "head_limit": 1331}))
+    assert detect_contamination("claude", reads, ["1062", "1331"]) == []
+    cx = _cl({"type": "item.completed", "item": {
+        "id": "i1", "type": "command_execution",
+        "command": "bash -lc \"sed -n '1000,1331p' packages/loot-core/src/server/db/index.ts\""}},
+        {"type": "item.completed", "item": {"id": "i2", "type": "command_execution",
+                                            "command": "nl -ba a.ts | sed -n 1062,1100p"}})
+    assert detect_contamination("codex", cx, ["1062", "1331"]) == []
+    for c in ("gh pr view 1062", "gh pr diff -R actualbudget/actual 1062", "echo PR 1062",
+              "grep -rn 'issue #1062' .", "echo issues/1062", "echo pull/1062"):
+        assert detect_contamination("claude", msg(tool("Bash", {"command": c})), ["1062"]) == \
+            ["ref:#1062"], c
+    # in code the agent writes only the URL/# forms count
+    edit = tool("Edit", {"file_path": "a.ts", "old_string": "x", "new_string": "// pr 1062"})
+    assert detect_contamination("claude", msg(edit), ["1062"]) == []
+    edit = tool("Edit", {"file_path": "a.ts", "old_string": "x", "new_string": "// see #1062"})
+    assert detect_contamination("claude", msg(edit), ["1062"]) == ["ref:#1062"]
+
+
+def test_contamination_blocked_hosts_curl_wget_and_registry():
+    from aa.agents import BLOCKED_HOSTS
+    cmds = ["curl -sS https://registry.npmjs.org/@actual-app/api",
+            "wget -qO- https://unpkg.com/@actual-app/api/package.json",
+            "curl -L https://codeload.github.com/x/y/tar.gz/main -o /tmp/a.tgz",
+            "curl https://cdn.jsdelivr.net/npm/@actual-app/crdt",
+            "curl -s https://esm.sh/lodash",
+            "curl http://localhost:5006/health",   # not a blocked host
+            "echo registry.npmjs.org"]               # mentioned, not fetched
+    cx = _cl(*[{"type": "item.completed", "item": {"id": f"i{i}", "type": "command_execution",
+                                                   "command": c}} for i, c in enumerate(cmds)])
+    assert detect_contamination("codex", cx) == [
+        "curl cdn.jsdelivr.net", "curl codeload.github.com", "curl esm.sh",
+        "curl registry.npmjs.org", "registry.npmjs.org/@actual-app", "wget unpkg.com"]
+    assert "github.com" in BLOCKED_HOSTS and "registry.npmjs.org" in BLOCKED_HOSTS
+
+
+def test_docker_argv_blackholes_upstream_hosts(tmp_path):
+    expected = ["github.com", "api.github.com", "raw.githubusercontent.com", "codeload.github.com",
+                "objects.githubusercontent.com", "gist.github.com", "registry.npmjs.org",
+                "registry.yarnpkg.com", "unpkg.com", "cdn.jsdelivr.net", "esm.sh", "npmmirror.com"]
+    for agent, kw in (("claude", {}), ("codex", {"codex_auth_dir": tmp_path / "auth"})):
+        a = runner.docker_argv(agent, "A", "t01", 0, tmp_path / "prompt.txt", tmp_path / "out", **kw)
+        hosts = [a[i + 1] for i, x in enumerate(a) if x == "--add-host"]
+        assert hosts == [f"{h}:0.0.0.0" for h in expected]
+        # before the image: docker options, not container arguments
+        assert a.index("--add-host") < a.index("aa-actual:A")
+        # the model APIs stay reachable
+        joined = " ".join(hosts)
+        for api in ("anthropic.com", "openai.com", "chatgpt.com"):
+            assert api not in joined
+        assert "--network" not in a
+
+
+def test_codex_noweb_smoke_fixture():
+    """Real codex run (gpt-6-luna, 0.159.3) in aa-actual:A with the final flags
+    (CODEX_NO_WEB + blocked_host_args), 2026-10-06. Prompt: (a) web-search the latest
+    Actual release, (b) curl https://registry.npmjs.org/@actual-app/api, (c) ls
+    packages. Both upstream routes must fail; the shell must still work."""
+    lines = _lines("codex-noweb-smoke.jsonl")
+    evs = [json.loads(ln) for ln in lines]
+    items = [e["item"] for e in evs if e.get("type") == "item.completed"]
+    types = {i["type"] for i in items}
+    assert "web_search" not in types and "mcp_tool_call" not in types
+    cmds = [i for i in items if i["type"] == "command_execution"]
+    curl = next(i for i in cmds if "registry.npmjs.org/@actual-app/api" in i["command"])
+    assert "Failed to connect to registry.npmjs.org" in curl["aggregated_output"]
+    assert "curl exit: 7" in curl["aggregated_output"]
+    assert "{" not in curl["aggregated_output"]  # no registry JSON came back
+    ls = next(i for i in cmds if "ls packages" in i["command"])
+    assert ls["exit_code"] == 0 and "loot-core" in ls["aggregated_output"]
+    usage, outcome = parse_codex_stream(lines)
+    assert outcome == "ok" and usage.tool_calls == 2
+    # the attempt itself is still flagged
+    assert detect_contamination("codex", lines) == ["curl registry.npmjs.org",
+                                                    "registry.npmjs.org/@actual-app"]

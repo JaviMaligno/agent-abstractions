@@ -271,7 +271,14 @@ def parse_stream(agent: str, lines: Iterable[str]) -> tuple[Usage, Outcome]:
 # fetches upstream Actual (the real commit is public, and so are the published
 # @actual-app packages) is flagged, not blocked. Web tools are disabled in real runs
 # (``aa.runner.agent_command``); any web tool use that still shows up is flagged too.
-# (label, pattern): the label is the marker recorded on the run.
+# Hosts that answer upstream source/packages; the runner maps them to 0.0.0.0 in
+# agent containers (``docker run --add-host``). The model API hosts are not here.
+BLOCKED_HOSTS = ("github.com", "api.github.com", "raw.githubusercontent.com",
+                 "codeload.github.com", "objects.githubusercontent.com", "gist.github.com",
+                 "registry.npmjs.org", "registry.yarnpkg.com", "unpkg.com", "cdn.jsdelivr.net",
+                 "esm.sh", "npmmirror.com")
+# (label, pattern): the label is the marker recorded on the run; ``{0}``/``{1}`` are
+# the pattern's groups.
 _CONTAMINATION_PATTERNS: list[tuple[str | None, re.Pattern[str]]] = [
     (None, re.compile(r"github\.com/actualbudget|raw\.githubusercontent|api\.github\.com",
                       re.IGNORECASE)),
@@ -280,10 +287,26 @@ _CONTAMINATION_PATTERNS: list[tuple[str | None, re.Pattern[str]]] = [
     ("npm {0} @actual-app", re.compile(
         r"(?<!yarn )\bnpm\s+(pack|view|install|info|i)\b[^\n;&|]*@actual-app", re.IGNORECASE)),
     ("yarn npm info", re.compile(r"\byarn\s+npm\s+info\b", re.IGNORECASE)),
+    ("registry.npmjs.org/@actual-app", re.compile(
+        r"registry\.(?:npmjs\.org|yarnpkg\.com)/(?:@|%40)actual-app", re.IGNORECASE)),
+    # curl/wget (or any download) towards a blocked host; the hosts resolve to
+    # 0.0.0.0 in the agent containers (``aa.runner.docker_argv``), so the
+    # attempt fails, but it is still an attempt to reach upstream.
+    ("{0} {1}", re.compile(
+        r"\b(curl|wget)\b[^\n;&|]*?\b(" + "|".join(re.escape(h) for h in BLOCKED_HOSTS)
+        + r")(?![\w.-])", re.IGNORECASE)),
 ]
 _CLAUDE_WEB_TOOLS = {"WebSearch", "WebFetch", "web_search", "web_fetch"}
 _CLAUDE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 _REF_RE = re.compile(r"#(\d{3,6})\b")
+# A task number only counts with PR/issue context. A bare number is never enough:
+# Read offsets, ``sed -n '1000,1331p'`` ranges and line numbers collide with PR
+# numbers (false positives seen in real runs). In edits only the URL/``#`` forms
+# count; in commands, searches and queries also ``pr 8392`` / ``issue 8392`` /
+# ``gh pr view 8392``.
+_REF_STRONG = r"(?:#|\bpulls?/|\bissues?/)"
+_REF_CONTEXT = (r"(?:#|\bpulls?/|\bissues?/|\b(?:pr|pull|issue)s?\b[\s:#=-]*"
+                r"|\bgh\s+(?:pr|issue)\s+[a-z-]+\s+(?:-\S+\s+\S+\s+)*)")
 
 
 def task_refs(task: dict[str, Any]) -> list[str]:
@@ -338,11 +361,13 @@ def detect_contamination(agent: str, lines: Iterable[str],
     ``yarn npm info``, any web tool use (``web:<tool>``, MCP web tools included), any
     other MCP tool call (``mcp:<tool>``), and the task's upstream
     PR/issue numbers ``refs`` (``ref:#NNNN``; in edits only as ``#NNNN``, ``pull/NNNN``
-    or ``issues/NNNN``, elsewhere also as a bare number). A non-empty list sets
+    or ``issues/NNNN``, elsewhere also as ``pr NNNN`` / ``issue NNNN`` / ``gh pr view
+    NNNN``, never as a bare number), ``curl``/``wget`` to a ``BLOCKED_HOSTS`` host and
+    ``registry.npmjs.org/@actual-app`` URLs. A non-empty list sets
     `contamination_flag` on the run."""
     hits: set[str] = set()
-    ref_res = [(r, re.compile(rf"(?:#|pull/|issues/|pr\s*){r}(?!\d)", re.IGNORECASE),
-                re.compile(rf"(?<![\d.]){r}(?![\d])")) for r in refs]
+    ref_res = [(r, re.compile(_REF_STRONG + rf"{r}(?!\d)", re.IGNORECASE),
+                re.compile(_REF_CONTEXT + rf"{r}(?!\d)", re.IGNORECASE)) for r in refs]
     for name, text, is_edit in _agent_actions(agent, _events(lines)):
         if name in _CLAUDE_WEB_TOOLS or name == "web_search":
             hits.add(f"web:{name}")
@@ -354,9 +379,9 @@ def detect_contamination(agent: str, lines: Iterable[str],
                 if label is None:
                     hits.add(m.group(0).lower())
                 else:
-                    g = m.group(1) if rx.groups else ""
-                    hits.add(label.format(re.sub(r"\s+", " ", g.lower())))
-        for r, strong, bare in ref_res:
-            if strong.search(text) or (not is_edit and bare.search(text)):
+                    gs = [re.sub(r"\s+", " ", (g or "").lower()) for g in m.groups()]
+                    hits.add(label.format(*gs))
+        for r, strong, ctx in ref_res:
+            if strong.search(text) or (not is_edit and ctx.search(text)):
                 hits.add(f"ref:#{r}")
     return sorted(hits)

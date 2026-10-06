@@ -335,10 +335,14 @@ def test_contamination_task_ref_from_task_json(env):
 def test_eval_script_restores_test_infra_before_both_passes():
     s = eval_script("revert.AP.patch", [HIDDEN])
     i_infra = s.index("for p in packages/loot-core/vitest.config.ts "
-                      "packages/loot-core/vitest.web.config.ts packages/loot-core/src/mocks;")
+                      "packages/loot-core/vitest.web.config.ts packages/loot-core/src/mocks "
+                      "packages/loot-core/src/server/tests;")
     assert 'rm -rf "$p" && git checkout HEAD -- "$p"' in s
     assert s.index("yarn tsgo -b") < i_infra < s.index("yarn vitest")
     assert "test_infra_restore" in s
+    i_mocks = s.index("-type d -name __mocks__")
+    assert "git ls-tree -r --name-only HEAD -- packages/loot-core" in s
+    assert s.index("yarn tsgo -b") < i_mocks < s.index("yarn vitest")
 
 
 def test_agent_touched_test_infra_flag(env):
@@ -349,6 +353,13 @@ def test_agent_touched_test_infra_flag(env):
     assert evaluate.touches_test_infra(diff.replace("src/mocks/budget.ts", "vitest.web.config.ts"))
     assert not evaluate.touches_test_infra(diff.replace("src/mocks/", "src/server/"))
     assert not evaluate.touches_test_infra(diff.replace("src/mocks/", "src/mocksx/"))
+    assert evaluate.touches_test_infra(diff.replace("src/mocks/budget.ts", "src/server/tests/mockSyncServer.ts"))
+    assert evaluate.touches_test_infra(diff.replace("src/mocks/budget.ts",
+                                                    "src/platform/server/fetch/__mocks__/index.ts"))
+    assert evaluate.touches_test_infra(diff.replace("src/mocks/budget.ts", "src/server/__mocks__/new.ts"))
+    assert not evaluate.touches_test_infra(diff.replace("packages/loot-core/src/mocks/budget.ts",
+                                                        "packages/desktop-client/src/__mocks__/x.ts"))
+    assert not evaluate.touches_test_infra(diff.replace("src/mocks/", "src/server/testsx/"))
     assert ev(make_run(env, diff=diff), env, rep=report())["agent_touched_test_infra"] is True
     assert ev(make_run(env, cond="AL"), env, rep=report())["agent_touched_test_infra"] is False
 
@@ -484,6 +495,10 @@ def test_real_script_restores_test_infra(tmp_path):
     (loot / "vitest.config.ts").write_text("// ORIGINAL config\n")
     (loot / "vitest.web.config.ts").write_text("// ORIGINAL web config\n")
     (loot / "src/mocks/budget.ts").write_text("// ORIGINAL mock\n")
+    (loot / "src/server/tests").mkdir(parents=True)
+    (loot / "src/server/tests/mockSyncServer.ts").write_text("// ORIGINAL sync server\n")
+    (loot / "src/platform/fetch/__mocks__").mkdir(parents=True)
+    (loot / "src/platform/fetch/__mocks__/index.ts").write_text("// ORIGINAL fetch mock\n")
 
     def git(*a):
         return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout
@@ -494,6 +509,12 @@ def test_real_script_restores_test_infra(tmp_path):
     (loot / "vitest.config.ts").write_text("// AGENT config\n")
     (loot / "src/mocks/budget.ts").write_text("// AGENT mock\n")
     (loot / "src/mocks/extra.ts").write_text("// AGENT extra\n")
+    (loot / "src/server/tests/mockSyncServer.ts").write_text("// AGENT sync server\n")
+    (loot / "src/server/tests/helper.ts").write_text("// AGENT helper\n")
+    (loot / "src/platform/fetch/__mocks__/index.ts").write_text("// AGENT fetch mock\n")
+    (loot / "src/platform/fetch/__mocks__/more.ts").write_text("// AGENT more\n")
+    (loot / "src/server/budget/__mocks__").mkdir()
+    (loot / "src/server/budget/__mocks__/a.ts").write_text("// AGENT new mock dir\n")
     git("add", "-A")
     agent_diff = git("diff", "--cached")
     git("reset", "-q", "--hard", "HEAD")
@@ -517,6 +538,12 @@ def test_real_script_restores_test_infra(tmp_path):
     assert (loot / "vitest.config.ts").read_text() == "// ORIGINAL config\n"
     assert (loot / "src/mocks/budget.ts").read_text() == "// ORIGINAL mock\n"
     assert not (loot / "src/mocks/extra.ts").exists()
+    assert (loot / "src/server/tests/mockSyncServer.ts").read_text() == "// ORIGINAL sync server\n"
+    assert not (loot / "src/server/tests/helper.ts").exists()
+    assert (loot / "src/platform/fetch/__mocks__/index.ts").read_text() == "// ORIGINAL fetch mock\n"
+    assert not (loot / "src/platform/fetch/__mocks__/more.ts").exists()
+    assert not (loot / "src/server/budget/__mocks__").exists()  # agent-created: removed
+    assert (loot / "src/server/budget/a.ts").exists()
     meta = {"agent": "codex", "cond": "A", "task": "t01", "pass": 0, "status": "ok", "usage": {}}
     r = assemble_result(meta, {"hidden_tests": [HIDDEN]}, agent_diff, out, [])
     assert r["agent_touched_test_infra"] is True and r["eval_error"] is None

@@ -34,7 +34,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from aa import config
-from aa.agents import Outcome, Usage, detect_contamination, parse_stream, task_refs
+from aa.agents import (BLOCKED_HOSTS, Outcome, Usage, detect_contamination, parse_stream,
+                       task_refs)
 
 DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
 INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
@@ -176,16 +177,29 @@ def _sq(s: str) -> str:
     return s.replace("'", "'\"'\"'")
 
 
+def blocked_host_args() -> list[str]:
+    """``--add-host <host>:0.0.0.0`` for every upstream source/package host: the
+    container keeps network for the model APIs (api.anthropic.com, chatgpt.com /
+    api.openai.com are untouched), but GitHub and the npm registries/CDNs resolve to
+    an unroutable address, so curl/wget/git/npm towards them fail fast."""
+    out: list[str] = []
+    for h in BLOCKED_HOSTS:
+        out += ["--add-host", f"{h}:0.0.0.0"]
+    return out
+
+
 def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, prompt_file: Path,
                 out_dir: Path, codex_auth_dir: Path | None = None,
                 wall_limit_s: int = config.WALL_LIMIT_S) -> list[str]:
     """`docker run -i` argv; the caller pipes the revert patch to stdin.
 
-    Only the prompt file is mounted (read-only) besides /out and Codex auth.
+    Only the prompt file is mounted (read-only) besides /out and Codex auth; the
+    upstream hosts are blackholed (``blocked_host_args``).
     """
     name = f"aa-{agent}-{cond}-{task_id}-{pass_idx}"
     argv = ["docker", "run", "--rm", "-i", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
             "-v", f"{prompt_file}:/task/prompt.txt:ro", "-v", f"{out_dir}:/out"]
+    argv += blocked_host_args()
     if agent == "claude":
         # Credentials only: empty config dir, token through the environment
         # (value inherited from the host process env, never on the argv).

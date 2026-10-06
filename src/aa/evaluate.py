@@ -67,8 +67,12 @@ CLEAN_DONE = "clean_done"  # written after pass 1: correctness is known even if 
 # Restored from the image HEAD before both vitest passes (review 4), so an agent
 # that edited the vitest configs or the shared mocks cannot change how the hidden
 # tests run; `agent_touched_test_infra` records whether its diff touched them.
+# Besides the fixed paths, every ``__mocks__`` directory under loot-core (vitest's
+# automatic module mocks) is test infra: those in HEAD are restored, those the agent
+# created are deleted.
 TEST_INFRA_FILES = (f"{config.LOOT}/vitest.config.ts", f"{config.LOOT}/vitest.web.config.ts")
-TEST_INFRA_DIRS = (f"{config.LOOT}/src/mocks",)
+TEST_INFRA_DIRS = (f"{config.LOOT}/src/mocks", f"{config.LOOT}/src/server/tests")
+MOCKS_DIR = "__mocks__"
 HIDDEN_SRC = "hidden_src"  # under the eval dir (mounted at /out): staged hidden tests
 TASK_HIDDEN = "hidden"  # under tasks/<id>/: hidden tests as they are at base
 # Kinds that mean "re-implemented something an existing helper already does"
@@ -132,13 +136,23 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
             "echo $? > /out/typecheck_rc",
         ]
     infra = " ".join(q(p) for p in TEST_INFRA_FILES + TEST_INFRA_DIRS)
+    loot = q(config.LOOT)
     return "\n".join(lines + [
-        # test infra (vitest configs, mocks) back to the image HEAD for both passes,
-        # after lint/typecheck (those judge the agent's tree as it left it)
-        # (paths absent from HEAD are skipped: only test fixtures lack them)
+        # test infra (vitest configs, mocks, server test helpers) back to the image
+        # HEAD for both passes, after lint/typecheck (those judge the agent's tree as
+        # it left it) (paths absent from HEAD are skipped: only test fixtures lack them)
         f"( cd /work/actual && for p in {infra}; do "
         'if git cat-file -e HEAD:"$p" 2>/dev/null; then '
         'rm -rf "$p" && git checkout HEAD -- "$p" || exit 1; fi; done ) 2>> /out/apply.log '
+        "|| { echo test_infra_restore > /out/eval_error; exit 0; }",
+        # every __mocks__ dir under loot-core (in HEAD or created by the agent):
+        # removed, then restored from HEAD when it exists there
+        f"( cd /work/actual && {{ git ls-tree -r --name-only HEAD -- {loot} "
+        f"| sed -n 's#^\\(.*/{MOCKS_DIR}\\)/.*#\\1#p'; "
+        f"find {loot} -name node_modules -prune -o -type d -name {MOCKS_DIR} -print; }} "
+        '| sort -u | while IFS= read -r p; do rm -rf "$p" || exit 1; '
+        'if git cat-file -e HEAD:"$p" 2>/dev/null; then git checkout HEAD -- "$p" || exit 1; fi; '
+        "done ) 2>> /out/apply.log "
         "|| { echo test_infra_restore > /out/eval_error; exit 0; }",
         # fast-check seed for both passes (after lint/typecheck, like the probe)
         f"cp /checker/{SEED_SRC.name} {SEED_DST} && "
@@ -227,6 +241,7 @@ def diff_files(diff_text: str) -> set[str]:
 
 def touches_test_infra(diff_text: str) -> bool:
     return any(f in TEST_INFRA_FILES or any(f.startswith(d + "/") for d in TEST_INFRA_DIRS)
+               or (f.startswith(config.LOOT + "/") and f"/{MOCKS_DIR}/" in f)
                for f in diff_files(diff_text))
 
 
