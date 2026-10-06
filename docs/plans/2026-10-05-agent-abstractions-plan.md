@@ -900,6 +900,8 @@ FORBIDDEN = re.compile(r"\b(db\.|sendMessages|amountToInteger|integerToAmount|ce
 
 `aa tasks check-statements` fails if any statement matches, or names a file path. Statements are written by one subagent per batch and **reviewed by a second subagent** that sees only statement + diff and answers "could someone solve this from the statement alone, and does it reveal the implementation?".
 
+*As implemented (2026-10-06):* the revert and `reference.patch` skip `upcoming-release-notes/*.md` (Actual deletes them at each release, so the reverse patch aborted on every candidate) and Playwright screenshot baselines (`*-snapshots/*.png`, binary, never run here); `aa.tasks.is_non_code`. `aa tasks check-statements` implements the leak check (forbidden regex + file paths, surviving tasks only). The statement reviewer is a separate `claude -p --tools ""` process per batch that sees only statement + commit diff; its answers are kept in `tasks/_reviews/`.
+
 - [ ] **Step 6: Commit** — `tasks/` (all candidates with drop reasons in `tasks/_ledger.json`, surviving tasks with full dirs). `git commit -m "Mine tasks from Actual history (frozen A+)"`.
 
 ---

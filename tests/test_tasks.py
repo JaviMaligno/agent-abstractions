@@ -701,3 +701,80 @@ def test_derive_start_tests_identity_off_aplus():
     ap = tasks.derive_start_tests(t, "APL", {"insertAccount"})
     assert ap[f"{SRC}/gone.test.ts"] is None
     assert "from '#server/db/write'" in ap[f"{SRC}/a.test.ts"]
+
+
+def test_materialise_ignores_consumed_release_notes(mat_env, tmp_path):
+    """Actual deletes ``upcoming-release-notes/*.md`` at every release, so the note a
+    task commit added is absent at base; reverting it must not abort the revert."""
+    repo, _, variants, _ = mat_env
+    sha = _commit(repo, "fix: notes", "2026-05-01", {
+        f"{SRC}/e.ts": "await db.update('zero_budgets', {});\n",
+        f"{SRC}/e.test.ts": "test('e', () => {});\n",
+        "upcoming-release-notes/1234.md": "---\ncategory: Bugfix\n---\nfix\n",
+    })
+    _commit(repo, "release", "2026-05-02", {"upcoming-release-notes/1234.md": None})
+    from aa.substrate import fresh_repo
+    fresh_repo(repo, variants / "A")
+    fresh_repo(repo, variants / "AP")
+    out = tmp_path / "tasks"
+    cand = next(x for x in tasks.list_candidates(repo) if x.sha == sha)
+    res = tasks.materialise(cand, base=repo, variants=variants, out=out, conds=("A", "AP"))
+    assert isinstance(res, Path), res
+    meta = json.loads((res / "task.json").read_text())
+    assert meta["touched_files"] == [f"{SRC}/e.ts"]
+    for name in ("revert.A.patch", "revert.AP.patch", "reference.patch"):
+        assert "upcoming-release-notes" not in (res / name).read_text()
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("upcoming-release-notes/8114.md", True),
+    ("packages/desktop-client/e2e/budget.mobile.test.ts-snapshots/x-1-chromium-linux.png", True),
+    ("packages/desktop-client/e2e/budget.mobile.test.ts", False),
+    ("packages/loot-core/src/server/budget/__snapshots__/base.test.ts.snap", False),
+    ("packages/loot-core/src/server/budget/base.ts", False),
+])
+def test_is_non_code(path, expected):
+    assert tasks.is_non_code(path) is expected
+
+
+# --- Step 5: statement leak check -------------------------------------------------
+
+@pytest.mark.parametrize("text,bad", [
+    ("Averages must ignore the current month.", False),
+    ("Export `getCategoryAverage({ month, maxMonths, categoryId })`.", False),
+    ("Call db.getCategories() first.", True),
+    ("Use amountToInteger on the value.", True),
+    ("Store it in Cents.", True),
+    ("Wrap the handler in mutator", True),
+    ("register it as undoable", True),
+    ("put it under domain/ helpers", True),
+    ("then insertTransaction(x)", True),
+    ("call updateCategory( with it", True),
+    ("Edit packages/loot-core/src/server/budget/actions.ts", True),
+    ("the logic lives in actions.ts", True),
+    ("see server/accounts/sync for details", True),
+    ("e.g. a 3-month average, i.e. the mean", False),
+])
+def test_statement_leaks(text, bad):
+    assert bool(tasks.statement_leaks(text)) is bad
+
+
+def test_check_statements_reports_missing_and_leaky(tmp_path):
+    for tid, body in (("t1", "Fine behaviour."), ("t2", "Use db.update here."), ("t3", None)):
+        d = tmp_path / tid
+        d.mkdir()
+        (d / "task.json").write_text(json.dumps({"id": tid, "statement_path": "statement.md"}))
+        if body is not None:
+            (d / "statement.md").write_text(body)
+    probs = tasks.check_statements(tmp_path)
+    assert set(probs) == {"t2", "t3"}
+    assert probs["t3"] == ["missing statement.md"]
+    assert any("db." in p for p in probs["t2"])
+
+
+def test_check_statements_skips_dropped(tmp_path):
+    d = tmp_path / "t1"
+    d.mkdir()
+    (d / "task.json").write_text(json.dumps({"id": "t1", "statement_path": "statement.md",
+                                             "dropped": "not_discriminating"}))
+    assert tasks.check_statements(tmp_path) == {}

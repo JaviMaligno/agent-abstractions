@@ -229,6 +229,18 @@ def _cmd_tasks_check(args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_tasks_check_statements(args: argparse.Namespace) -> int:
+    """Leak check (plan Task 6 Step 5): every surviving task has a statement.md that
+    names no protected API, no A+ layer and no file path."""
+    from aa.tasks import check_statements
+    probs = check_statements(config.TASKS)
+    for tid, ps in probs.items():
+        for p in ps:
+            print(f"{tid}\t{p}")
+    print("statements: " + ("FAIL" if probs else "ok"))
+    return 1 if probs else 0
+
+
 def _cmd_tasks_select_preview(args: argparse.Namespace) -> int:
     from collections import Counter
 
@@ -406,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     tc.add_argument("--task", nargs="*", default=[])
     tc.add_argument("--force", action="store_true", help="rerun tasks that have sanity.json")
     tc.set_defaults(func=_cmd_tasks_check)
+    tp.add_parser("check-statements", help="leak-check every surviving task's statement.md"
+                  ).set_defaults(func=_cmd_tasks_check_statements)
     ts = tp.add_parser("select-preview", help="survivors + ledger drop reasons (read-only)")
     ts.add_argument("-v", "--verbose", action="store_true", help="list every non-survivor")
     ts.set_defaults(func=_cmd_tasks_select_preview)

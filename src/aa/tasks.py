@@ -88,6 +88,12 @@ TEST_FILE_RE = re.compile(r"\.(test|spec)\.[cm]?[jt]sx?$|(^|/)__tests__/")
 # Files whose change would make the per-variant image (node_modules, schema) stale.
 DEPS_RE = re.compile(r"(^|/)(package\.json|yarn\.lock|\.yarnrc\.yml|\.nvmrc)$|(^|/)\.yarn/|(^|/)migrations/")
 
+# Files a task never reverts: changelog fragments (not code; Actual deletes them at
+# every release, so the one a task commit added is usually absent at base and its
+# revert would abort) and Playwright screenshot baselines (binary e2e assets the
+# harness never runs; a later re-render makes their 3-way revert conflict).
+NON_CODE_RE = re.compile(r"^upcoming-release-notes/|-snapshots/[^/]+\.(?:png|jpe?g)$")
+
 _DIFF_GIT_RE = re.compile(r"^diff --git a/(.*) b/(.*)$")
 _REC, _HDR_END, _FLD = "\x1e", "\x1d", "\x1f"
 
@@ -129,6 +135,15 @@ class Task:
 
 def is_test_file(path: str) -> bool:
     return bool(TEST_FILE_RE.search(path))
+
+
+def is_non_code(path: str) -> bool:
+    return bool(NON_CODE_RE.search(path))
+
+
+def code_files(files: list[str]) -> list[str]:
+    """Non-test files of a commit that the task reverts (``is_non_code`` excluded)."""
+    return [f for f in files if not is_test_file(f) and not is_non_code(f)]
 
 
 def touches_deps(path: str) -> bool:
@@ -595,7 +610,7 @@ def derive_start_tests(a_tests: dict[str, str | None], cond: str,
 
 def reference_patch(base: Path, c: Candidate) -> str:
     """The original commit's non-test diff (what the agent is asked to re-create)."""
-    non_test = [f for f in c.files if not is_test_file(f)]
+    non_test = code_files(c.files)
     if not non_test:
         return ""
     return _git(base, "diff", "--binary", "--full-index", f"{c.sha}^", c.sha, "--", *non_test).stdout
@@ -623,7 +638,7 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
     if not hidden:
         return DropReason("no_tests_at_base")
     test_paths = [f for f in c.files if is_test_file(f)]
-    source_paths = [f for f in c.files if not is_test_file(f)]
+    source_paths = code_files(c.files)
 
     def reverse(paths: list[str]) -> str:
         if not paths:
@@ -680,7 +695,7 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
     meta = {
         "id": task_id(c), "sha": c.sha, "date": c.date, "subject": c.subject,
         "hidden_tests": hidden,
-        "touched_files": [f for f in c.files if not is_test_file(f)],
+        "touched_files": code_files(c.files),
         "statement_path": "statement.md",
         "per_condition": {cond: {"revert_patch": f"revert.{cond}.patch"} for cond in patches},
         "start_tests": "A: 3-way revert; other conditions: derived from A (A+ rewrite on AP/APL)",
@@ -690,6 +705,52 @@ def materialise(c: Candidate, *, base: Path | None = None, variants: Path | None
     }
     (d / "task.json").write_text(json.dumps(meta, indent=2) + "\n")
     return d
+
+
+# --- statements (plan Task 6 Step 5) ----------------------------------------------
+
+# A statement describes behaviour only: it never names the protected APIs, the A+
+# layer, or where the change goes.
+FORBIDDEN = re.compile(r"\b(db\.|sendMessages|amountToInteger|integerToAmount|cents\b|Cents\b|"
+                       r"domain/|mutator|undoable|runQuery|insert\w*\(|update\w*\()", re.I)
+_CODE_EXT = r"(?:[cm]?[jt]sx?|json|sql|snap)"
+FILE_PATH_RE = re.compile(
+    rf"(?<![\w@])(?:[\w.-]+/)+[\w.-]+(?:\.{_CODE_EXT})?(?![\w/])"  # a/b/c(.ts)
+    rf"|\b[\w-]+(?:\.[\w-]+)*\.{_CODE_EXT}\b")                     # actions.ts
+# "a/b" prose (and/or, input/output) is not a path: require a code-ish segment.
+_PATH_HINT = re.compile(r"\.|\b(?:src|server|packages|shared|client|platform|budget|accounts|"
+                        r"transactions|db|sync|types|loot-core|desktop-client)/")
+
+
+def statement_leaks(text: str) -> list[str]:
+    """Leak-check findings for one statement (empty = clean)."""
+    found = [f"forbidden: {m.group(0)!r}" for m in FORBIDDEN.finditer(text)]
+    for m in FILE_PATH_RE.finditer(text):
+        tok = m.group(0)
+        if "/" in tok and not _PATH_HINT.search(tok):
+            continue
+        found.append(f"file path: {tok!r}")
+    return found
+
+
+def check_statements(root: Path | None = None) -> dict[str, list[str]]:
+    """{task id: problems} for every materialised, not dropped task whose statement is
+    missing or leaks (``statement_leaks``); empty dict = all clean."""
+    root = root or TASKS
+    ledger = read_ledger(root)
+    out: dict[str, list[str]] = {}
+    for tj in sorted(root.glob("*/task.json")):
+        meta = json.loads(tj.read_text())
+        if meta.get("dropped") or is_dropped(ledger, tj.parent.name):
+            continue
+        sp = tj.parent / meta.get("statement_path", "statement.md")
+        if not sp.exists():
+            out[tj.parent.name] = ["missing statement.md"]
+            continue
+        probs = statement_leaks(sp.read_text())
+        if probs:
+            out[tj.parent.name] = probs
+    return out
 
 
 # --- sanity check (plan Task 6 Step 4) ------------------------------------------
