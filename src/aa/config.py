@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,7 +20,9 @@ CONCURRENCY = 3
 PASSES = 4
 LOOT = "packages/loot-core"
 WORK = ROOT / "work"
-RUNS = ROOT / "runs"
+# Pilot runs go to a separate tree (AA_RUNS_DIR=runs-pilot) so the runs used to
+# select tasks are never reused as experimental passes (that would bias A).
+RUNS = ROOT / os.environ.get("AA_RUNS_DIR", "runs")
 TASKS = ROOT / "tasks"
 PATCHES = ROOT / "substrate" / "patches"
 # Tests that fail on the untouched base for environmental reasons; excluded on
