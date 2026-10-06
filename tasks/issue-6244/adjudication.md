@@ -38,3 +38,20 @@ batch6, statement and code only); `task.json` carries
 (`aa issues eligibility --task issue-6244`) must be recomputed on the new
 `reference.A.patch`. The test edit above is independent of this: it was made by the
 adjudicator from the reference's failure output.
+
+## Blind reference check (2026-10-06): dropped, `blind_reference_failed`
+
+- **Reference:** regenerated blind (`implementer-agent-blind:issue-6244`, statement and code only).
+- **Check:** `aa issues check --task issue-6244 --force` → `reference_fails` on A, AL, AP and APL.
+  The untouched variants still fail 3 of 6 hidden tests (discriminating); the reference passes 5 of 6.
+- **Failing assertion:** `moves the next date past a posted later occurrence`, line 134:
+  `expected '2017-01-16' to be '2017-01-23'`. After `post({id})` and `post({id, date: '2017-01-09'})`
+  the next date is 2017-01-16 (passes); posting `date: '2017-01-16'` must then move it to 2017-01-23.
+- **Cause:** the reference calls `setNextDate({advance: true, after: date})` only when
+  `date > schedule.next_date` (strict), so posting the occurrence equal to the current next date leaves
+  that already-posted occurrence as the next date.
+- **Classification:** reference wrong, not an over-specified test. Statement point 2 says the schedule
+  "must not keep offering, as its next date, an occurrence that is on or before one that was just
+  posted", which covers the equal case the test exercises.
+- **Decision:** dropped (`blind_reference_failed`) without another reference iteration, because a further
+  attempt would be made with knowledge of the hidden-test failure (exposure). The hidden test is unchanged.
