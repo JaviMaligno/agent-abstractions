@@ -1,6 +1,7 @@
 # Agent abstractions — design spec
 
-**Date:** 2026-10-05 · **Status:** draft, pending review · **Owner:** Javier Aguilar
+**Date:** 2026-10-05 · **Status:** draft, pending review; amended 2026-10-06
+(task sources, §4) · **Owner:** Javier Aguilar
 
 ## 1. Question
 
@@ -103,6 +104,35 @@ the prompt asks for `lint` to be green. Not a hidden judge.
 
 ## 4. Tasks
 
+### Amendment 2026-10-06 (task sources)
+
+**Decided by Javier on 2026-10-06, before any experimental run**: no pilot or
+full-run session has been started on any task; the only agent calls so far are
+the tool-less memorisation probe, the statement reviews and the 1-line
+`dummy01` adapter smoke runs (Task 8). It changes where tasks come from, not
+the conditions, measures, checker or hypotheses.
+
+**Why.** Mining alone cannot reach the target. Of the 724 candidate commits
+(2024-10 → base), 153 were excluded by the "[AI]" label filter, and of the 34
+that passed every static filter, 32 were dropped because the revert conflicts
+on a variant (`revert_conflict:A` 30, `revert_conflict:AP` 2): history after
+the commit has rewritten the same lines, so the 3-way revert no longer
+applies. Only 2 tasks survived (`4556e9e244`, `81ea158cf6`), and the
+memorisation probe then flagged one of them (`4556e9e244`, Codex 0.750). The
+counts are in `tasks/_ledger.json`. Two changes follow:
+
+1. **"[AI]"-labelled commits are no longer excluded.** `ai_label` becomes a
+   recorded task attribute; results are reported split by it (below).
+2. **A second task source: open GitHub issues** of `actualbudget/actual`,
+   turned into tasks with hidden tests and references written by agents
+   (§4.2). These need no revert, so they avoid the conflict problem entirely.
+
+The target stays **15 selected tasks after the pilot**, pooled over both
+sources; ~18 issue tasks are authored so the pilot has spares. The original
+mining text below is kept, with filter 1 rewritten.
+
+### 4.1 Source 1 — mined history commits
+
 Mined from loot-core history (2024-10 → base): commits that add/modify tests
 **and** modify or add at least one **function** (non-test code) whose body, in
 the commit's version, contains a protected call:
@@ -127,7 +157,9 @@ mentioning the abstraction to use); the commit's tests are the hidden tests.
 
 Filters, applied in order and logged:
 
-1. Exclude commits labelled "[AI]" (agent-written PRs).
+1. ~~Exclude commits labelled "[AI]" (agent-written PRs).~~ *Amended
+   2026-10-06:* "[AI]" commits are kept; `ai_label` (true when "[AI]" is in
+   the subject or body) is recorded in `task.json` and copied into every run.
 2. Prefer commits from 2026 (contamination).
 3. **Memorisation probe:** each model is asked for the solution without the
    repo; if it reproduces the change, the task is dropped.
@@ -137,7 +169,68 @@ Filters, applied in order and logged:
 5. **Solvable with margin:** on A, median ≤ 50 % of the turn/time budget and no
    run hitting the cap (pilot, 3 runs per agent).
 
-Target: **15 tasks**. Since tasks are mined after A⁺ is frozen, rule 3.1 holds.
+### 4.2 Source 2 — open GitHub issues (amendment 2026-10-06)
+
+**Eligible issues.** Open issues of `actualbudget/actual` (snapshot date and
+issue state recorded in the ledger) whose natural fix requires **writes to
+synced tables and/or money arithmetic in `packages/loot-core`**, i.e. it would
+touch the same protected surface as the mined criterion. Excluded: fixes that
+are UI-only or outside loot-core, that need dependency or migration changes
+(the `touches_deps` analogue), feature requests without a decidable expected
+behaviour, and bugs that do not reproduce on base `9732a446`. The triage
+decision and its one-line reason are logged per issue.
+
+**Start tree.** The untouched variant of each condition (no revert); the same
+agent-config stripping as every other run (§5).
+
+**Statement.** Written from the issue (title, body, discussion), describing
+behaviour only; the same leak check and second-reader review as mined
+statements.
+
+**Hidden tests.** Written by an **author agent** from the issue, in a session
+that never sees a reference solution. They are behavioural: they drive the
+code through handlers / the public API and assert on resulting DB state and
+returned values; they never name implementation functions, never import or
+mention the A⁺ layer (`domain/`, `Cents`, `#server/db/write`), and may read
+state only through read APIs that exist identically on all four variants.
+They are written against A; on AP/APL they get only the mechanical rewrite of
+§6 ("Hidden tests on A⁺"), nothing else. They **must fail on all four
+untouched variants**; otherwise the task is dropped (`not_discriminating`).
+
+**References.** Written by an **implementer agent different from the author**
+(separate session, sees the statement and the repo, never the hidden tests):
+
+- one reference on **A**, used for A and AL;
+- one reference on **AP**, used for AP and APL.
+
+Each reference must pass the hidden tests on both of its conditions with
+`lint` and typecheck green there (so the A reference must satisfy the A+L
+rules and the AP reference the A⁺+L rules), and the hidden checker must report
+0 violations on it (as it does on mined original commits, §11 step 3).
+
+**Adjudication.** When a reference fails, the failing test, the reference and
+the statement are read side by side and the failure is classified:
+*over-specified test* (asserts something the statement does not require) →
+fix the test and re-check both references and the fail-on-untouched rule;
+*wrong reference* → fix the reference (implementer agent again). Each
+decision, with its reason, is logged in the task's ledger entry. A task that
+does not converge after two adjudication rounds is **dropped**, never forced.
+
+**Shared with mined tasks.** Filters 3 (memorisation probe, scored against
+the A reference) and 5 (solvable with margin, pilot) apply unchanged; filter 4
+is replaced by the per-condition reference requirement above. `task.json`
+records `source: "issue"`, the issue number and URL, the author and
+implementer agents/models, and `ai_label: null`.
+
+### 4.3 Selection and reporting
+
+Both sources go through the same pilot and selection rule (plan Task 12); the
+target is 15 selected tasks in total, with no fixed quota per source. Every
+task carries `source` (`mined` | `issue`) and, for mined tasks, `ai_label`;
+both are copied into each `result.json`. Every headline table is reported
+pooled **and** split by source, and the mined rows are further split by
+`ai_label` (human vs "[AI]" commits); see §6 and §8. Since tasks are mined
+and authored after A⁺ is frozen, rule 3.1 holds.
 
 ## 5. Agents and models
 
@@ -201,6 +294,15 @@ Per run:
    Flagged tasks are not dropped (filter 2 only prefers 2026 commits); every
    headline table is also reported restricted to unflagged tasks, and a
    result that holds only on flagged tasks is reported as such.
+   For issue tasks (amendment 2026-10-06) there is no upstream commit before
+   base: `contaminated` is true when an upstream fix for the issue was merged
+   (recorded at selection) or the probe similarity against the A reference is
+   ≥ 0.25.
+6. **Task source attributes (amendment 2026-10-06, per task, copied into
+   every run):** `source` (`mined` | `issue`) and `ai_label` (mined only;
+   `null` for issue tasks). Every headline table (rates per condition, the
+   contrasts and tokens) is reported pooled, per source, and for mined tasks
+   per `ai_label`. Strata are not dropped or reweighted after the fact.
 
 **Two-pass rule: the probe never decides correctness (decision 2026-10-05,
 freeze gate).** The runtime probe slows write-heavy property tests (fast-check
@@ -287,6 +389,16 @@ Tests: Fisher exact on rates per contrast, mixed-effects logistic regression
 runs and a log-linear model with task effect. Wilson intervals throughout.
 All tables are generated from `result.json` files by script, never typed.
 
+**Task source (amendment 2026-10-06).** The mixed-effects logistic and the
+log-linear token model include task source (`mined` / `issue`) as a fixed
+covariate next to the task random effect; the pooled estimates are the
+headline. Each contrast is also reported **per source** (and, for mined tasks,
+per `ai_label`) with Wilson intervals and Fisher p. A condition × source
+interaction is fitted and reported as exploratory: with ~15 tasks split two
+ways, per-source contrasts are underpowered, so a per-source difference is
+reported as "not detectable" unless it clears the same bar as the pooled
+test, and a pooled result that holds in only one source is reported as such.
+
 ## 9. Execution
 
 Laptop only (GCP is off-limits). Each run: fresh copy of the variant in a temp
@@ -317,7 +429,8 @@ estimate is given before each batch, including the pilot.
 2. Equivalence check: full suite on A and A⁺.
 3. Hidden checker, validated on the original commits (must report 0
    violations) and on hand-made bad solutions (must catch them).
-4. Task miner + filters + memorisation probe.
+4. Task miner + filters + memorisation probe; issue tasks (§4.2,
+   amendment 2026-10-06).
 5. Runner (Claude Code, Codex), isolation, retries; viewer and status page.
 6. Pilot (3 runs per agent on A) → task selection → estimate → full run.
 

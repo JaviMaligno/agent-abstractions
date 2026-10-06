@@ -33,6 +33,7 @@ section numbers below refer to it).
 - `infra` status (429, usage limit, crash) is retried with exponential backoff and never counted as agent failure.
 - Concurrency: 3 runs per agent by default.
 - Target: 15 tasks × 4 passes × 4 conditions × 2 agents = 480 runs.
+- Task sources (amendment 2026-10-06, spec §4): (1) mined history commits, **including** "[AI]"-labelled ones (`ai_label` is a recorded attribute, not a filter); (2) issue tasks authored from open `actualbudget/actual` issues (Task 6b). 15 selected after the pilot, pooled, no per-source quota; ~18 issue tasks authored as spares. `source` and `ai_label` are copied into every `result.json`; tables are reported pooled, per source, and per `ai_label` for mined tasks.
 - Hidden checker is stricter than and different from the visible lint, applied identically to all four conditions.
 - A⁺ is designed and frozen (dated commit) **before** any task is mined; never adjusted afterwards.
 - Full loot-core suite must give identical pass/fail sets on A and A⁺. Baseline on base with Node 24.18.1: **1227 passed, 0 failed, 2 skipped** (the `sync.property.test.ts` `it.skip` tests); `yarn tsgo -b` exit 0, 0 errors. `EXCLUDED_TESTS` is empty: the 2 `parse-file.test.ts` charset failures occur only on Node 22, so the suite runs only on the pinned Node.
@@ -92,7 +93,7 @@ agent-abstractions/
 │   ├── status.py                   # Task 10
 │   ├── stats.py                    # Task 11 (copied from agent-code-practices)
 │   └── tables.py                   # Task 11
-├── tasks/<task_id>/                # Task 6 output (versioned)
+├── tasks/<task_id>/                # Task 6 / 6b output (versioned)
 │   ├── task.json
 │   ├── statement.md
 │   └── revert.patch
@@ -904,6 +905,52 @@ FORBIDDEN = re.compile(r"\b(db\.|sendMessages|amountToInteger|integerToAmount|ce
 
 - [ ] **Step 6: Commit** — `tasks/` (all candidates with drop reasons in `tasks/_ledger.json`, surviving tasks with full dirs). `git commit -m "Mine tasks from Actual history (frozen A+)"`.
 
+*Result (2026-10-06):* 724 candidates → 2 survivors. Drops: `no_tests` 379, `ai_label` 153, `no_protected_sites` 77, `touches_deps` 73, `revert_conflict` 32 (A 30, AP 2) of the 34 static passers, `no_tests_at_base` 8.
+
+**Amendment 2026-10-06 (spec §4).** `ai_label` is no longer a drop reason: `filter_reason` stops returning `"ai_label"` (update `test_ai_label_dropped` to assert `None` and that `Candidate.ai_label` is kept), `task.json` gains `"source": "mined"` and `"ai_label": bool`, and the 153 ledger entries dropped with `ai_label` are re-run through Steps 3–5 (static filters, materialise, sanity, statements, leak check, review). Existing ledger entries keep their history: the old drop is recorded as `superseded_reason: "ai_label (amendment 2026-10-06)"`, not deleted. The memorisation probe (Task 7) then runs on the new survivors with `--missing-only`.
+
+---
+
+### Task 6b: Issue tasks from open GitHub issues (amendment 2026-10-06)
+
+Decided by Javier on 2026-10-06, before any experimental run; spec §4.2 is
+normative. Reason: mining yields 2 tasks (32/34 static passers conflict on
+revert; 153 "[AI]" commits were excluded), so tasks are also authored from open
+issues, which need no revert.
+
+**Files:**
+- Create: `src/aa/issue_tasks.py`, `tests/test_issue_tasks.py`, `tasks/issue-<n>/{task.json,statement.md,hidden/…,reference.A.patch,reference.AP.patch,triage.json,adjudication.md}` (output), `tasks/_issues.json` (triage ledger).
+
+**Interfaces:**
+- Consumes: `build_variant`, `CONDITION_PATCHES` (Task 1); hidden-test rewrite for AP/APL (`aa.hidden_tests`, Task 9 decision); `run_suite` (seeded, Task 1/9); lint + typecheck commands (Task 4); `check_diff` and the probe (Task 5); `aa tasks check-statements` and the statement reviewer (Task 6 Step 5); memo probe (Task 7). Tag `aplus-frozen` must exist.
+- Produces:
+  - `task.json` with `{"id": "issue-<n>", "source": "issue", "issue": {"number", "url", "title", "created_at", "state_at_snapshot", "snapshot_date"}, "ai_label": null, "hidden_tests": [...], "per_condition": {"A": {"reference_patch": "reference.A.patch"}, "AL": {"reference_patch": "reference.A.patch"}, "AP": {"reference_patch": "reference.AP.patch"}, "APL": {"reference_patch": "reference.AP.patch"}}, "start_tree": "untouched", "author": {"agent", "model"}, "implementer": {"agent", "model"}, "selected": false}`. No `revert_patch`: the runner applies an empty patch (start tree = variant).
+  - `aa issues triage`, `aa issues sanity <id>`, `aa issues status`.
+
+- [ ] **Step 1: Snapshot and triage.** `gh issue list -R actualbudget/actual --state open --limit 1000 --json number,title,body,labels,createdAt,url` → `work/issues-snapshot-<date>.json` (snapshot date recorded). Triage (one subagent, logged per issue in `tasks/_issues.json` with a one-line reason) keeps issues whose natural fix needs writes to synced tables and/or money arithmetic in `packages/loot-core`, and drops: UI-only / outside loot-core, needs deps or migrations, no decidable expected behaviour, does not reproduce on base `9732a446`, or an upstream fix already linked (recorded for the contamination flag). Order survivors by issue number descending; author until **~18** pass Step 6.
+
+- [ ] **Step 2: Statement.** From the issue only (title, body, discussion), behaviour only; `aa tasks check-statements` leak check and the second-reader review (Task 6 Step 5), unchanged.
+
+- [ ] **Step 3: Hidden tests (author agent).** A separate session per task that sees the issue, the statement and the A tree, never a reference. Rules, checked by `aa issues sanity` and in review:
+  - behavioural: drive the code through handlers / the public API and assert on resulting DB state and return values;
+  - never name implementation functions to be written, never import or mention `domain/`, `Cents`, `#server/db/write` or any lint rule; reads only through APIs present identically on all four variants;
+  - placed as new `*.test.ts` files under `packages/loot-core/src/` (listed in `hidden_tests`), absent from every start tree;
+  - on AP/APL the hidden files get only the mechanical rewrite of the "Hidden-test rewrite on AP/APL" decision (Task 9), nothing else.
+
+- [ ] **Step 4: Fail on untouched.** Run the hidden tests (seeded suite runner, clean pass) on the four untouched variants: each must have ≥1 failing test. Otherwise drop `not_discriminating`.
+
+- [ ] **Step 5: References (implementer agent ≠ author).** Separate sessions that see the statement and the repo only (no hidden tests, no issue discussion beyond the statement): one on **A** (→ `reference.A.patch`, used for A and AL) and one on **AP** (→ `reference.AP.patch`, used for AP and APL). Agent quota rule: Codex at any time; Claude Code only after 22:00 local.
+
+- [ ] **Step 6: Reference check.** For each condition: untouched variant + its reference + hidden tests → all hidden tests pass (clean pass), `yarn lint` and `yarn tsgo -b` green **in that condition** (A reference under the A+L rules on AL; AP reference under the A⁺+L rules on APL), and `check_diff` + probe report 0 violations. Write `sanity.json` per condition.
+
+- [ ] **Step 7: Adjudicate failures.** For each failing check, read test + reference + statement side by side and classify in `adjudication.md`: *over-specified test* (asserts something the statement does not require) → fix the test (author agent) and rerun Steps 4 and 6; *wrong reference* → fix the reference (implementer agent) and rerun Step 6. At most two rounds; otherwise drop `no_convergence`. Every decision and reason is logged; nothing is forced through.
+
+- [ ] **Step 8: Memorisation probe and contamination.** Run Task 7's probe on the issue tasks, scored against `reference.A.patch` (drop at ≥ 0.5). `contaminated` = upstream fix merged (from Step 1) or similarity ≥ 0.25 (spec §6 item 5).
+
+- [ ] **Step 9: Harness wiring.** `load_tasks` returns both sources; runner and evaluator take `start_tree: "untouched"` (empty revert) and the per-condition reference; `result.json` gains `source` and `ai_label`. Tests: `tests/test_issue_tasks.py` covers task.json schema, empty start patch, reference-per-condition mapping, and the drop reasons (`not_discriminating`, `reference_fails:<cond>`, `no_convergence`). Run → PASS.
+
+- [ ] **Step 10: Commit** — `tasks/issue-*`, `tasks/_issues.json`, code and tests. `git commit -m "Issue tasks from open actualbudget/actual issues (amendment 2026-10-06)"`.
+
 ---
 
 ### Task 7: Memorisation probe
@@ -912,7 +959,7 @@ FORBIDDEN = re.compile(r"\b(db\.|sendMessages|amountToInteger|integerToAmount|ce
 - Create: `src/aa/memo_probe.py`, `tests/test_memo_probe.py`
 
 **Interfaces:**
-- Consumes: `load_tasks(selected_only=False)` (Task 6).
+- Consumes: `load_tasks(selected_only=False)` (Tasks 6 and 6b; for issue tasks the reference diff is `reference.A.patch`).
 - Produces: `aa.memo_probe.similarity(predicted_diff: str, reference_diff: str) -> float` (token Jaccard over **added** lines, identifiers and string literals only); `aa memo-probe run` writes `tasks/<id>/memo.json` = `{"claude": {"similarity": float, "raw": path}, "codex": {...}}` and marks the task `memorised` in the ledger if either similarity ≥ 0.5.
 
 - [ ] **Step 1: Test similarity**
@@ -1137,6 +1184,7 @@ drops the task, not the condition).
 
 **Interfaces:**
 - Produces: `aa tables` → `out/tables.md` and `out/summary.json` with, per agent: rates (correct, bad decision, any violation) per condition with Wilson CIs; Fisher p for contrasts A vs AP, A vs AL, AP vs APL, AL vs APL; interaction via mixed-effects logistic regression (`statsmodels` `BinomialBayesMixedGLM` with task random effect — add `statsmodels` to dependencies); tokens: median and IQR on correct runs, Mann-Whitney A vs AP; detectable difference at the achieved n (`detectable_difference`).
+  - *Amendment 2026-10-06 (spec §6 item 6, §8):* the mixed-effects logistic and the log-linear token model add task `source` as a fixed covariate (task random effect kept); every table is emitted pooled, per source (`mined` / `issue`), and for mined tasks per `ai_label`; a condition × source interaction is fitted and labelled exploratory. Test fixture extended with `source`/`ai_label` so the per-stratum cells are checked by hand.
 
 - [ ] **Step 1: Test** — fixture of 16 synthetic `result.json` files with known counts → table cells match hand-computed values (e.g. 3/4 → `75% [30–95]` using `wilson`). Run → FAIL; implement; PASS. Commit.
 
@@ -1148,11 +1196,11 @@ drops the task, not the condition).
 - Modify: `tasks/_ledger.json` (selection), `docs/specs/...` only if Javier changes something.
 - Create: `docs/pilot-report.md`
 
-- [ ] **Step 1: Pilot estimate** — tasks surviving Tasks 6–7 (N), 3 runs per agent on condition A only: `N × 3 × 2` runs. Print wall-time estimate (median observed from Task 8 smoke runs × count / concurrency) and quota note; **wait for Javier's go**.
+- [ ] **Step 1: Pilot estimate** — tasks surviving Tasks 6, 6b and 7 (N, reported per source and per `ai_label`), 3 runs per agent on condition A only: `N × 3 × 2` runs. Print wall-time estimate (median observed from Task 8 smoke runs × count / concurrency) and quota note; **wait for Javier's go**.
 
 - [ ] **Step 2: Run pilot** — `aa run --agent claude --conds A --passes 3` and same for codex, `aa status --watch` open.
 
-- [ ] **Step 3: Select** — keep tasks where, for **both** agents: ≥2/3 correct, median turns ≤ 30, median wall ≤ 12.5 min, no run at a cap. If >15 survive, take the 15 most recent; if <15, **stop and report to Javier** with the ledger (options: relax to ≥1/3 correct, mine since 2024-01, or add hand-resolved reverts for `revert_conflict` tasks — each option changes validity and is his call). Write `docs/pilot-report.md` (counts, drop reasons, per-task pilot stats).
+- [ ] **Step 3: Select** — keep tasks where, for **both** agents: ≥2/3 correct, median turns ≤ 30, median wall ≤ 12.5 min, no run at a cap. Same rule for both sources (amendment 2026-10-06), no per-source quota. If >15 survive, take the 15 most recent (tie-break across sources to be fixed by Javier before the pilot starts and recorded here); if <15, **stop and report to Javier** with the ledger (options: relax to ≥1/3 correct, mine since 2024-01, or add hand-resolved reverts for `revert_conflict` tasks — each option changes validity and is his call). Write `docs/pilot-report.md` (counts, drop reasons, per-task pilot stats).
 
 - [ ] **Step 4: Full-run estimate (gate)** — 15 × 4 × 4 × 2 = 480 runs; wall time from pilot medians at concurrency 3 per agent; quota consumption; API-equivalent cost from pilot token totals (Sonnet 5.5 list price; gpt-6-luna list price). **Wait for Javier's go.**
 
@@ -1166,6 +1214,6 @@ drops the task, not the condition).
 
 - Spec §3 "lint run as a team would": every condition now has a `lint` script (typecheck in A/AP, typecheck + ESLint in AL/APL) so the prompt is identical — Task 4 Step 3.
 - Spec §3.1 integrity: `aplus-frozen` tag asserted by `mine` — Task 6 Interfaces.
-- Spec §4 filter order: AI label → date preference (sort) → memorisation (Task 7) → clean revert (Task 6 Step 3) → solvable with margin (Task 12) — all present.
+- Spec §4 filter order (amended 2026-10-06: the AI label is an attribute, not a filter; issue tasks follow Task 6b): AI label → date preference (sort) → memorisation (Task 7) → clean revert (Task 6 Step 3) → solvable with margin (Task 12) — all present.
 - Spec §9 "only affected test files run during evaluation": Task 9 runs hidden tests only.
 - Line-shift false positives in the probe baseline: matched by file + SQL prefix — Task 5 Step 3.
