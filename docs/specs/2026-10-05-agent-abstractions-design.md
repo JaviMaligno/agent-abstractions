@@ -278,6 +278,12 @@ failed for Codex (median 35, 42, 35, 36 counted turns; max 46, all ≤ 6 min wal
 leaving 9 instead of 13 Codex-passing tasks. Also recorded from the Codex pilot
 (60 runs on A): 0 violations of any kind; the probe recorded only base writers.
 
+**Amendment 2026-10-06 ~19:55 (Javier): only 10 tasks pass the pilot for both
+agents (`docs/pilot-report.md`); instead of 15 tasks × 4 passes the full run uses
+the 10 tasks × 6 passes (60 runs per condition per agent, same planned power).
+The pilot showed 0 violations in 120 condition-A runs, so H1 has little room to
+show a reduction; a possible increase in A⁺ and H2 remain fully testable.**
+
 **Tie-break when more than 15 tasks pass the pilot (decision 2026-10-06,
 recorded before any pilot run; `runs/` holds only the `dummy01` smoke runs).**
 Only tasks that pass the pilot rule (plan Task 12 Step 3) for **both** agents
