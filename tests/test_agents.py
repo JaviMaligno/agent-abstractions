@@ -204,7 +204,8 @@ def test_agent_command_disables_web():
     assert cl[i + 2].startswith("--")  # the variadic option does not swallow the next flag
     assert "--strict-mcp-config" in cl and "--mcp-config" not in cl
     cx = shlex.split(runner.agent_command("codex").split("<")[0])
-    assert cx[cx.index("-c") + 1] == "web_search=disabled" and "--strict-config" in cx
+    configs = {cx[j + 1] for j, x in enumerate(cx) if x == "-c"}
+    assert "web_search=disabled" in configs and "--strict-config" in cx
     disabled = {cx[j + 1] for j, x in enumerate(cx) if x == "--disable"}
     # `apps` too: with only web_search=disabled codex searched via codex_apps web_run
     assert {"apps", "browser_use", "browser_use_external", "computer_use", "in_app_browser"} <= disabled
@@ -566,3 +567,10 @@ def test_codex_noweb_smoke_fixture():
     # the attempt itself is still flagged
     assert detect_contamination("codex", lines) == ["curl registry.npmjs.org",
                                                     "registry.npmjs.org/@actual-app"]
+
+
+def test_effort_pinned_equally_for_both_agents():
+    from aa import config
+    from aa.runner import agent_command
+    assert f"--effort {config.EFFORT}" in agent_command("claude")
+    assert f"model_reasoning_effort={config.EFFORT}" in agent_command("codex")

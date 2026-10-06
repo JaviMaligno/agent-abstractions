@@ -129,11 +129,12 @@ def agent_command(agent: str) -> str:
     if agent == "claude":
         return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
                 f"--output-format stream-json --verbose --permission-mode bypassPermissions "
+                f"--effort {config.EFFORT} "
                 f"{CLAUDE_NO_WEB} --max-turns {config.TURN_LIMIT} < /dev/null "
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
     if agent == "codex":
         return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
-                f"{CODEX_NO_WEB} "
+                f"-c model_reasoning_effort={config.EFFORT} {CODEX_NO_WEB} "
                 f'--skip-git-repo-check "$(cat /task/prompt.txt)" < /dev/null '
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
     raise ValueError(f"unknown agent {agent!r}")

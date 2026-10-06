@@ -14,6 +14,10 @@ CONDITION_PATCHES = {
 }
 AGENTS = ("claude", "codex")
 MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
+# Reasoning effort pinned to the same named level for both agents (Javier,
+# 2026-10-06): with an empty config Claude Code ran an adaptive low effort
+# (median 151 thinking tokens, tests never run) against Codex's ~734.
+EFFORT = "medium"
 WALL_LIMIT_S = 25 * 60
 TURN_LIMIT = 60
 CONCURRENCY = 3
