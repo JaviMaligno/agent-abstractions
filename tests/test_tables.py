@@ -189,3 +189,28 @@ def test_mann_whitney_hand_computed():
     assert p == pytest.approx(0.0809, abs=1e-3)
     assert mann_whitney_u([], [1]) == (0.0, 1.0)
     assert mann_whitney_u([2, 2], [2, 2])[1] == 1.0
+
+
+def test_summarise_splits_by_task_field(tmp_path):
+    root = tmp_path / "runs"
+    for i, row in enumerate(RUNS):
+        r = _result(*row)
+        r["source"] = "issue" if row[1] == "t2" else "mined"
+        r["ai_label"] = None if r["source"] == "issue" else bool(i % 2)
+        r["contaminated"] = row[1] == "t2"
+        _write(root, r)
+    results = tables.load_results(root)
+    by_src = tables.summarise(results, by="source")
+    assert set(by_src) == {"claude | source=issue", "claude | source=mined"}
+    # t1 only: A correct 2/2, AP correct 1/2
+    assert by_src["claude | source=mined"]["rates"]["correct"]["A"]["k"] == 2
+    assert by_src["claude | source=mined"]["rates"]["correct"]["AP"]["k"] == 1
+    assert set(tables.summarise(results, by="ai_label")) == {
+        "claude | ai_label=n/a", "claude | ai_label=false", "claude | ai_label=true"}
+    assert set(tables.summarise(results, by="contaminated")) == {
+        "claude | contaminated=false", "claude | contaminated=true"}
+    with pytest.raises(ValueError):
+        tables.summarise(results, by="nope")
+    out = tmp_path / "out"
+    tables.build(root, out, by="source")
+    assert "## claude | source=issue" in (out / "tables.md").read_text()

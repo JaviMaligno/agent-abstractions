@@ -439,7 +439,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _cmd_tables(args: argparse.Namespace) -> int:
     from aa.tables import build
-    build(args.runs, args.out)
+    build(args.runs, args.out, by=args.by)
     print(args.out / "tables.md")
     return 0
 
@@ -578,6 +578,8 @@ def build_parser() -> argparse.ArgumentParser:
     tb = sub.add_parser("tables", help="write out/tables.md and out/summary.json")
     tb.add_argument("--runs", type=Path, default=config.RUNS)
     tb.add_argument("--out", type=Path, default=config.ROOT / "out")
+    tb.add_argument("--by", choices=("source", "ai_label", "contaminated"), default=None,
+                    help="split every table by this per-task field of result.json")
     tb.set_defaults(func=_cmd_tables)
     return p
 

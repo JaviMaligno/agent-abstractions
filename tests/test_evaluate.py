@@ -330,6 +330,43 @@ def test_contamination_task_ref_from_task_json(env):
     assert r["contamination_markers"] == ["ref:#8392"]
 
 
+# --- per-task fields ---------------------------------------------------------------------------
+
+def test_task_fields_mined_and_issue():
+    mined = evaluate.task_fields({"id": "abc", "ai_label": True})
+    assert mined == {"source": "mined", "ai_label": True, "contaminated": False,
+                     "contaminated_reasons": []}
+    issue = {"id": "issue-1", "kind": "issue", "ai_label": False, "public_fix_pr": False}
+    f = evaluate.task_fields(issue, ledger_entry={"memo_codex": 0.3, "memo_claude": "pending"})
+    assert f["source"] == "issue" and f["ai_label"] is None
+    assert f["contaminated"] is True and f["contaminated_reasons"] == ["memo_codex>=0.25"]
+    # pending Claude value does not count; below threshold does not count
+    f = evaluate.task_fields(issue, ledger_entry={"memo_codex": 0.2, "memo_claude": "pending"},
+                             memo={"claude": {"similarity": None}})
+    assert f["contaminated"] is False
+    f = evaluate.task_fields({**issue, "public_fix_pr": True}, memo={"claude": {"similarity": 0.25}},
+                             contamination_flag=True)
+    assert f["contaminated_reasons"] == ["public_fix_pr", "memo_claude>=0.25", "contamination_flag"]
+    # public_fix_pr only counts on issue tasks
+    assert evaluate.task_fields({"ai_label": False, "public_fix_pr": True})["contaminated"] is False
+
+
+def test_task_fields_reach_result_json(env):
+    tasks = env / "tasks"
+    t = json.loads((tasks / "t01" / "task.json").read_text())
+    t.update({"kind": "issue", "ai_label": None, "public_fix_pr": False})
+    (tasks / "t01" / "task.json").write_text(json.dumps(t))
+    (tasks / "_ledger.json").write_text(json.dumps({"t01": {"source": "issue", "memo_codex": 0.1,
+                                                            "memo_claude": "pending"}}))
+    (tasks / "t01" / "memo.json").write_text(json.dumps({"codex": {"similarity": 0.4}}))
+    r = ev(make_run(env), env, rep=report())
+    assert (r["source"], r["ai_label"], r["contaminated"]) == ("issue", None, True)
+    assert r["contaminated_reasons"] == ["memo_codex>=0.25"]
+    # also on runs that are not evaluated
+    r = ev(make_run(env, cond="AL", status="setup_error"), env)
+    assert r["source"] == "issue" and r["contaminated"] is True
+
+
 # --- test infra ------------------------------------------------------------------------------
 
 def test_eval_script_restores_test_infra_before_both_passes():

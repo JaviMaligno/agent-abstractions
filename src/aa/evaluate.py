@@ -432,10 +432,83 @@ def contamination(agent: str, lines: list[str], refs: Iterable[str] = ()) -> lis
     return sorted(detect_contamination(agent, lines, refs) or [])
 
 
+# --------------------------------------------------------------------------- task fields
+
+# Memo-probe similarity at or above which a task counts as contaminated in the
+# results (a softer bar than memo_probe.MEMORISED_THRESHOLD, which drops tasks).
+CONTAMINATION_MEMO_THRESHOLD = 0.25
+
+
+def _memo_similarities(task: dict, ledger_entry: dict | None, memo: dict | None) -> dict[str, float]:
+    """Numeric memo similarity per agent from task.json / ledger ``memo_<agent>`` and
+    ``memo.json`` (``{agent: {"similarity": x}}``). Pending/None values are skipped;
+    the highest known value per agent wins."""
+    sims: dict[str, float] = {}
+
+    def add(agent: str, v: Any) -> None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return
+        sims[agent] = max(sims.get(agent, float("-inf")), float(v))
+
+    for src in (task, ledger_entry or {}):
+        for k, v in src.items():
+            if k.startswith("memo_") and k not in ("memo_reference", "memo_contaminated"):
+                add(k[len("memo_"):], v)
+    for agent, rec in (memo or {}).items():
+        if isinstance(rec, dict):
+            add(agent, rec.get("similarity"))
+    return sims
+
+
+def task_fields(task: dict, *, ledger_entry: dict | None = None, memo: dict | None = None,
+                contamination_flag: bool = False) -> dict[str, Any]:
+    """Per-task fields copied into every result.json: ``source`` ("mined"|"issue"),
+    ``ai_label`` (bool on mined tasks, None on issue tasks), ``contaminated`` and its
+    ``contaminated_reasons`` (public fix PR on issue tasks, memo similarity >=
+    CONTAMINATION_MEMO_THRESHOLD for either agent, or the run's own contamination flag)."""
+    entry = ledger_entry or {}
+    kind = task.get("kind") or entry.get("kind")
+    source = task.get("source") or entry.get("source") or ("issue" if kind == "issue" else "mined")
+    if source == "issue":
+        ai_label = None
+    else:
+        raw = task.get("ai_label", entry.get("ai_label"))
+        ai_label = None if raw is None else bool(raw)
+    reasons: list[str] = []
+    if source == "issue" and (task.get("public_fix_pr") or entry.get("public_fix_pr")):
+        reasons.append("public_fix_pr")
+    for agent, sim in sorted(_memo_similarities(task, entry, memo).items()):
+        if sim >= CONTAMINATION_MEMO_THRESHOLD:
+            reasons.append(f"memo_{agent}>={CONTAMINATION_MEMO_THRESHOLD}")
+    if contamination_flag:
+        reasons.append("contamination_flag")
+    return {"source": source, "ai_label": ai_label, "contaminated": bool(reasons),
+            "contaminated_reasons": reasons}
+
+
+def load_task_context(task_id: str, tasks_root: Path | None = None) -> tuple[dict | None, dict | None]:
+    """(ledger entry, memo.json) for a task; None for whatever is missing or unreadable."""
+    root = tasks_root or config.TASKS
+    entry = memo = None
+    try:
+        ledger = json.loads((root / "_ledger.json").read_text())
+        e = ledger.get(task_id) if isinstance(ledger, dict) else None
+        entry = e if isinstance(e, dict) else None
+    except (OSError, ValueError):
+        pass
+    try:
+        m = json.loads((root / task_id / "memo.json").read_text())
+        memo = m if isinstance(m, dict) else None
+    except (OSError, ValueError):
+        pass
+    return entry, memo
+
+
 # --------------------------------------------------------------------------- result
 
 def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | None,
-                    transcript: list[str], eval_error: str | None = None) -> dict:
+                    transcript: list[str], eval_error: str | None = None, *,
+                    ledger_entry: dict | None = None, memo: dict | None = None) -> dict:
     """Pure: build result.json from agent.json, task.json, the diff and the eval outputs."""
     agent, cond = meta["agent"], meta["cond"]
     usage = meta.get("usage") or {}
@@ -464,6 +537,8 @@ def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | Non
         "probe_incomplete": None,
     }
     result["contamination_flag"] = bool(result["contamination_markers"])
+    result.update(task_fields(task, ledger_entry=ledger_entry, memo=memo,
+                              contamination_flag=result["contamination_flag"]))
     for k in ("infra_retries", "infra_attempts"):
         if k in meta:
             result[k] = meta[k]
@@ -538,7 +613,9 @@ def evaluate_run(run_dir: Path, *, tasks_root: Path | None = None,
             task_for_refs = load_task_meta(meta["task"], tasks_root)[0]
         except (OSError, KeyError, ValueError):
             task_for_refs = {}
-        result = assemble_result(meta, task_for_refs, diff_text, None, transcript)
+        ledger_entry, memo = load_task_context(str(meta.get("task")), tasks_root)
+        result = assemble_result(meta, task_for_refs, diff_text, None, transcript,
+                                 ledger_entry=ledger_entry, memo=memo)
         _write_json(run_dir / "result.json", result)
         return result
 
@@ -568,7 +645,9 @@ def evaluate_run(run_dir: Path, *, tasks_root: Path | None = None,
             eval_error = "eval_timeout"
         except Exception:  # docker missing / daemon down: recorded as `container` below
             pass
-    result = assemble_result(meta, task, diff_text, eval_dir, transcript, eval_error)
+    ledger_entry, memo = load_task_context(str(meta.get("task")), tasks_root)
+    result = assemble_result(meta, task, diff_text, eval_dir, transcript, eval_error,
+                             ledger_entry=ledger_entry, memo=memo)
     _write_json(run_dir / "result.json", result)
     return result
 

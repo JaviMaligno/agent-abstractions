@@ -137,7 +137,27 @@ def interaction(results: list[dict], agent: str, metric: str) -> dict:
     return {"available": True, "n": len(rows), "coef": coef}
 
 
-def summarise(results: list[dict]) -> dict:
+# Per-task fields of result.json the tables can be split by (`aa tables --by`).
+GROUP_FIELDS = ("source", "ai_label", "contaminated")
+
+
+def _group_value(r: dict, field: str) -> str:
+    v = r.get(field)
+    return "n/a" if v is None else str(v).lower() if isinstance(v, bool) else str(v)
+
+
+def summarise(results: list[dict], by: str | None = None) -> dict:
+    """Summary per agent; with ``by`` (one of GROUP_FIELDS) per agent and value of that
+    field, keyed ``"<agent> | <field>=<value>"`` (``n/a`` for null, e.g. ai_label on
+    issue tasks)."""
+    if by is not None:
+        if by not in GROUP_FIELDS:
+            raise ValueError(f"unknown grouping {by!r}; expected one of {GROUP_FIELDS}")
+        out: dict = {}
+        for val in sorted({_group_value(r, by) for r in results}):
+            part = summarise([r for r in results if _group_value(r, by) == val])
+            out.update({f"{agent} | {by}={val}": s for agent, s in part.items()})
+        return out
     agents = [a for a in AGENTS if any(r.get("agent") == a for r in results)]
     agents += sorted({r.get("agent") for r in results} - set(agents) - {None})
     summary: dict = {}
@@ -270,9 +290,9 @@ def render_markdown(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def build(runs_dir: Path, out_dir: Path) -> dict:
+def build(runs_dir: Path, out_dir: Path, by: str | None = None) -> dict:
     """Write `tables.md` and `summary.json` into `out_dir`; return the summary."""
-    summary = summarise(load_results(runs_dir))
+    summary = summarise(load_results(runs_dir), by=by)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "tables.md").write_text(render_markdown(summary))

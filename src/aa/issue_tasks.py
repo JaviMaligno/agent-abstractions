@@ -86,7 +86,7 @@ def task_meta(issue: int, title: str, date: str, hidden_tests: list[str],
         "sha": "",
         "date": date,
         "subject": title,
-        "ai_label": False,
+        "ai_label": None,  # not applicable: issue tasks carry no [AI] commit label
         "hidden_tests": list(hidden_tests),
         "touched_files": list(touched_files or []),
         "statement_path": "statement.md",
