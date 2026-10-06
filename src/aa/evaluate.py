@@ -49,6 +49,7 @@ from typing import Any
 from aa import config
 from aa.checker import (CONFIG_DST, CONFIG_SRC, PROBE_DST, PROBE_SRC, SEED_CONFIG_DST,
                         SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd, vitest_probe_cmd)
+from aa.agents import task_refs
 from aa.hidden_tests import rewrite_for_condition
 from aa.static_check import Violation, check_diff, probe_violations, read_probe_events
 from aa.suite import parse_vitest_json
@@ -61,6 +62,12 @@ STEP_TIMEOUT_S = 900
 HOST_TIMEOUT_S = 5 * STEP_TIMEOUT_S  # lint, typecheck, clean vitest, probe vitest + slack
 PROBE_REPORT = "probe_report.json"
 CLEAN_DONE = "clean_done"  # written after pass 1: correctness is known even if pass 2 dies
+# Test infrastructure the hidden tests depend on (relative to the Actual checkout).
+# Restored from the image HEAD before both vitest passes (review 4), so an agent
+# that edited the vitest configs or the shared mocks cannot change how the hidden
+# tests run; `agent_touched_test_infra` records whether its diff touched them.
+TEST_INFRA_FILES = (f"{config.LOOT}/vitest.config.ts", f"{config.LOOT}/vitest.web.config.ts")
+TEST_INFRA_DIRS = (f"{config.LOOT}/src/mocks",)
 HIDDEN_SRC = "hidden_src"  # under the eval dir (mounted at /out): staged hidden tests
 TASK_HIDDEN = "hidden"  # under tasks/<id>/: hidden tests as they are at base
 # Kinds that mean "re-implemented something an existing helper already does"
@@ -110,7 +117,15 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
             f"timeout {STEP_TIMEOUT_S} yarn tsgo -b > /out/typecheck.log 2>&1; "
             "echo $? > /out/typecheck_rc",
         ]
+    infra = " ".join(q(p) for p in TEST_INFRA_FILES + TEST_INFRA_DIRS)
     return "\n".join(lines + [
+        # test infra (vitest configs, mocks) back to the image HEAD for both passes,
+        # after lint/typecheck (those judge the agent's tree as it left it)
+        # (paths absent from HEAD are skipped: only test fixtures lack them)
+        f"( cd /work/actual && for p in {infra}; do "
+        'if git cat-file -e HEAD:"$p" 2>/dev/null; then '
+        'rm -rf "$p" && git checkout HEAD -- "$p" || exit 1; fi; done ) 2>> /out/apply.log '
+        "|| { echo test_infra_restore > /out/eval_error; exit 0; }",
         # fast-check seed for both passes (after lint/typecheck, like the probe)
         f"cp /checker/{SEED_SRC.name} {SEED_DST} && "
         f"cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
@@ -180,6 +195,25 @@ def _read_text(p: Path) -> str:
         return p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def diff_files(diff_text: str) -> set[str]:
+    """Paths (old and new side) touched by a unified git diff."""
+    files: set[str] = set()
+    for ln in diff_text.splitlines():
+        if ln.startswith("diff --git "):
+            parts = ln[len("diff --git "):].split(" b/", 1)
+            files.add(parts[0][2:] if parts[0].startswith("a/") else parts[0])
+            if len(parts) == 2:
+                files.add(parts[1])
+        elif ln.startswith(("--- a/", "+++ b/")):
+            files.add(ln[6:].split("\t")[0])
+    return files
+
+
+def touches_test_infra(diff_text: str) -> bool:
+    return any(f in TEST_INFRA_FILES or any(f.startswith(d + "/") for d in TEST_INFRA_DIRS)
+               for f in diff_files(diff_text))
 
 
 def diff_stats(diff_text: str) -> dict[str, int]:
@@ -357,15 +391,16 @@ def extract_trace(agent: str, lines: Iterable[str]) -> dict[str, Any]:
     return {"files_read": files, "first_edit_turn": first_edit, "lint_invocations": lint}
 
 
-def contamination(agent: str, lines: list[str]) -> list[str]:
+def contamination(agent: str, lines: list[str], refs: Iterable[str] = ()) -> list[str]:
     """Upstream-access markers in the agent's actions, from
-    ``aa.agents.detect_contamination(agent, lines)`` (review finding 8). Empty when
-    that function is not available."""
+    ``aa.agents.detect_contamination(agent, lines, refs)`` (review finding 8; ``refs``
+    are the task's upstream PR/issue numbers). Empty when that function is not
+    available."""
     try:
         from aa.agents import detect_contamination  # type: ignore[attr-defined]
     except ImportError:
         return []
-    return sorted(detect_contamination(agent, lines) or [])
+    return sorted(detect_contamination(agent, lines, refs) or [])
 
 
 # --------------------------------------------------------------------------- result
@@ -390,10 +425,11 @@ def assemble_result(meta: dict, task: dict, diff_text: str, eval_dir: Path | Non
         "turns": int(usage.get("turns") or 0), "tool_calls": int(usage.get("tool_calls") or 0),
         "wall_s": meta.get("wall_s"),
         "diff": diff_stats(diff_text),
+        "agent_touched_test_infra": touches_test_infra(diff_text),
         "reimplementation": False,
         "trace": extract_trace(agent, transcript),
         "contamination_flag": False,
-        "contamination_markers": contamination(agent, transcript),
+        "contamination_markers": contamination(agent, transcript, task_refs(task)),
         "eval_error": None,
         "hidden": None,
         "probe_incomplete": None,
@@ -469,7 +505,11 @@ def evaluate_run(run_dir: Path, *, tasks_root: Path | None = None,
     transcript = _read_text(run_dir / "transcript.jsonl").splitlines()
     diff_text = _read_text(run_dir / "diff.patch")
     if status not in EVALUATED:
-        result = assemble_result(meta, {}, diff_text, None, transcript)
+        try:  # only for the contamination refs; the run is not evaluated
+            task_for_refs = load_task_meta(meta["task"], tasks_root)[0]
+        except (OSError, KeyError, ValueError):
+            task_for_refs = {}
+        result = assemble_result(meta, task_for_refs, diff_text, None, transcript)
         _write_json(run_dir / "result.json", result)
         return result
 

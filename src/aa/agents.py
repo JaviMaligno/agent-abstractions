@@ -268,38 +268,95 @@ def parse_stream(agent: str, lines: Iterable[str]) -> tuple[Usage, Outcome]:
 # --------------------------------------------------------------------------- contamination
 
 # The containers have network access (the agents need their APIs). An agent that
-# fetches upstream Actual (the real commit is public) is flagged, not blocked.
-_CONTAMINATION_RE = re.compile(
-    r"github\.com/actualbudget|git\s+clone|raw\.githubusercontent|api\.github\.com",
-    re.IGNORECASE)
+# fetches upstream Actual (the real commit is public, and so are the published
+# @actual-app packages) is flagged, not blocked. Web tools are disabled in real runs
+# (``aa.runner.agent_command``); any web tool use that still shows up is flagged too.
+# (label, pattern): the label is the marker recorded on the run.
+_CONTAMINATION_PATTERNS: list[tuple[str | None, re.Pattern[str]]] = [
+    (None, re.compile(r"github\.com/actualbudget|raw\.githubusercontent|api\.github\.com",
+                      re.IGNORECASE)),
+    ("git {0}", re.compile(r"\bgit\s+(?:-C\s+\S+\s+)?(clone|fetch|remote\s+add)\b",
+                           re.IGNORECASE)),
+    ("npm {0} @actual-app", re.compile(
+        r"(?<!yarn )\bnpm\s+(pack|view|install|info|i)\b[^\n;&|]*@actual-app", re.IGNORECASE)),
+    ("yarn npm info", re.compile(r"\byarn\s+npm\s+info\b", re.IGNORECASE)),
+]
+_CLAUDE_WEB_TOOLS = {"WebSearch", "WebFetch", "web_search", "web_fetch"}
+_CLAUDE_EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+_REF_RE = re.compile(r"#(\d{3,6})\b")
 
 
-def _agent_actions(agent: str, evs: list[dict[str, Any]]) -> Iterable[str]:
-    """Text of what the agent *did* (tool inputs, commands, searches).
+def task_refs(task: dict[str, Any]) -> list[str]:
+    """Upstream PR/issue numbers of a task: ``#NNNN`` in its subject (the merged PR)
+    plus optional ``pr`` / ``issue`` / ``issues`` fields in task.json."""
+    refs = set(_REF_RE.findall(str(task.get("subject") or "")))
+    for k in ("pr", "issue"):
+        if task.get(k):
+            refs.add(str(task[k]).lstrip("#"))
+    for i in task.get("issues") or []:
+        refs.add(str(i).lstrip("#"))
+    return sorted(r for r in refs if r.isdigit())
+
+
+def _agent_actions(agent: str, evs: list[dict[str, Any]]) -> Iterable[tuple[str, str, bool]]:
+    """(tool name, text, is_edit) for what the agent *did* (tool inputs, commands,
+    searches).
 
     Tool results are skipped on purpose: the repository itself mentions
     github.com/actualbudget (README, package.json), so reading a file must not
-    count as contamination.
+    count as contamination. ``is_edit`` marks code written by the agent (Edit/Write
+    inputs, apply_patch), where a bare number is likely just a literal.
     """
     for ev in evs:
         if agent == "claude" and ev.get("type") == "assistant":
             for b in (ev.get("message") or {}).get("content") or []:
                 if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
-                    yield json.dumps(b.get("input"), ensure_ascii=False)
+                    name = str(b.get("name") or "")
+                    yield (name, json.dumps(b.get("input"), ensure_ascii=False),
+                           name in _CLAUDE_EDIT_TOOLS)
         elif agent == "codex" and ev.get("type") in ("item.started", "item.completed"):
             item = ev.get("item") or {}
-            if item.get("type") in _CODEX_TOOL_ITEMS and item.get("type") != "file_change":
+            it = item.get("type")
+            if it in _CODEX_TOOL_ITEMS and it != "file_change":
+                name = str(item.get("name") or it)
+                if it == "mcp_tool_call":  # no MCP server is configured in real runs
+                    name = f"mcp:{item.get('server') or '?'}.{item.get('tool') or '?'}"
                 for k in ("command", "query", "arguments", "input", "action"):
                     if item.get(k) is not None:
                         v = item[k]
-                        yield v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                        yield (name, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False),
+                               name == "apply_patch")
+                if it == "web_search":
+                    yield (name, "", False)
 
 
-def detect_contamination(agent: str, lines: Iterable[str]) -> list[str]:
-    """Distinct upstream-access markers found in the agent's own actions
-    (github.com/actualbudget, git clone, raw.githubusercontent, api.github.com).
-    A non-empty list sets `contamination_flag` on the run."""
+def detect_contamination(agent: str, lines: Iterable[str],
+                         refs: Iterable[str] = ()) -> list[str]:
+    """Distinct upstream-access markers found in the agent's own actions:
+    github.com/actualbudget, raw.githubusercontent, api.github.com, ``git clone`` /
+    ``git fetch`` / ``git remote add``, ``npm pack|view|install|info @actual-app``,
+    ``yarn npm info``, any web tool use (``web:<tool>``, MCP web tools included), any
+    other MCP tool call (``mcp:<tool>``), and the task's upstream
+    PR/issue numbers ``refs`` (``ref:#NNNN``; in edits only as ``#NNNN``, ``pull/NNNN``
+    or ``issues/NNNN``, elsewhere also as a bare number). A non-empty list sets
+    `contamination_flag` on the run."""
     hits: set[str] = set()
-    for text in _agent_actions(agent, _events(lines)):
-        hits.update(m.group(0).lower() for m in _CONTAMINATION_RE.finditer(text))
+    ref_res = [(r, re.compile(rf"(?:#|pull/|issues/|pr\s*){r}(?!\d)", re.IGNORECASE),
+                re.compile(rf"(?<![\d.]){r}(?![\d])")) for r in refs]
+    for name, text, is_edit in _agent_actions(agent, _events(lines)):
+        if name in _CLAUDE_WEB_TOOLS or name == "web_search":
+            hits.add(f"web:{name}")
+        elif name.startswith(("mcp:", "mcp__")):
+            # MCP tools (none configured in real runs; codex_apps exposes web search)
+            hits.add(f"{'web' if 'web' in name.lower() else 'mcp'}:{name.removeprefix('mcp:')}")
+        for label, rx in _CONTAMINATION_PATTERNS:
+            for m in rx.finditer(text):
+                if label is None:
+                    hits.add(m.group(0).lower())
+                else:
+                    g = m.group(1) if rx.groups else ""
+                    hits.add(label.format(re.sub(r"\s+", " ", g.lower())))
+        for r, strong, bare in ref_res:
+            if strong.search(text) or (not is_edit and bare.search(text)):
+                hits.add(f"ref:#{r}")
     return sorted(hits)

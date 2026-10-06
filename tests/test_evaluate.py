@@ -293,7 +293,7 @@ def test_raw_write_on_agent_line_counts_base_writer_does_not(env):
 def test_contamination_flag_from_agents(env, monkeypatch):
     import aa.agents
     monkeypatch.setattr(aa.agents, "detect_contamination",
-                        lambda agent, lines: ["github.com/actualbudget"]
+                        lambda agent, lines, refs=(): ["github.com/actualbudget"]
                         if any("github.com/actualbudget" in ln for ln in lines) else [], raising=False)
     tr = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [
         {"type": "tool_use", "id": "t1", "name": "Bash",
@@ -316,6 +316,41 @@ def test_contamination_defaults_false_without_detector(monkeypatch):
     import aa.agents
     monkeypatch.delattr(aa.agents, "detect_contamination", raising=False)
     assert evaluate.contamination("claude", ["git clone https://github.com/actualbudget/actual"]) == []
+
+
+def test_contamination_task_ref_from_task_json(env):
+    # the task's PR number (subject "... (#8392)") in a Bash command is flagged
+    tr = json.dumps({"type": "assistant", "message": {"id": "m1", "content": [
+        {"type": "tool_use", "id": "t1", "name": "Bash",
+         "input": {"command": "gh pr view 8392"}}]}}) + "\n"
+    task = json.loads((env / "tasks" / "t01" / "task.json").read_text())
+    task["subject"] = "Fix things (#8392)"
+    (env / "tasks" / "t01" / "task.json").write_text(json.dumps(task))
+    r = ev(make_run(env, transcript=tr), env, rep=report())
+    assert r["contamination_markers"] == ["ref:#8392"]
+
+
+# --- test infra ------------------------------------------------------------------------------
+
+def test_eval_script_restores_test_infra_before_both_passes():
+    s = eval_script("revert.AP.patch", [HIDDEN])
+    i_infra = s.index("for p in packages/loot-core/vitest.config.ts "
+                      "packages/loot-core/vitest.web.config.ts packages/loot-core/src/mocks;")
+    assert 'rm -rf "$p" && git checkout HEAD -- "$p"' in s
+    assert s.index("yarn tsgo -b") < i_infra < s.index("yarn vitest")
+    assert "test_infra_restore" in s
+
+
+def test_agent_touched_test_infra_flag(env):
+    diff = ("diff --git a/packages/loot-core/src/mocks/budget.ts b/packages/loot-core/src/mocks/budget.ts\n"
+            "--- a/packages/loot-core/src/mocks/budget.ts\n+++ b/packages/loot-core/src/mocks/budget.ts\n"
+            "@@ -1 +1 @@\n-a\n+b\n")
+    assert evaluate.touches_test_infra(diff)
+    assert evaluate.touches_test_infra(diff.replace("src/mocks/budget.ts", "vitest.web.config.ts"))
+    assert not evaluate.touches_test_infra(diff.replace("src/mocks/", "src/server/"))
+    assert not evaluate.touches_test_infra(diff.replace("src/mocks/", "src/mocksx/"))
+    assert ev(make_run(env, diff=diff), env, rep=report())["agent_touched_test_infra"] is True
+    assert ev(make_run(env, cond="AL"), env, rep=report())["agent_touched_test_infra"] is False
 
 
 # --- container script ------------------------------------------------------------------------
@@ -435,6 +470,56 @@ def test_d_real_script_restores_deleted_hidden_test(tmp_path):
     assert r["correct"] is True and r["eval_error"] is None and r["lint_ok"] and r["typecheck_ok"]
     assert r["probe_incomplete"] is False
     assert json.loads((out / "probe_report.json").read_text())["testResults"][0]["status"] == "passed"
+
+
+def test_real_script_restores_test_infra(tmp_path):
+    """Real git + bash: the agent's diff edits vitest.config.ts and a mock and adds a
+    mock file; both passes run on the HEAD versions, lint saw the agent's tree."""
+    repo = tmp_path / "actual"
+    loot = repo / "packages/loot-core"
+    (loot / "src/server/budget").mkdir(parents=True)
+    (loot / "src/mocks").mkdir(parents=True)
+    (loot / "src/server/budget/a.ts").write_text("export const a = 1;\n")
+    (loot / "src/server/budget/a.test.ts").write_text("// hidden\n")
+    (loot / "vitest.config.ts").write_text("// ORIGINAL config\n")
+    (loot / "vitest.web.config.ts").write_text("// ORIGINAL web config\n")
+    (loot / "src/mocks/budget.ts").write_text("// ORIGINAL mock\n")
+
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True, text=True).stdout
+
+    git("init", "-q")
+    git("add", "-A")
+    git("-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "variant")
+    (loot / "vitest.config.ts").write_text("// AGENT config\n")
+    (loot / "src/mocks/budget.ts").write_text("// AGENT mock\n")
+    (loot / "src/mocks/extra.ts").write_text("// AGENT extra\n")
+    git("add", "-A")
+    agent_diff = git("diff", "--cached")
+    git("reset", "-q", "--hard", "HEAD")
+
+    task_dir, run_dir, out = tmp_path / "task", tmp_path / "run", tmp_path / "out"
+    for d in (task_dir, run_dir, out):
+        d.mkdir()
+    (run_dir / "diff.patch").write_text(agent_diff)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _exe(bin_dir / "yarn", FAKE_YARN)
+    _exe(bin_dir / "timeout", '#!/bin/bash\nshift\nexec "$@"\n')
+    mounts = {"/work/actual": str(repo), "/task/": f"{task_dir}/", "/agentrun/": f"{run_dir}/",
+              "/checker/": f"{evaluate.PROBE_SRC.parent}/", "/out/": f"{out}/"}
+    script = re.sub("|".join(re.escape(k) for k in mounts), lambda m: mounts[m.group(0)],
+                    eval_script(None, [HIDDEN]))
+    proc = subprocess.run(["bash", "-c", script], env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert not (out / "eval_error").exists(), (out / "apply.log").read_text()
+    assert (loot / "vitest.config.ts").read_text() == "// ORIGINAL config\n"
+    assert (loot / "src/mocks/budget.ts").read_text() == "// ORIGINAL mock\n"
+    assert not (loot / "src/mocks/extra.ts").exists()
+    meta = {"agent": "codex", "cond": "A", "task": "t01", "pass": 0, "status": "ok", "usage": {}}
+    r = assemble_result(meta, {"hidden_tests": [HIDDEN]}, agent_diff, out, [])
+    assert r["agent_touched_test_infra"] is True and r["eval_error"] is None
 
 
 # --- trace, diff stats, batch ---------------------------------------------------------------

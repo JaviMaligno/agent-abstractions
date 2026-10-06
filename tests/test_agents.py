@@ -196,6 +196,22 @@ def test_docker_argv_isolation(tmp_path):
     assert c[-1].rstrip().endswith("git diff --cached HEAD > /out/diff.patch")
 
 
+def test_agent_command_disables_web():
+    import shlex
+    cl = shlex.split(runner.agent_command("claude").split("<")[0])
+    i = cl.index("--disallowedTools")
+    assert set(cl[i + 1].split(",")) == {"WebSearch", "WebFetch"}
+    assert cl[i + 2].startswith("--")  # the variadic option does not swallow the next flag
+    assert "--strict-mcp-config" in cl and "--mcp-config" not in cl
+    cx = shlex.split(runner.agent_command("codex").split("<")[0])
+    assert cx[cx.index("-c") + 1] == "web_search=disabled" and "--strict-config" in cx
+    disabled = {cx[j + 1] for j, x in enumerate(cx) if x == "--disable"}
+    # `apps` too: with only web_search=disabled codex searched via codex_apps web_run
+    assert {"apps", "browser_use", "browser_use_external", "computer_use", "in_app_browser"} <= disabled
+    assert "shell_tool" not in disabled  # the agent still needs its shell
+    assert cx.index("-c") < cx.index("--skip-git-repo-check")  # options before the prompt
+
+
 @pytest.mark.parametrize("agent", ["claude", "codex"])
 def test_container_script_patch_from_stdin_and_fresh_history(agent):
     script = runner.container_script(agent)
@@ -413,4 +429,50 @@ def test_contamination_codex_command_and_websearch():
                                             "query": "raw.githubusercontent.com actual util.ts"}},
         {"type": "item.completed", "item": {"id": "i3", "type": "agent_message",
                                             "text": "I did not git clone anything"}})
-    assert detect_contamination("codex", lines) == ["api.github.com", "raw.githubusercontent"]
+    assert detect_contamination("codex", lines) == ["api.github.com", "raw.githubusercontent",
+                                                    "web:web_search"]
+
+
+def test_contamination_registry_git_and_web_tools():
+    cmds = ["npm view @actual-app/api versions", "npm pack @actual-app/crdt@2.1.0",
+            "npm install --no-save @actual-app/web", "yarn npm info @actual-app/api",
+            "git fetch origin", "git -C /tmp/x remote add up https://x", "git status",
+            "npm view lodash"]
+    lines = _cl({"type": "assistant", "message": {"id": "m1", "content": [
+        {"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": c}}
+        for i, c in enumerate(cmds)] + [
+        {"type": "tool_use", "id": "w1", "name": "WebSearch", "input": {"query": "budget"}},
+        {"type": "server_tool_use", "id": "w2", "name": "web_fetch", "input": {"url": "https://x"}}]}})
+    assert detect_contamination("claude", lines) == [
+        "git fetch", "git remote add", "npm install @actual-app", "npm pack @actual-app",
+        "npm view @actual-app", "web:WebSearch", "web:web_fetch", "yarn npm info"]
+
+
+def test_contamination_task_refs():
+    from aa.agents import task_refs
+    assert task_refs({"subject": "Fix sync (#8392)", "issues": ["#8100"]}) == ["8100", "8392"]
+    assert task_refs({"subject": "no number"}) == []
+    bash = lambda c: {"type": "tool_use", "id": c, "name": "Bash", "input": {"command": c}}  # noqa: E731
+    edit = {"type": "tool_use", "id": "e", "name": "Edit",
+            "input": {"file_path": "a.ts", "old_string": "x", "new_string": "amount: 8392"}}
+    msg = lambda *b: _cl({"type": "assistant", "message": {"id": "m", "content": list(b)}})  # noqa: E731
+    assert detect_contamination("claude", msg(bash("gh pr view 8392")), ["8392"]) == ["ref:#8392"]
+    assert detect_contamination("claude", msg(bash("grep -rn '#8392' .")), ["8392"]) == ["ref:#8392"]
+    # a bare number in code the agent writes is just a literal; 83920 / 1.8392 never match
+    assert detect_contamination("claude", msg(edit, bash("echo 83920 1.8392")), ["8392"]) == []
+    cx = _cl({"type": "item.completed", "item": {"id": "i1", "type": "web_search",
+                                                 "query": "actual budget pull/8392"}})
+    assert detect_contamination("codex", cx, ["8392"]) == ["ref:#8392", "web:web_search"]
+
+
+def test_contamination_mcp_web_tools():
+    # the real codex item seen when only web_search=disabled was set (2026-10-06)
+    cx = _cl({"type": "item.completed", "item": {
+        "id": "item_1", "type": "mcp_tool_call", "server": "codex_apps", "tool": "search_service.web_run",
+        "arguments": {"system2_search_query": [{"q": "latest release Actual Budget"}]}}},
+        {"type": "item.completed", "item": {"id": "i2", "type": "mcp_tool_call", "server": "s",
+                                            "tool": "lookup", "arguments": {}}})
+    assert detect_contamination("codex", cx) == ["mcp:s.lookup", "web:codex_apps.search_service.web_run"]
+    cl = _cl({"type": "assistant", "message": {"id": "m", "content": [
+        {"type": "tool_use", "id": "t", "name": "mcp__srv__web_fetch", "input": {}}]}})
+    assert detect_contamination("claude", cl) == ["web:mcp__srv__web_fetch"]

@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from aa import config
-from aa.agents import Outcome, Usage, detect_contamination, parse_stream
+from aa.agents import Outcome, Usage, detect_contamination, parse_stream, task_refs
 
 DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
 INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
@@ -108,16 +108,31 @@ def render_prompt(statement: str) -> str:
 
 # --------------------------------------------------------------------------- commands
 
+# No web for agents in real runs (review 4): the container has network (the CLIs
+# need their APIs) and the upstream fix is public. Claude: the web tools are
+# disallowed and no MCP server is loaded (`claude --help`, 2.1.289: --disallowedTools,
+# --strict-mcp-config without --mcp-config). Codex: web search off AND the `apps`
+# feature off -- with only web_search=disabled, codex 0.159.3 still searched the web
+# through its codex_apps MCP connector (search_service.web_run; verification run
+# 2026-10-06) -- plus the browser/computer features (the memo probe's switches, shell
+# kept); --strict-config is safe because CODEX_HOME holds only auth.json.
+CLAUDE_NO_WEB = "--disallowedTools WebSearch,WebFetch --strict-mcp-config"
+CODEX_NO_WEB = ("--strict-config -c web_search=disabled --disable apps --disable browser_use "
+                "--disable browser_use_external --disable computer_use --disable in_app_browser "
+                "--disable image_generation")
+
+
 def agent_command(agent: str) -> str:
     """Shell command that runs the agent inside the container, stdout -> /out/transcript.jsonl."""
     model = config.MODELS[agent]
     if agent == "claude":
         return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
                 f"--output-format stream-json --verbose --permission-mode bypassPermissions "
-                f"--max-turns {config.TURN_LIMIT} < /dev/null "
+                f"{CLAUDE_NO_WEB} --max-turns {config.TURN_LIMIT} < /dev/null "
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
     if agent == "codex":
         return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
+                f"{CODEX_NO_WEB} "
                 f'--skip-git-repo-check "$(cat /task/prompt.txt)" < /dev/null '
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
     raise ValueError(f"unknown agent {agent!r}")
@@ -217,10 +232,14 @@ def classify_setup(setup_ok: bool, docker_rc: int | None) -> str | None:
     return "setup_error"
 
 
+def task_meta(task_id: str, tasks_root: Path | None = None) -> dict:
+    return json.loads(((tasks_root or config.TASKS) / task_id / "task.json").read_text())
+
+
 def task_inputs(task_id: str, cond: str, tasks_root: Path | None = None) -> tuple[str, bytes]:
     """(prompt text, revert patch bytes) for one task and condition, from task.json."""
     src = (tasks_root or config.TASKS) / task_id
-    meta = json.loads((src / "task.json").read_text())
+    meta = task_meta(task_id, tasks_root)
     patch_name = meta["per_condition"][cond]["revert_patch"]
     statement = src / (meta.get("statement_path") or "statement.md")
     return render_prompt(statement.read_text()), (src / patch_name).read_bytes()
@@ -283,7 +302,7 @@ def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: i
     usage, outcome = parse_stream(agent, lines)
     status = classify_setup((out / "setup_ok").exists(), docker_rc) \
         or classify_status(outcome, exit_code, usage)
-    hits = detect_contamination(agent, lines)
+    hits = detect_contamination(agent, lines, task_refs(task_meta(task_id, tasks_root)))
     _write_agent_json(out, base | {
         "status": status, "outcome": outcome, "exit_code": exit_code,
         "docker_rc": docker_rc,
