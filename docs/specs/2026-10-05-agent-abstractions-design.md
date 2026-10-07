@@ -519,3 +519,16 @@ estimate is given before each batch, including the pilot.
   `version`/`versionNonce`), only after phase 1 is closed.
 - Phase 2 models (Opus 5.5, gpt-6.1-sol).
 - Claim 3: unwinding a bad abstraction.
+
+### Amendment 2026-10-07 — hard-task arm (Javier)
+
+Phase 1 (docs/results-phase1.md) used the 10 tasks that passed the pilot's
+margin rule, which by construction removes the tasks where agents struggle —
+exactly where shortcuts might appear. Decided after phase 1 and before running
+it: a second arm runs the **10 eligible tasks that failed the margin rule** (041f9f3b6e, 35e04473aa, 9788bb123a, df4dc0d6cc, f78a6fa041, issue-3218, issue-5012, issue-5694, issue-8855, issue-8857)
+on the same frozen A⁺, lint sets, checker, prompt, effort (medium) and models,
+10 tasks × 6 passes × 4 conditions × 2 agents, in `runs-hard/`. Analysed and
+reported separately from phase 1 (not pooled). Timeouts count as not correct,
+as in phase 1. The pilot already showed 0 violations in condition A on these
+tasks (60 runs per agent); this arm tests whether A⁺ / lint change that under
+pressure, and H2 on harder tasks.
