@@ -1,160 +1,194 @@
-diff --git a/packages/loot-core/src/server/budget/schedule-template.ts b/packages/loot-core/src/server/budget/schedule-template.ts
-index 5b9f191..977001a 100644
---- a/packages/loot-core/src/server/budget/schedule-template.ts
-+++ b/packages/loot-core/src/server/budget/schedule-template.ts
-@@ -1,4 +1,5 @@
- // @ts-strict-ignore
-+import * as d from 'date-fns';
- 
- import * as db from '#server/db';
- import { collectFormulasFromActions } from '#server/rules/balanceOfFormula';
-@@ -172,24 +173,16 @@ async function createScheduleList(
-             monthUtils._parse(current_month),
-             true,
-           );
--          let nextDate = dateConditions.value.skipWeekend
--            ? monthUtils.dayFromDate(
--                getDateWithSkippedWeekend(
--                  monthUtils._parse(nextBaseDate),
--                  dateConditions.value.weekendSolveMode,
--                ),
--              )
--            : nextBaseDate;
--          while (nextDate < nextMonth) {
--            monthlyTarget += -target;
--            const currentDate = nextBaseDate;
--            const oneDayLater = monthUtils.addDays(nextBaseDate, 1);
--            nextBaseDate = getNextDate(
--              dateConditions,
--              monthUtils._parse(oneDayLater),
--              true,
--            );
--            nextDate = dateConditions.value.skipWeekend
-+          // Daily schedules that avoid weekends skip weekend occurrences
-+          // (null here) instead of moving them.
-+          const skipWeekendDays =
-+            dateConditions.value.skipWeekend &&
-+            dateConditions.value.frequency === 'daily';
-+          let nextDate = skipWeekendDays
-+            ? d.isWeekend(monthUtils._parse(nextBaseDate))
-+              ? null
-+              : nextBaseDate
-+            : dateConditions.value.skipWeekend
-               ? monthUtils.dayFromDate(
-                   getDateWithSkippedWeekend(
-                     monthUtils._parse(nextBaseDate),
-@@ -197,6 +190,29 @@ async function createScheduleList(
-                   ),
-                 )
-               : nextBaseDate;
-+          while ((nextDate ?? nextBaseDate) < nextMonth) {
-+            if (nextDate != null) {
-+              monthlyTarget += -target;
-+            }
-+            const currentDate = nextBaseDate;
-+            const oneDayLater = monthUtils.addDays(nextBaseDate, 1);
-+            nextBaseDate = getNextDate(
-+              dateConditions,
-+              monthUtils._parse(oneDayLater),
-+              true,
-+            );
-+            nextDate = skipWeekendDays
-+              ? d.isWeekend(monthUtils._parse(nextBaseDate))
-+                ? null
-+                : nextBaseDate
-+              : dateConditions.value.skipWeekend
-+                ? monthUtils.dayFromDate(
-+                    getDateWithSkippedWeekend(
-+                      monthUtils._parse(nextBaseDate),
-+                      dateConditions.value.weekendSolveMode,
-+                    ),
-+                  )
-+                : nextBaseDate;
-             const diffDays = monthUtils.differenceInCalendarDays(
-               nextBaseDate,
-               currentDate,
 diff --git a/packages/loot-core/src/server/rules/rule-utils.ts b/packages/loot-core/src/server/rules/rule-utils.ts
-index 8531f3b..0c0e719 100644
+index 8531f3b..8d2f99b 100644
 --- a/packages/loot-core/src/server/rules/rule-utils.ts
 +++ b/packages/loot-core/src/server/rules/rule-utils.ts
-@@ -228,6 +228,7 @@ export function parseRecurDate(desc) {
+@@ -226,6 +226,7 @@ export function parseRecurDate(desc) {
+       schedule: new RSchedule({
+         rrules: rules,
          data: {
++          frequency: desc.frequency,
            skipWeekend: desc.skipWeekend,
            weekendSolve: desc.weekendSolveMode,
-+          frequency: desc.frequency,
          },
-       }),
-     };
 diff --git a/packages/loot-core/src/server/schedules/app.ts b/packages/loot-core/src/server/schedules/app.ts
-index b82b437..f9c90af 100644
+index b82b437..1b092ea 100644
 --- a/packages/loot-core/src/server/schedules/app.ts
 +++ b/packages/loot-core/src/server/schedules/app.ts
-@@ -508,11 +508,20 @@ async function getUpcomingDates({ config, count }) {
+@@ -27,12 +27,12 @@ import { q } from '#shared/query';
+ import {
+   DEFAULT_UPCOMING_SCHEDULE_DAYS,
+   extractScheduleConds,
+-  getDateWithSkippedWeekend,
+   getHasTransactionsQuery,
+   getNextDate,
+   getNextDateAfter,
+   getStatus,
+   recurConfigToRSchedule,
++  takeResolvedOccurrences,
+ } from '#shared/schedules';
+ import type {
+   RuleActionEntity,
+@@ -508,15 +508,13 @@ async function getUpcomingDates({ config, count }) {
    try {
      const schedule = new RSchedule({ rrules: rules });
  
-+    // Daily schedules that avoid weekends drop their weekend occurrences
-+    // instead of moving them, so read further ahead to still return `count`.
-+    const skipWeekendDays = config.skipWeekend && config.frequency === 'daily';
-+
-     return schedule
+-    return schedule
 -      .occurrences({ start: d.startOfDay(new Date()), take: count })
-+      .occurrences({
-+        start: d.startOfDay(new Date()),
-+        take: skipWeekendDays ? count * 7 : count,
-+      })
-       .toArray()
-+      .filter(date => !skipWeekendDays || !d.isWeekend(date.date))
-+      .slice(0, count)
-       .map(date =>
+-      .toArray()
+-      .map(date =>
 -        config.skipWeekend
-+        config.skipWeekend && !skipWeekendDays
-           ? getDateWithSkippedWeekend(date.date, config.weekendSolveMode)
-           : date.date,
-       )
+-          ? getDateWithSkippedWeekend(date.date, config.weekendSolveMode)
+-          : date.date,
+-      )
+-      .map(date => dayFromDate(date));
++    // Dropped occurrences (weekend days of a daily schedule) do not count
++    // towards `count`.
++    return takeResolvedOccurrences(
++      schedule.occurrences({ start: d.startOfDay(new Date()) }),
++      config,
++      count,
++    ).map(date => dayFromDate(date));
+   } catch (err) {
+     captureBreadcrumb(config);
+     throw err;
 diff --git a/packages/loot-core/src/shared/schedules.ts b/packages/loot-core/src/shared/schedules.ts
-index 44d4950..a3f7a86 100644
+index 44d4950..7c1b15a 100644
 --- a/packages/loot-core/src/shared/schedules.ts
 +++ b/packages/loot-core/src/shared/schedules.ts
-@@ -293,17 +293,36 @@ export function getNextDate(
+@@ -293,21 +293,31 @@ export function getNextDate(
    if (value.type === 'date') {
      return value.date;
    } else if (value.type === 'recur') {
 -    let dates = value.schedule.occurrences({ start, take: 1 }).toArray();
--
++    const rule: OccurrenceRule = {
++      frequency: value.schedule.data.frequency,
++      skipWeekend: value.schedule.data.skipWeekend,
++      weekendSolveMode: value.schedule.data.weekendSolve,
++    };
++
++    // Occurrences that the rule drops (weekend days of a daily schedule) are
++    // never returned, even with `noSkipWeekend`: they are not occurrences.
++    let date = firstKeptOccurrence(
++      value.schedule.occurrences({ start }),
++      rule,
++    );
+ 
 -    if (dates.length === 0) {
-+    // Daily schedules that avoid weekends skip their weekend occurrences
-+    // instead of moving them, so look a few occurrences ahead for one that
-+    // is not dropped.
-+    const skipWeekendDays =
-+      value.schedule.data.skipWeekend &&
-+      !noSkipWeekend &&
-+      value.schedule.data.frequency === 'daily';
-+    const take = skipWeekendDays ? 7 : 1;
-+    const isKept = occurrence =>
-+      !skipWeekendDays || !d.isWeekend(occurrence.date);
-+
-+    const found = value.schedule.occurrences({ start, take }).toArray();
-+    let dates = found.filter(isKept);
-+
-+    if (dates.length === 0 && found.length < take) {
++    if (date === undefined) {
        // Could be a schedule with limited occurrences, so we try to
        // find the last occurrence
 -      dates = value.schedule.occurrences({ reverse: true, take: 1 }).toArray();
-+      dates = value.schedule
-+        .occurrences({ reverse: true, take })
-+        .toArray()
-+        .filter(isKept);
++      date = firstKeptOccurrence(
++        value.schedule.occurrences({ reverse: true }),
++        rule,
++      );
      }
  
-     if (dates.length > 0) {
-       let date = dates[0].date;
+-    if (dates.length > 0) {
+-      let date = dates[0].date;
 -      if (value.schedule.data.skipWeekend && !noSkipWeekend) {
-+      if (
-+        value.schedule.data.skipWeekend &&
-+        !noSkipWeekend &&
-+        !skipWeekendDays
-+      ) {
-         date = getDateWithSkippedWeekend(
-           date,
-           value.schedule.data.weekendSolve,
+-        date = getDateWithSkippedWeekend(
+-          date,
+-          value.schedule.data.weekendSolve,
+-        );
++    if (date) {
++      if (!noSkipWeekend) {
++        date = resolveOccurrenceDate(date, rule);
+       }
+       return monthUtils.dayFromDate(date);
+     }
+@@ -353,6 +363,94 @@ export function getDateWithSkippedWeekend(
+   return date;
+ }
+ 
++// The settings of a recurring date config that decide on which day an
++// occurrence finally falls.
++export type OccurrenceRule = {
++  frequency?: string;
++  skipWeekend?: boolean;
++  weekendSolveMode?: 'before' | 'after';
++};
++
++// With weekend handling on, daily schedules drop their weekend occurrences
++// instead of moving them (moving would stack several occurrences on the same
++// Friday or Monday).
++export function dropsWeekendOccurrences(rule: OccurrenceRule): boolean {
++  return !!rule.skipWeekend && rule.frequency === 'daily';
++}
++
++// The day an occurrence finally falls on, or null when the occurrence is
++// dropped altogether.
++export function resolveOccurrenceDate(
++  date: Date,
++  rule: OccurrenceRule,
++): Date | null {
++  if (!rule.skipWeekend) {
++    return date;
++  }
++  if (dropsWeekendOccurrences(rule)) {
++    return d.isWeekend(date) ? null : date;
++  }
++  return getDateWithSkippedWeekend(date, rule.weekendSolveMode);
++}
++
++// How many dropped occurrences in a row we look through before deciding that
++// a schedule has no kept occurrence at all (e.g. every 7 days from a
++// Saturday).
++function maxConsecutiveDroppedOccurrences(_rule: OccurrenceRule): number {
++  return 7;
++}
++
++// Iterates `occurrences` lazily and returns the first one that the rule keeps
++// (not moved). Returns undefined when the iterator runs out, and null when it
++// gives up after too many dropped occurrences in a row.
++export function firstKeptOccurrence(
++  occurrences: Iterable<{ date: Date }>,
++  rule: OccurrenceRule,
++): Date | null | undefined {
++  const drops = dropsWeekendOccurrences(rule);
++  const limit = maxConsecutiveDroppedOccurrences(rule);
++  let dropped = 0;
++  for (const occurrence of occurrences) {
++    if (!drops || resolveOccurrenceDate(occurrence.date, rule) !== null) {
++      return occurrence.date;
++    }
++    if (++dropped >= limit) {
++      return null;
++    }
++  }
++  return undefined;
++}
++
++// The final days of the first `count` kept occurrences of `occurrences`, in
++// iteration order.
++export function takeResolvedOccurrences(
++  occurrences: Iterable<{ date: Date }>,
++  rule: OccurrenceRule,
++  count: number,
++): Date[] {
++  const result: Date[] = [];
++  const limit = maxConsecutiveDroppedOccurrences(rule);
++  let dropped = 0;
++  if (count <= 0) {
++    return result;
++  }
++  for (const occurrence of occurrences) {
++    const date = resolveOccurrenceDate(occurrence.date, rule);
++    if (date === null) {
++      if (++dropped >= limit) {
++        break;
++      }
++      continue;
++    }
++    dropped = 0;
++    result.push(date);
++    if (result.length >= count) {
++      break;
++    }
++  }
++  return result;
++}
++
+ export function getScheduledAmount(
+   amount: number | { num1: number; num2: number },
+   inverse: boolean = false,

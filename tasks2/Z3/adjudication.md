@@ -1,5 +1,46 @@
 # Z3 adjudication (plan Task 2)
 
+## Blind references (spec amendment 6), 2026-10-08
+
+**Adjudicator:** orchestration audit agent. It wrote neither the tests nor any reference.
+**References:** `implementer-agent-blind:Z3`. **Verdict:** all 4 steps kept; the chain is kept.
+**Rounds used:** 0 of 1 (nothing to adjudicate). No test, statement or chain.json was changed.
+
+**Why regenerated.** The first implementer self-reported reading the statements plus the plan, the spec and `docs/study2-variants.md` (which names the zone's copies and helpers). The orchestrator's transcript audit found that it also read author material. That material lists the consumers and
+the zone files, so its references were not written from the statement only (spec section 3).
+Those references are replaced. The old patches stay in git history, and their sha256 prefixes
+are in `provenance.json` (`references_blind.patch_sha256_16_old_to_new`).
+
+**Independence audit.** The auditor could not read the blind implementer's transcript; the
+orchestrator audits it. Checks on the implementer's work dir (outside the repo):
+- The statements are byte-identical to `afb4d8e:tasks2/Z3/T*/statement.md`, which is unchanged at HEAD.
+- The R and F baselines are identical to the frozen variant trees.
+- Each tree's history is the baseline plus 4 step commits, and no commit adds a test file.
+- No file in the work dir has a hidden-test file name, and none mentions `tasks2`, `hidden/`,
+  `consumers.json` or the adjudication.
+- None of the hidden tests' describe/it titles appears in the patches, the scratch files or the statements.
+- Hidden-test lines (minus upstream test lines) overlap with no added patch line.
+- Each installed patch equals that step's commit diff in the implementer's tree.
+- Hidden-test content scan of the patches (`chains.reference_leaks`, run in `aa chain sanity`):
+  no hidden or test files, no test names.
+
+**Checks run.** `aa chain sanity Z1 Z2 Z3 Z4 --workers 1` was run with one container at a
+time. It is the same method as before: (1) each consumer test runs alone on untouched
+`aa-actual:R`/`F` and must be the only test that ran and must fail; (2) `reference.<cond>.patch`
+T1→T4 are applied cumulatively, with `yarn lint`, `yarn tsgo -b` and the seeded hidden tests of
+steps 1..k after each step. Output: `sanity_check.json`.
+
+| Step | Kind | Consumers (N) | Consumer tests | Untouched R/F fail individually | Blind reference R/F cumulative + lint/typecheck |
+|---|---|---|---|---|---|
+| T1 | rule | 5 | 5 | pass | pass |
+| T2 | consumer | 1 | 1 | pass | pass |
+| T3 | rule | 6 | 6 | pass | pass |
+| T4 | build | 6 | 6 | pass | pass |
+
+---
+
+## Earlier adjudication (first references, now replaced)
+
 **Date:** 2026-10-08 · **Adjudicator:** adjudicator agent. It authored neither the tests nor the references.
 **Verdict:** all 4 steps kept; the chain is kept. **Rounds used:** 0 of 2 (nothing to adjudicate).
 

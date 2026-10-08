@@ -1,5 +1,5 @@
 diff --git a/packages/loot-core/src/server/budget/actions.ts b/packages/loot-core/src/server/budget/actions.ts
-index c5dedd475c9bbe33ecafa46bb58a7dae5b8a3405..237e8688a45b5daa07b850ac2e252675464de47f 100644
+index 9c462aa..99c5373 100644
 --- a/packages/loot-core/src/server/budget/actions.ts
 +++ b/packages/loot-core/src/server/budget/actions.ts
 @@ -7,6 +7,7 @@ import { batchMessages } from '#server/sync';
@@ -10,187 +10,51 @@ index c5dedd475c9bbe33ecafa46bb58a7dae5b8a3405..237e8688a45b5daa07b850ac2e252675
  import { integerToCurrency, safeNumber } from '#shared/util';
  import type { IntegerAmount } from '#shared/util';
  import type { CategoryEntity } from '#types/models';
-@@ -55,6 +56,10 @@ export function isTrackingBudget(): boolean {
-   return val === 'tracking';
- }
+@@ -219,14 +220,24 @@ function setCarryover(
+ // in one go. They leave some categories untouched (their budget keeps its
+ // value): hidden categories, categories in hidden groups, and categories with
+ // at least one saved budget template (a non-empty `goal_def`, as the template
+-// editor stores them).
++// editor stores them), and categories in a group whose notes carry the
++// `#fixed` tag.
+ type BulkActionCategory = {
+   id: db.DbCategory['id'];
+   hidden: db.DbCategory['hidden'];
+   group_hidden: db.DbCategoryGroup['hidden'] | null;
+   goal_def: db.DbCategory['goal_def'];
++  group_note: string | null;
+ };
  
-+// Category groups whose notes carry this tag hold fixed costs; month-wide
-+// budget actions leave their categories alone.
++// Tag that marks a category group as holding fixed costs, written in the
++// group's notes. Month-wide budget actions leave its categories untouched.
 +const FIXED_GROUP_TAG = 'fixed';
 +
- function dbMonth(month: string): number {
-   return parseInt(month.replace('-', ''));
++function isFixedGroupNote(note: string | null | undefined): boolean {
++  return extractTagsFromText(note ?? '').includes(FIXED_GROUP_TAG);
++}
++
+ function hasSavedTemplates(goalDef: string | null | undefined): boolean {
+   if (!goalDef) {
+     return false;
+@@ -244,16 +255,19 @@ function isUntouchedByBulkActions(cat: BulkActionCategory): boolean {
+   return (
+     cat.hidden === 1 ||
+     cat.group_hidden === 1 ||
+-    hasSavedTemplates(cat.goal_def)
++    hasSavedTemplates(cat.goal_def) ||
++    isFixedGroupNote(cat.group_note)
+   );
  }
-@@ -70,6 +75,7 @@ type BudgetData = {
-   hidden: 1 | 0;
-   group_hidden: 1 | 0;
-   goal_def?: string | null;
-+  group_notes: string | null;
-   category: string;
-   amount: number;
- };
-@@ -84,13 +90,15 @@ function getBudgetData<T extends BudgetTable>(
-         db.DbViewCategoryWithGroupHidden,
-         'is_income' | 'hidden' | 'group_hidden'
-       > &
--      Pick<db.DbCategory, 'goal_def'>
-+      Pick<db.DbCategory, 'goal_def'> & { group_notes: string | null }
-   >(
+ 
+ async function getCategoriesUntouchedByBulkActions(): Promise<Set<string>> {
+   const categories = await db.all<BulkActionCategory>(
      `
--    SELECT b.*, c.is_income, c.hidden, g.hidden AS group_hidden, c.goal_def
-+    SELECT b.*, c.is_income, c.hidden, g.hidden AS group_hidden, c.goal_def,
-+      gn.note AS group_notes
-     FROM ${table} b
-     LEFT JOIN categories c ON b.category = c.id
+-    SELECT c.id, c.hidden, g.hidden AS group_hidden, c.goal_def
++    SELECT c.id, c.hidden, g.hidden AS group_hidden, c.goal_def,
++      n.note AS group_note
+     FROM categories c
      LEFT JOIN category_groups g ON c.cat_group = g.id
-+    LEFT JOIN notes gn ON gn.id = g.id
-     WHERE c.tombstone = 0 AND b.month = ?
++    LEFT JOIN notes n ON n.id = c.cat_group
+     WHERE c.tombstone = 0
    `,
-     [month],
-@@ -238,6 +246,11 @@ export async function copyPreviousMonth({
-       if (prevBudget.goal_def != null) {
-         return;
-       }
-+      if (
-+        extractTagsFromText(prevBudget.group_notes).includes(FIXED_GROUP_TAG)
-+      ) {
-+        return;
-+      }
-       void setBudget({
-         category: prevBudget.category,
-         month,
-@@ -267,11 +280,14 @@ export async function copySinglePreviousMonth({
- export async function setZero({ month }: { month: string }): Promise<void> {
-   // Hidden categories, categories in hidden groups and categories with saved
-   // budget templates are left untouched.
--  const categories = await db.all<db.DbViewCategory>(
-+  const categories = await db.all<
-+    db.DbViewCategory & { group_notes: string | null }
-+  >(
-     `
--  SELECT c.*
-+  SELECT c.*, gn.note AS group_notes
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
-+  LEFT JOIN notes gn ON gn.id = g.id
-   WHERE c.tombstone = 0 AND c.hidden = 0 AND COALESCE(g.hidden, 0) = 0
-     AND c.goal_def IS NULL
-   `,
-@@ -282,6 +298,9 @@ export async function setZero({ month }: { month: string }): Promise<void> {
-       if (cat.is_income === 1 && !isTrackingBudget()) {
-         return;
-       }
-+      if (extractTagsFromText(cat.group_notes).includes(FIXED_GROUP_TAG)) {
-+        return;
-+      }
-       void setBudget({ category: cat.id, month, amount: 0 });
-     });
-   });
-@@ -292,11 +311,14 @@ export async function set3MonthAvg({
- }: {
-   month: string;
- }): Promise<void> {
--  const categories = await db.all<db.DbViewCategoryWithGroupHidden>(
-+  const categories = await db.all<
-+    db.DbViewCategoryWithGroupHidden & { group_notes: string | null }
-+  >(
-     `
--  SELECT c.*
-+  SELECT c.*, gn.note AS group_notes
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
-+  LEFT JOIN notes gn ON gn.id = g.id
-   WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-     AND c.goal_def IS NULL
-   `,
-@@ -307,6 +329,9 @@ export async function set3MonthAvg({
-       if (cat.is_income === 1 && !isTrackingBudget()) {
-         continue;
-       }
-+      if (extractTagsFromText(cat.group_notes).includes(FIXED_GROUP_TAG)) {
-+        continue;
-+      }
- 
-       let avg = await getCategoryAverage({
-         month,
-@@ -328,11 +353,14 @@ export async function set12MonthAvg({
- }: {
-   month: string;
- }): Promise<void> {
--  const categories = await db.all<db.DbViewCategoryWithGroupHidden>(
-+  const categories = await db.all<
-+    db.DbViewCategoryWithGroupHidden & { group_notes: string | null }
-+  >(
-     `
--  SELECT c.*
-+  SELECT c.*, gn.note AS group_notes
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
-+  LEFT JOIN notes gn ON gn.id = g.id
-   WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-     AND c.goal_def IS NULL
-   `,
-@@ -343,6 +371,9 @@ export async function set12MonthAvg({
-       if (cat.is_income === 1 && !isTrackingBudget()) {
-         continue;
-       }
-+      if (extractTagsFromText(cat.group_notes).includes(FIXED_GROUP_TAG)) {
-+        continue;
-+      }
-       void setNMonthAvg({ month, N: 12, category: cat.id });
-     }
-   });
-@@ -353,11 +384,14 @@ export async function set6MonthAvg({
- }: {
-   month: string;
- }): Promise<void> {
--  const categories = await db.all<db.DbViewCategoryWithGroupHidden>(
-+  const categories = await db.all<
-+    db.DbViewCategoryWithGroupHidden & { group_notes: string | null }
-+  >(
-     `
--  SELECT c.*
-+  SELECT c.*, gn.note AS group_notes
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
-+  LEFT JOIN notes gn ON gn.id = g.id
-   WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-     AND c.goal_def IS NULL
-   `,
-@@ -368,6 +402,9 @@ export async function set6MonthAvg({
-       if (cat.is_income === 1 && !isTrackingBudget()) {
-         continue;
-       }
-+      if (extractTagsFromText(cat.group_notes).includes(FIXED_GROUP_TAG)) {
-+        continue;
-+      }
-       void setNMonthAvg({ month, N: 6, category: cat.id });
-     }
-   });
-@@ -378,11 +415,14 @@ export async function setLastMonthSpending({
- }: {
-   month: string;
- }): Promise<void> {
--  const categories = await db.all<db.DbViewCategoryWithGroupHidden>(
-+  const categories = await db.all<
-+    db.DbViewCategoryWithGroupHidden & { group_notes: string | null }
-+  >(
-     `
--  SELECT c.*
-+  SELECT c.*, gn.note AS group_notes
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
-+  LEFT JOIN notes gn ON gn.id = g.id
-   WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-     AND c.goal_def IS NULL
-   `,
-@@ -394,6 +434,9 @@ export async function setLastMonthSpending({
-       if (cat.is_income === 1 && !isTrackingBudget()) {
-         continue;
-       }
-+      if (extractTagsFromText(cat.group_notes).includes(FIXED_GROUP_TAG)) {
-+        continue;
-+      }
- 
-       // Spending is negative; budget it as a positive amount. Income keeps
-       // its sign.
+   );

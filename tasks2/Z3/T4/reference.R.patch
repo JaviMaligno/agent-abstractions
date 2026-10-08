@@ -1,209 +1,203 @@
 diff --git a/packages/loot-core/src/server/accounts/app.ts b/packages/loot-core/src/server/accounts/app.ts
-index 23677d7..f12e9d8 100644
+index 1cfb959..ca5273b 100644
 --- a/packages/loot-core/src/server/accounts/app.ts
 +++ b/packages/loot-core/src/server/accounts/app.ts
-@@ -52,6 +52,9 @@ type LinkAccountBaseParams = {
+@@ -52,25 +52,33 @@ type LinkAccountBaseParams = {
    offBudget?: boolean;
    startingDate?: string;
    startingBalance?: number;
-+  // Take the bank account over from the local account that holds its link
-+  // (that account is unlinked) instead of refusing the link.
++  // Take the bank account over from another local account that holds it,
++  // unlinking that account, instead of refusing the link.
 +  replaceExistingLink?: boolean;
  };
  
- export type AccountHandlers = {
-@@ -172,14 +175,16 @@ async function getAccountProperties({ id }: { id: AccountEntity['id'] }) {
-   };
- }
- 
--// Rules checked before anything is written when linking a bank account:
-+// Rules checked before anything else is written when linking a bank account:
- // - a closed account cannot be linked (reopen it first);
- // - a bank account (provider + provider account id) can feed only one local
--//   account. Deleted accounts do not hold a link; closed ones still do.
--async function assertBankAccountCanBeLinked(
-+//   account. Deleted accounts do not hold a link; closed ones still do. With
-+//   `replaceExistingLink` the account holding it is unlinked instead.
-+async function prepareBankAccountLink(
-   syncSource: AccountSyncSource | 'fintegra',
-   bankAccountId: string,
-   upgradingId: AccountEntity['id'] | undefined,
+ // Checks that the bank account `accountId` of provider `syncSource` can be
+-// linked, as a new account or into the existing account `upgradingId`. Runs
+-// before anything is written, so a refused link changes nothing.
++// linked, as a new account or into the existing account `upgradingId`, and
++// releases it from other local accounts when `replaceExistingLink` is set.
++// Every check runs before anything is written, so a refused link changes
++// nothing.
+ // - An existing account must not be closed (re-linking a closed account to its
+ //   own bank account is refused too).
+-// - No other local account may already hold the bank account. An account holds
++// - No other local account may already hold the bank account, unless
++//   `replaceExistingLink`: those accounts are then unlinked. An account holds
+ //   the link when it is not deleted (closed accounts still hold it) and has
+ //   that provider and provider account id. `upgradingId` never counts, so
+ //   re-linking an account to its own bank account keeps working.
+-async function checkBankAccountCanBeLinked({
++async function prepareBankAccountLink({
+   syncSource,
+   accountId,
+   upgradingId,
 +  replaceExistingLink = false,
- ) {
+ }: {
+   syncSource: AccountSyncSource;
+   accountId: string;
+   upgradingId?: AccountEntity['id'];
++  replaceExistingLink?: boolean;
+ }) {
    if (upgradingId) {
-     const target = await db.first<Pick<db.DbAccount, 'closed'>>(
-@@ -193,15 +198,18 @@ async function assertBankAccountCanBeLinked(
+     const accRow = await db.first<Pick<db.DbAccount, 'id' | 'closed'>>(
+@@ -89,16 +97,35 @@ async function checkBankAccountCanBeLinked({
      }
    }
  
 -  const holder = await db.first<Pick<db.DbAccount, 'id'>>(
 +  const holders = await db.all<Pick<db.DbAccount, 'id'>>(
      `SELECT id FROM accounts
-      WHERE tombstone = 0 AND account_sync_source = ? AND account_id = ?
-        AND id IS NOT ?`,
-     [syncSource, bankAccountId, upgradingId ?? null],
+        WHERE tombstone = 0 AND account_sync_source = ? AND account_id = ?
+          AND id != ?`,
+     [syncSource, accountId, upgradingId ?? ''],
    );
+ 
 -  if (holder) {
-+  if (holders.length > 0 && !replaceExistingLink) {
++  if (holders.length === 0) {
++    return;
++  }
++
++  if (!replaceExistingLink) {
      throw new Error('This bank account is already linked to another account.');
    }
++
++  // Unlink the previous holders the way "unlink account" does, but without
++  // telling the bank-sync provider: the connection stays in use by this link.
 +  for (const holder of holders) {
-+    await clearBankLink(holder.id);
++    await db.updateAccount({
++      id: holder.id,
++      account_id: null,
++      bank: null,
++      balance_current: null,
++      balance_available: null,
++      balance_limit: null,
++      account_sync_source: null,
++      bank_sync_status: null,
++    });
 +  }
  }
  
- async function linkGoCardlessAccount({
-@@ -211,15 +219,17 @@ async function linkGoCardlessAccount({
+ export type AccountHandlers = {
+@@ -226,16 +253,18 @@ async function linkGoCardlessAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    requisitionId: string;
    account: SyncServerGoCardlessAccount;
  }) {
    let id;
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'goCardless',
-     account.account_id,
+ 
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'goCardless',
+     accountId: account.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
-   const bank = await link.findOrCreateBank(account.institution, requisitionId);
+   });
  
-@@ -284,15 +294,17 @@ async function linkSimpleFinAccount({
+   const bank = await link.findOrCreateBank(account.institution, requisitionId);
+@@ -301,6 +330,7 @@ async function linkSimpleFinAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    externalAccount: SyncServerSimpleFinAccount;
  }) {
-   let id;
+@@ -313,10 +343,11 @@ async function linkSimpleFinAccount({
+     name: externalAccount.institution ?? null,
+   };
  
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'simpleFin',
-     externalAccount.account_id,
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'simpleFin',
+     accountId: externalAccount.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
+   });
  
-   const institution = {
-@@ -367,16 +379,18 @@ async function linkPluggyAiAccount({
+   const bank = await link.findOrCreateBank(
+@@ -384,6 +415,7 @@ async function linkPluggyAiAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    externalAccount: SyncServerPluggyAiAccount;
  }) {
-   let id;
-   const fileId = getPrefs()?.cloudFileId;
+@@ -397,10 +429,11 @@ async function linkPluggyAiAccount({
+     name: externalAccount.institution ?? null,
+   };
  
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'pluggyai',
-     externalAccount.account_id,
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'pluggyai',
+     accountId: externalAccount.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
+   });
  
-   const institution = {
-@@ -452,15 +466,17 @@ async function linkAkahuAccount({
+   const bank = await link.findOrCreateBank(
+@@ -469,6 +502,7 @@ async function linkAkahuAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    externalAccount: SyncServerAkahuAccount;
  }) {
-   let id;
+@@ -478,10 +512,11 @@ async function linkAkahuAccount({
+     name: externalAccount.institution ?? null,
+   };
  
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'akahu',
-     externalAccount.account_id,
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'akahu',
+     accountId: externalAccount.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
+   });
  
-   const institution = {
-@@ -532,15 +548,17 @@ async function linkEnableBankingAccount({
+   const bank = await link.findOrCreateBank(
+@@ -549,6 +584,7 @@ async function linkEnableBankingAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    externalAccount: SyncServerEnableBankingAccount;
  }) {
-   let id: string | undefined;
+@@ -561,10 +597,11 @@ async function linkEnableBankingAccount({
+     name: externalAccount.institution ?? null,
+   };
  
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'enableBanking',
-     externalAccount.account_id,
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'enableBanking',
+     accountId: externalAccount.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
+   });
  
-   const institution = {
-@@ -623,14 +641,16 @@ async function linkFintegraAccount({
+   // Enable Banking uses a session-per-account model, so we use the
+@@ -640,15 +677,17 @@ async function linkFintegraAccount({
    offBudget = false,
    startingDate,
    startingBalance,
-+  replaceExistingLink,
++  replaceExistingLink = false,
  }: LinkAccountBaseParams & {
    externalAccount: SyncServerFintegraAccount;
  }) {
    let id;
--  await assertBankAccountCanBeLinked(
-+  await prepareBankAccountLink(
-     'fintegra',
-     externalAccount.account_id,
+ 
+-  await checkBankAccountCanBeLinked({
++  await prepareBankAccountLink({
+     syncSource: 'fintegra',
+     accountId: externalAccount.account_id,
      upgradingId,
 +    replaceExistingLink,
-   );
+   });
  
-   const institution = {
-@@ -1841,6 +1861,21 @@ async function importTransactions({
-   }
- }
- 
-+// Removes an account's bank link locally (what "unlink account" does to the
-+// account itself), without telling the bank provider.
-+async function clearBankLink(id: AccountEntity['id']) {
-+  await db.updateAccount({
-+    id,
-+    account_id: null,
-+    bank: null,
-+    balance_current: null,
-+    balance_available: null,
-+    balance_limit: null,
-+    account_sync_source: null,
-+    bank_sync_status: null,
-+  });
-+}
-+
- async function unlinkAccount({ id }: { id: AccountEntity['id'] }) {
-   const accRow = await db.first<db.DbAccount>(
-     'SELECT * FROM accounts WHERE id = ?',
-@@ -1859,16 +1894,7 @@ async function unlinkAccount({ id }: { id: AccountEntity['id'] }) {
- 
-   const isGoCardless = accRow.account_sync_source === 'goCardless';
- 
--  await db.updateAccount({
--    id,
--    account_id: null,
--    bank: null,
--    balance_current: null,
--    balance_available: null,
--    balance_limit: null,
--    account_sync_source: null,
--    bank_sync_status: null,
--  });
-+  await clearBankLink(id);
- 
-   if (isGoCardless === false) {
-     return;
+   // One bank entry per Fintegra organisation and institution name.

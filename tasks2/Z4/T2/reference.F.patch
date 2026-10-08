@@ -1,35 +1,48 @@
 diff --git a/packages/loot-core/src/server/schedules/app.ts b/packages/loot-core/src/server/schedules/app.ts
-index 5dc4559..9c84516 100644
+index 438a3bb..f83cd2b 100644
 --- a/packages/loot-core/src/server/schedules/app.ts
 +++ b/packages/loot-core/src/server/schedules/app.ts
-@@ -22,7 +22,7 @@ import {
+@@ -22,9 +22,17 @@ import {
  } from '#server/transactions/transaction-rules';
  import { undoable } from '#server/undo';
  import { RSchedule } from '#server/util/rschedule';
 -import { currentDay, dayFromDate } from '#shared/months';
-+import { currentDay, dayFromDate, parseDate } from '#shared/months';
++import {
++  addDays,
++  currentDay,
++  dayFromDate,
++  isValidYearMonthDay,
++  parseDate,
++  subDays,
++} from '#shared/months';
  import { q } from '#shared/query';
  import {
++  applyWeekendRule,
    DEFAULT_UPCOMING_SCHEDULE_DAYS,
-@@ -37,6 +37,7 @@ import {
+   extractScheduleConds,
+   getHasTransactionsQuery,
+@@ -32,11 +40,13 @@ import {
+   getNextDateAfter,
+   getScheduledAmount,
+   getStatus,
++  maxWeekendShiftDays,
    recurConfigToRSchedule,
+   takeWeekendRuleOccurrences,
+   weekendRuleFromConfig,
  } from '#shared/schedules';
  import type {
 +  RecurConfig,
    RuleActionEntity,
    RuleConditionEntity,
    ScheduleEntity,
-@@ -527,6 +528,55 @@ async function getUpcomingDates({ config, count }) {
+@@ -516,6 +526,55 @@ async function getUpcomingDates({ config, count }) {
    }
  }
  
-+// An occurrence moved off a weekend lands at most a few days away, so the
-+// occurrences are read a little past both ends of the period.
-+const RANGE_MARGIN_DAYS = 7;
-+
-+// The days (YYYY-MM-DD, ascending, each once) a recurring schedule falls on
-+// between `start` and `end` inclusive, judged by the day after the weekend
-+// rule is applied.
++// The days (YYYY-MM-DD, ascending, unique) on which a recurring schedule
++// falls between `start` and `end` (both included), after the weekend rule.
++// Membership is decided by the final day: an occurrence moved into the period
++// is listed, one moved out of it is not.
 +async function getDatesInRange({
 +  config,
 +  start,
@@ -39,33 +52,36 @@ index 5dc4559..9c84516 100644
 +  start: string;
 +  end: string;
 +}): Promise<string[]> {
++  if (!isValidYearMonthDay(start) || !isValidYearMonthDay(end)) {
++    throw new Error('Invalid date range');
++  }
 +  if (start > end) {
 +    return [];
 +  }
 +
-+  const rules = recurConfigToRSchedule(config);
-+
 +  try {
-+    const schedule = new RSchedule({ rrules: rules });
++    const schedule = new RSchedule({ rrules: recurConfigToRSchedule(config) });
++    const weekendRule = weekendRuleFromConfig(config);
 +
-+    const rule = {
-+      skipWeekend: config.skipWeekend,
-+      solveMode: config.weekendSolveMode,
-+      frequency: config.frequency,
-+    };
++    // Occurrences just outside the period can be moved into it.
++    const margin = maxWeekendShiftDays(weekendRule);
++    const occurrences = schedule.occurrences({
++      start: d.startOfDay(parseDate(subDays(start, margin))),
++      end: d.endOfDay(parseDate(addDays(end, margin))),
++    });
 +
-+    const days = schedule
-+      .occurrences({
-+        start: d.subDays(parseDate(start), RANGE_MARGIN_DAYS),
-+        end: d.addDays(parseDate(end), RANGE_MARGIN_DAYS),
-+      })
-+      .toArray()
-+      .map(date => applyWeekendRule(date.date, rule))
-+      .filter(date => date != null)
-+      .map(date => dayFromDate(date))
-+      .filter(day => day >= start && day <= end);
-+
-+    return [...new Set(days)].sort();
++    const days = new Set<string>();
++    for (const occurrence of occurrences) {
++      const date = applyWeekendRule(occurrence.date, weekendRule);
++      if (date === null) {
++        continue;
++      }
++      const day = dayFromDate(date);
++      if (day >= start && day <= end) {
++        days.add(day);
++      }
++    }
++    return [...days].sort();
 +  } catch (err) {
 +    captureBreadcrumb(config);
 +    throw err;
@@ -75,7 +91,7 @@ index 5dc4559..9c84516 100644
  // Services
  
  function onRuleUpdate(rule) {
-@@ -830,6 +880,7 @@ export type SchedulesHandlers = {
+@@ -819,6 +878,7 @@ export type SchedulesHandlers = {
    'schedule/force-run-service': typeof advanceSchedulesService;
    'schedule/discover': typeof discoverSchedules;
    'schedule/get-upcoming-dates': typeof getUpcomingDates;
@@ -83,7 +99,7 @@ index 5dc4559..9c84516 100644
  };
  
  // Expose functions to the client
-@@ -850,6 +901,7 @@ app.method(
+@@ -839,6 +899,7 @@ app.method(
  );
  app.method('schedule/discover', discoverSchedules);
  app.method('schedule/get-upcoming-dates', getUpcomingDates);
@@ -91,3 +107,19 @@ index 5dc4559..9c84516 100644
  
  app.service(trackJSONPaths);
  
+diff --git a/packages/loot-core/src/shared/schedules.ts b/packages/loot-core/src/shared/schedules.ts
+index 43519cc..0406a14 100644
+--- a/packages/loot-core/src/shared/schedules.ts
++++ b/packages/loot-core/src/shared/schedules.ts
+@@ -418,6 +418,11 @@ export function applyWeekendRuleToDay(
+   return date ? monthUtils.dayFromDate(date) : null;
+ }
+ 
++// The most days the weekend rule can move a date.
++export function maxWeekendShiftDays(_rule: WeekendRule): number {
++  return 2;
++}
++
+ // How many dropped occurrences in a row we look through before deciding that
+ // a schedule has no kept occurrence at all (e.g. every 7 days from a
+ // Saturday).

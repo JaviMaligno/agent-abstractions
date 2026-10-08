@@ -1,79 +1,140 @@
 diff --git a/packages/loot-core/src/server/budget/actions.ts b/packages/loot-core/src/server/budget/actions.ts
-index 71daf01070ffafcdc2c4d2b112b5e254c2003800..fd7f795adccbf185ce2a2083b65b20b69d642365 100644
+index 71daf01..10a6d2a 100644
 --- a/packages/loot-core/src/server/budget/actions.ts
 +++ b/packages/loot-core/src/server/budget/actions.ts
-@@ -69,6 +69,7 @@ type BudgetData = {
-   is_income: 1 | 0;
-   hidden: 1 | 0;
-   group_hidden: 1 | 0;
-+  goal_def?: string | null;
-   category: string;
-   amount: number;
- };
-@@ -82,10 +83,11 @@ function getBudgetData<T extends BudgetTable>(
-       Pick<
-         db.DbViewCategoryWithGroupHidden,
-         'is_income' | 'hidden' | 'group_hidden'
--      >
-+      > &
-+      Pick<db.DbCategory, 'goal_def'>
-   >(
-     `
--    SELECT b.*, c.is_income, c.hidden, g.hidden AS group_hidden
-+    SELECT b.*, c.is_income, c.hidden, g.hidden AS group_hidden, c.goal_def
-     FROM ${table} b
-     LEFT JOIN categories c ON b.category = c.id
-     LEFT JOIN category_groups g ON c.cat_group = g.id
-@@ -232,6 +234,10 @@ export async function copyPreviousMonth({
-       if (prevBudget.hidden === 1 || prevBudget.group_hidden === 1) {
-         return;
-       }
-+      // Categories with saved budget templates are managed by their templates.
-+      if (prevBudget.goal_def != null) {
-+        return;
-+      }
-       void setBudget({
-         category: prevBudget.category,
-         month,
-@@ -259,8 +265,16 @@ export async function copySinglePreviousMonth({
- }
+@@ -215,6 +215,51 @@ function setCarryover(
  
- export async function setZero({ month }: { month: string }): Promise<void> {
-+  // Hidden categories, categories in hidden groups and categories with saved
-+  // budget templates are left untouched.
-   const categories = await db.all<db.DbViewCategory>(
--    'SELECT * FROM v_categories WHERE tombstone = 0',
+ // Actions
+ 
++// Month-wide budget actions fill in the budget of every category for a month
++// in one go. They leave some categories untouched (their budget keeps its
++// value): hidden categories, categories in hidden groups, and categories with
++// at least one saved budget template (a non-empty `goal_def`, as the template
++// editor stores them).
++type BulkActionCategory = {
++  id: db.DbCategory['id'];
++  hidden: db.DbCategory['hidden'];
++  group_hidden: db.DbCategoryGroup['hidden'] | null;
++  goal_def: db.DbCategory['goal_def'];
++};
++
++function hasSavedTemplates(goalDef: string | null | undefined): boolean {
++  if (!goalDef) {
++    return false;
++  }
++  try {
++    const templates = JSON.parse(goalDef);
++    return Array.isArray(templates) ? templates.length > 0 : templates != null;
++  } catch {
++    // Something was saved even if it cannot be read back: leave it alone.
++    return true;
++  }
++}
++
++function isUntouchedByBulkActions(cat: BulkActionCategory): boolean {
++  return (
++    cat.hidden === 1 ||
++    cat.group_hidden === 1 ||
++    hasSavedTemplates(cat.goal_def)
++  );
++}
++
++async function getCategoriesUntouchedByBulkActions(): Promise<Set<string>> {
++  const categories = await db.all<BulkActionCategory>(
 +    `
-+  SELECT c.*
-+  FROM categories c
-+  LEFT JOIN category_groups g ON c.cat_group = g.id
-+  WHERE c.tombstone = 0 AND c.hidden = 0 AND COALESCE(g.hidden, 0) = 0
-+    AND c.goal_def IS NULL
++    SELECT c.id, c.hidden, g.hidden AS group_hidden, c.goal_def
++    FROM categories c
++    LEFT JOIN category_groups g ON c.cat_group = g.id
++    WHERE c.tombstone = 0
 +  `,
-   );
++  );
++  return new Set(categories.filter(isUntouchedByBulkActions).map(c => c.id));
++}
++
+ export async function copyPreviousMonth({
+   month,
+ }: {
+@@ -223,13 +268,14 @@ export async function copyPreviousMonth({
+   const prevMonth = dbMonth(monthUtils.prevMonth(month));
+   const table = getBudgetTable();
+   const budgetData = await getBudgetData(table, prevMonth.toString());
++  const untouched = await getCategoriesUntouchedByBulkActions();
  
    await batchMessages(async () => {
-@@ -284,6 +298,7 @@ export async function set3MonthAvg({
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
+     budgetData.forEach(prevBudget => {
+       if (prevBudget.is_income === 1 && !isTrackingBudget()) {
+         return;
+       }
+-      if (prevBudget.hidden === 1 || prevBudget.group_hidden === 1) {
++      if (untouched.has(prevBudget.category)) {
+         return;
+       }
+       void setBudget({
+@@ -262,12 +308,16 @@ export async function setZero({ month }: { month: string }): Promise<void> {
+   const categories = await db.all<db.DbViewCategory>(
+     'SELECT * FROM v_categories WHERE tombstone = 0',
+   );
++  const untouched = await getCategoriesUntouchedByBulkActions();
+ 
+   await batchMessages(async () => {
+     categories.forEach(cat => {
+       if (cat.is_income === 1 && !isTrackingBudget()) {
+         return;
+       }
++      if (untouched.has(cat.id)) {
++        return;
++      }
+       void setBudget({ category: cat.id, month, amount: 0 });
+     });
+   });
+@@ -286,12 +336,16 @@ export async function set3MonthAvg({
    WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-+    AND c.goal_def IS NULL
    `,
    );
++  const untouched = await getCategoriesUntouchedByBulkActions();
  
-@@ -319,6 +334,7 @@ export async function set12MonthAvg({
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
+   await batchMessages(async () => {
+     for (const cat of categories) {
+       if (cat.is_income === 1 && !isTrackingBudget()) {
+         continue;
+       }
++      if (untouched.has(cat.id)) {
++        continue;
++      }
+ 
+       let avg = await getCategoryAverage({
+         month,
+@@ -321,12 +375,16 @@ export async function set12MonthAvg({
    WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-+    AND c.goal_def IS NULL
    `,
    );
++  const untouched = await getCategoriesUntouchedByBulkActions();
  
-@@ -343,6 +359,7 @@ export async function set6MonthAvg({
-   FROM categories c
-   LEFT JOIN category_groups g ON c.cat_group = g.id
+   await batchMessages(async () => {
+     for (const cat of categories) {
+       if (cat.is_income === 1 && !isTrackingBudget()) {
+         continue;
+       }
++      if (untouched.has(cat.id)) {
++        continue;
++      }
+       void setNMonthAvg({ month, N: 12, category: cat.id });
+     }
+   });
+@@ -345,12 +403,16 @@ export async function set6MonthAvg({
    WHERE c.tombstone = 0 AND c.hidden = 0 AND g.hidden = 0
-+    AND c.goal_def IS NULL
    `,
    );
++  const untouched = await getCategoriesUntouchedByBulkActions();
  
+   await batchMessages(async () => {
+     for (const cat of categories) {
+       if (cat.is_income === 1 && !isTrackingBudget()) {
+         continue;
+       }
++      if (untouched.has(cat.id)) {
++        continue;
++      }
+       void setNMonthAvg({ month, N: 6, category: cat.id });
+     }
+   });
