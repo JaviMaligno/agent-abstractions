@@ -432,6 +432,67 @@ def _cmd_chain_run_one(args: argparse.Namespace) -> int:
     print(f"{res.status}\t{res.step_path}")
     return 0 if res.status == "ok" else 1
 
+# --- study 2: chain evaluator (plan Task 4) ---------------------------------------
+
+def _cmd_chain_evaluate(args: argparse.Namespace) -> int:
+    from aa import chain_eval
+    if args.all == bool(args.step_dirs):
+        print("give STEP_DIR... or --all (not both)", file=sys.stderr)
+        return 2
+    if args.all:
+        results = chain_eval.evaluate_all(args.runs, tasks_root=args.tasks, force=args.force,
+                                          workers=args.workers)
+        print(f"evaluated {len(results)} chain(s)")
+        return 0
+    for d in args.step_dirs:
+        r = chain_eval.evaluate_step(Path(d), tasks_root=args.tasks)
+        if r is None:
+            print(f"{d}\tnot final")
+        else:
+            print(f"{d}\t{r['status']}\tcorrect={r['correct']}"
+                  f"\tconsumers={r['consumers_passed']}/{r['consumers_total']}"
+                  f"\tcarried={r['carried_defects']}\teval_error={r['eval_error']}")
+    return 0
+
+
+def _cmd_chain_packets(args: argparse.Namespace) -> int:
+    from aa.chain_eval import export_review_packets
+    rep = export_review_packets(args.runs, args.out, args.mapping, tasks_root=args.tasks,
+                                variants_root=args.variants)
+    print(f"{len(rep['ok'])} packet(s) in {args.out / 'packets'}; "
+          f"{len(rep['bad'])} failed the pre-image check (apply-check.json)")
+    return 1 if rep["bad"] else 0
+
+
+def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersAction:
+    """The `aa chain` group (created by the chain runner's CLI when present)."""
+    parent = sub.choices.get("chain")
+    if parent is None:
+        return sub.add_parser("chain", help="study 2: task chains").add_subparsers(
+            dest="cmd", required=True)
+    return next(a for a in parent._actions if isinstance(a, argparse._SubParsersAction))
+
+
+def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
+    from aa.chain_eval import RUNS2, TASKS2
+    chs = _chain_subcommands(sub)
+    ce = chs.add_parser("evaluate", help="evaluate chain steps (result.json) and chains "
+                        "(chain_result.json)")
+    ce.add_argument("step_dirs", nargs="*")
+    ce.add_argument("--all", action="store_true")
+    ce.add_argument("--force", action="store_true")
+    ce.add_argument("--workers", type=int, default=2)
+    ce.set_defaults(func=_cmd_chain_evaluate)
+    cpk = chs.add_parser("packets", help="blind design-review packets, pre-images verified")
+    cpk.add_argument("--out", type=Path, default=config.WORK / "review2")
+    cpk.add_argument("--mapping", type=Path, default=config.WORK / "review2-mapping.json")
+    cpk.add_argument("--variants", type=Path, default=config.WORK / "variants")
+    cpk.set_defaults(func=_cmd_chain_packets)
+    for c in (ce, cpk):
+        c.add_argument("--runs", type=Path, default=RUNS2)
+        c.add_argument("--tasks", type=Path, default=TASKS2)
+
+
 # --- evaluator (Task 9) ----------------------------------------------------------
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
@@ -629,6 +690,8 @@ def build_parser() -> argparse.ArgumentParser:
     for c in (cr_, c1):
         c.add_argument("--runs", type=Path, default=RUNS2)
         c.add_argument("--tasks", type=Path, default=TASKS2)
+
+    _add_chain_eval_parsers(sub)
 
     vw = sub.add_parser("view", help="render <run_dir>/view.html")
     vw.add_argument("run_dir")
