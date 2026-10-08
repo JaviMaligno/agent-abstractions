@@ -11,7 +11,16 @@ CONDITION_PATCHES = {
     "AL": ("lint-script.patch", "lint-a.patch"),
     "AP": ("lint-script.patch", "aplus.patch"),
     "APL": ("lint-script.patch", "aplus.patch", "lint-aplus.patch"),
+    # Study 2 (docs/specs/2026-10-08-repetition-vs-abstraction-design.md): R = zones
+    # repeated (base, plus the Z2 helper inlined at its loot-core call sites), F = each
+    # zone factored into one helper. `lint` = typecheck in both, as in A.
+    "R": ("lint-script.patch", "study2/r.patch"),
+    "F": ("lint-script.patch", "study2/f.patch"),
 }
+# Study 2 conditions; kept apart from CONDITIONS so study-1 code paths (runner, tables,
+# tasks, issue checks) never iterate over them.
+CONDITIONS2 = ("R", "F")
+ALL_CONDITIONS = CONDITIONS + CONDITIONS2
 AGENTS = ("claude", "codex")
 MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
 # Reasoning effort pinned to the same named level for both agents (Javier,
@@ -24,6 +33,9 @@ CONCURRENCY = 3
 PASSES = 4
 LOOT = "packages/loot-core"
 WORK = ROOT / "work"
+# Study-2 suite baselines (seeded, incl. a seeded A reference) live here, apart from
+# study 1's work/baseline-*.json, which predate the fast-check seed and stay untouched.
+STUDY2_WORK = WORK / "study2"
 # Pilot runs go to a separate tree (AA_RUNS_DIR=runs-pilot) so the runs used to
 # select tasks are never reused as experimental passes (that would bias A).
 RUNS = ROOT / os.environ.get("AA_RUNS_DIR", "runs")

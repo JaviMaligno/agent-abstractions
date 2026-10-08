@@ -60,9 +60,18 @@ def image_tag(cond: str) -> str:
 
 # --------------------------------------------------------------------------- image
 
+def image_target(cond: str) -> str:
+    """Dockerfile stage for a condition. Named explicitly for study 1 too: the file's
+    last stage is now `study2`, and an untargeted build would pick it."""
+    return "study2" if cond in config.CONDITIONS2 else "actual"
+
+
 def build_image(cond: str, variant: Path | None = None) -> str:
-    """docker build aa-actual:<cond> from work/variants/<cond> (copied as `variant/`)."""
-    if cond not in config.CONDITIONS:
+    """docker build aa-actual:<cond> from work/variants/<cond> (copied as `variant/`).
+
+    Study-1 conditions build the Dockerfile's `actual` stage, study-2 ones (R/F) its
+    `study2` stage (the same image plus pinned jscpd); see image_target."""
+    if cond not in config.ALL_CONDITIONS:
         raise ValueError(f"unknown condition {cond!r}")
     variant = variant or config.WORK / "variants" / cond
     if not (variant / ".git").exists():
@@ -79,7 +88,8 @@ def build_image(cond: str, variant: Path | None = None) -> str:
         shutil.copy(DOCKERFILE, Path(ctx) / "Dockerfile")
         shutil.copy(INSTALL_SCRIPT, Path(ctx) / "install-lint-deps.sh")
         subprocess.run(["docker", "build", "--build-arg", f"COND={cond}",
-                        "-t", image_tag(cond), ctx], check=True)
+                        "--target", image_target(cond), "-t", image_tag(cond), ctx],
+                       check=True)
     return image_tag(cond)
 
 

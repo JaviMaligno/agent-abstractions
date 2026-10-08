@@ -39,8 +39,14 @@ def _suite_tree(cond: str) -> Path:
     return config.WORK / "actual-base" if cond == "A" else config.WORK / "variants" / cond
 
 
+def _baseline_dir(study2: bool) -> Path:
+    """Study-1 baselines in work/, study-2 ones (seeded, incl. a seeded A) in work/study2/."""
+    return config.STUDY2_WORK if study2 else config.WORK
+
+
 def _cmd_suite_baseline(args: argparse.Namespace) -> int:
     from aa.suite import node_mismatch, run_suite
+    study2 = args.study2 or args.cond in config.CONDITIONS2
     tree = _suite_tree(args.cond)
     if not (tree / "node_modules").exists():
         print(f"{tree} has no node_modules; run `yarn install --immutable` there first",
@@ -50,7 +56,8 @@ def _cmd_suite_baseline(args: argparse.Namespace) -> int:
         print(f"node {mm[1]} on PATH, but {tree} pins {mm[0]} (.nvmrc)", file=sys.stderr)
         return 2
     res = run_suite(tree, timeout=args.timeout, log_dir=LOG_DIR, label=f"suite-{args.cond}")
-    out = config.WORK / f"baseline-{args.cond}.json"
+    out = _baseline_dir(study2) / f"baseline-{args.cond}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res.to_json(), indent=2) + "\n")
     print(f"{out}: passed={len(res.passed)} failed={len(res.failed)} skipped={len(res.skipped)}")
     for t in sorted(res.failed):
@@ -59,18 +66,24 @@ def _cmd_suite_baseline(args: argparse.Namespace) -> int:
 
 
 def _cmd_equivalence(args: argparse.Namespace) -> int:
-    """Compare work/baseline-<a>.json with work/baseline-<b>.json (Task 3, Step 7)."""
+    """Compare work/baseline-<a>.json with work/baseline-<b>.json (Task 3, Step 7).
+
+    Study 2 (either side R/F, or --study2): reads work/study2/, and no new test is
+    allowed on either side (the A+ domain-test allowance is study 1 only)."""
     from aa.equivalence import DOMAIN_TEST_PREFIX, compare
     from aa.suite import SuiteResult
+    study2 = args.study2 or bool({args.a, args.b} & set(config.CONDITIONS2))
     res = {}
     for cond in (args.a, args.b):
-        path = config.WORK / f"baseline-{cond}.json"
+        path = _baseline_dir(study2) / f"baseline-{cond}.json"
         if not path.exists():
-            print(f"{path} missing; run `aa suite baseline --cond {cond}` first", file=sys.stderr)
+            hint = " --study2" if study2 and cond not in config.CONDITIONS2 else ""
+            print(f"{path} missing; run `aa suite baseline --cond {cond}{hint}` first",
+                  file=sys.stderr)
             return 2
         res[cond] = SuiteResult.from_json(json.loads(path.read_text()))
     diff = compare(res[args.a], res[args.b], excluded=config.EXCLUDED_TESTS,
-                   allow_new_passing_prefix=DOMAIN_TEST_PREFIX)
+                   allow_new_passing_prefix=None if study2 else DOMAIN_TEST_PREFIX)
     if not diff:
         print("equivalent (0 differences)")
         return 0
@@ -78,6 +91,36 @@ def _cmd_equivalence(args: argparse.Namespace) -> int:
     for t in diff:
         print(f"  {t}")
     return 1
+
+
+def _cmd_probe2(args: argparse.Namespace) -> int:
+    """Study 2 behavioural probe on each condition's tree; diff every one against the
+    first. Writes work/study2/probe-<cond>/{db,template}.json."""
+    from aa.probe2 import diff_probe, run_probe
+    from aa.suite import node_mismatch
+    conds = args.conds.split(",")
+    docs = {}
+    for cond in conds:
+        tree = _suite_tree(cond)
+        if not (tree / "node_modules").exists():
+            print(f"{tree} has no node_modules; install it first", file=sys.stderr)
+            return 2
+        if (mm := node_mismatch(tree)) is not None:
+            print(f"node {mm[1]} on PATH, but {tree} pins {mm[0]} (.nvmrc)", file=sys.stderr)
+            return 2
+        docs[cond] = run_probe(tree, config.STUDY2_WORK / f"probe-{cond}", timeout=args.timeout)
+        d = docs[cond]
+        print(f"{cond}: probe tests passed={d['passed']} failed={len(d['failed'])} "
+              f"cases db={len(d['db'] or {})} template={len(d['template'] or {})}")
+    rc = 0
+    ref = conds[0]
+    for cond in conds[1:]:
+        diff = diff_probe(docs[ref], docs[cond])
+        print(f"{ref} vs {cond}: " + ("identical" if not diff else f"{len(diff)} differences"))
+        for k in diff:
+            print(f"  {k}")
+        rc = rc or (1 if diff else 0)
+    return rc
 
 
 # --- checker (Task 5) -------------------------------------------------------------
@@ -556,23 +599,34 @@ def build_parser() -> argparse.ArgumentParser:
 
     vp = sub.add_parser("variant", help="condition trees").add_subparsers(dest="cmd", required=True)
     vb = vp.add_parser("build", help="build work/variants/<cond>")
-    vb.add_argument("cond", choices=config.CONDITIONS)
+    vb.add_argument("cond", choices=config.ALL_CONDITIONS)
     vb.set_defaults(func=_cmd_variant_build)
     vi = vp.add_parser("install", help="install work/variants/<cond> as the Docker image does "
                                        "(yarn install --immutable + pinned eslint devDependencies)")
-    vi.add_argument("cond", choices=config.CONDITIONS)
+    vi.add_argument("cond", choices=config.ALL_CONDITIONS)
     vi.set_defaults(func=_cmd_variant_install)
 
     sup = sub.add_parser("suite", help="loot-core vitest suite").add_subparsers(dest="cmd", required=True)
     sb = sup.add_parser("baseline", help="run full suite, write work/baseline-<cond>.json")
-    sb.add_argument("--cond", default="A", choices=config.CONDITIONS)
+    sb.add_argument("--cond", default="A", choices=config.ALL_CONDITIONS)
+    sb.add_argument("--study2", action="store_true",
+                    help="write to work/study2/ (implied for R/F; use with --cond A for the "
+                         "seeded study-2 reference)")
     sb.add_argument("--timeout", type=int, default=3600)
     sb.set_defaults(func=_cmd_suite_baseline)
 
-    eq = sub.add_parser("equivalence", help="compare two suite baselines (A vs AP)")
-    eq.add_argument("a", choices=config.CONDITIONS)
-    eq.add_argument("b", choices=config.CONDITIONS)
+    eq = sub.add_parser("equivalence", help="compare two suite baselines (A vs AP, R vs F)")
+    eq.add_argument("a", choices=config.ALL_CONDITIONS)
+    eq.add_argument("b", choices=config.ALL_CONDITIONS)
+    eq.add_argument("--study2", action="store_true",
+                    help="read work/study2/ (implied when either side is R/F)")
     eq.set_defaults(func=_cmd_equivalence)
+
+    pr = sub.add_parser("probe2", help="study 2: behavioural probe of the zones on A/R/F "
+                                       "(substrate/study2/probe), diffed against the first")
+    pr.add_argument("--conds", default="A,R,F")
+    pr.add_argument("--timeout", type=int, default=1800)
+    pr.set_defaults(func=_cmd_probe2)
 
     cp = sub.add_parser("checker", help="runtime probe").add_subparsers(dest="cmd", required=True)
     cb = cp.add_parser("baseline", help="write substrate/checker/baseline-writers.json")
@@ -640,7 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ip = sub.add_parser("image", help="docker images").add_subparsers(dest="cmd", required=True)
     ib = ip.add_parser("build", help="build aa-actual:<cond>")
-    ib.add_argument("cond", choices=config.CONDITIONS)
+    ib.add_argument("cond", choices=config.ALL_CONDITIONS)
     ib.set_defaults(func=_cmd_image_build)
     ip.add_parser("build-cli", help="build the repo-free aa-cli image (memo probe)"
                   ).set_defaults(func=_cmd_image_build_cli)

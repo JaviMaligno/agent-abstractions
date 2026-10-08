@@ -33,3 +33,18 @@ environmental reasons are listed in `aa.config.EXCLUDED_TESTS`.
 `work/baseline-typecheck.txt` records the base `yarn tsgo -b` error count.
 
 `work/` and `runs/` are gitignored.
+
+## Study 2 conditions (R / F)
+
+`docs/study2-variants.md` describes R (repeated) and F (factored); their patches are
+`substrate/patches/study2/{r,f}.patch` on top of `lint-script.patch`, frozen at tag
+`rf-frozen`.
+
+```bash
+uv run aa variant build R && uv run aa variant install R      # same for F
+uv run aa suite baseline --cond A --study2                     # seeded A -> work/study2/
+uv run aa suite baseline --cond R                              # -> work/study2/baseline-R.json
+uv run aa equivalence A R && uv run aa equivalence R F         # 0 differences expected
+uv run aa probe2 --conds A,R,F                                 # behavioural probe, identical
+uv run aa image build R && uv run aa image build F             # + pinned jscpd
+```

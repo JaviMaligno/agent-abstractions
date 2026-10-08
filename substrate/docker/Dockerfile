@@ -30,3 +30,13 @@ WORKDIR /work/actual
 # resolvable from loot-core.
 COPY --chown=node:node install-lint-deps.sh /home/node/install-lint-deps.sh
 RUN bash /home/node/install-lint-deps.sh
+
+# Study 2 (conditions R/F only): the `actual` image plus jscpd, pinned, for the
+# per-chain duplication measure. A separate final stage so the study-1 images are
+# unchanged: aa.runner.build_image builds study-1 conditions with `--target actual`
+# (same instructions as before this stage existed) and R/F with `--target study2`.
+FROM actual AS study2
+USER root
+RUN npm i -g jscpd@5.4.0 && jscpd --version
+USER node
+WORKDIR /work/actual
