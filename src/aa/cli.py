@@ -507,6 +507,28 @@ def _cmd_chain_packets(args: argparse.Namespace) -> int:
     return 1 if rep["bad"] else 0
 
 
+def _cmd_chain_sanity(args: argparse.Namespace) -> int:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aa.chains import list_zones, sanity
+    zones = args.zones or list_zones(args.tasks)
+
+    def one(z: str) -> tuple[str, dict]:
+        return z, sanity(z, root=args.tasks, work=args.work / z,
+                         untouched=not args.no_untouched, references=not args.no_references)
+    bad = 0
+    with ThreadPoolExecutor(max(1, args.workers)) as ex:
+        for z, r in ex.map(one, zones):
+            for cond, c in r["conds"].items():
+                u = (c.get("untouched") or {}).get("all_fail_individually")
+                ref = (c.get("references") or {}).get("all_ok")
+                leaks = any(v.get("hidden_or_test_files") or v.get("test_names")
+                            for v in c["leaks"].values())
+                print(f"{z}\t{cond}\tuntouched_fail={u}\treferences_ok={ref}\tleaks={leaks}")
+                bad += (u is False) + (ref is False) + leaks
+    return 1 if bad else 0
+
+
 def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersAction:
     """The `aa chain` group (created by the chain runner's CLI when present)."""
     parent = sub.choices.get("chain")
@@ -534,6 +556,15 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     for c in (ce, cpk):
         c.add_argument("--runs", type=Path, default=RUNS2)
         c.add_argument("--tasks", type=Path, default=TASKS2)
+    cs = chs.add_parser("sanity", help="untouched trees fail every consumer test alone; "
+                        "references pass cumulatively; no hidden content in references")
+    cs.add_argument("zones", nargs="*")
+    cs.add_argument("--tasks", type=Path, default=TASKS2)
+    cs.add_argument("--work", type=Path, default=config.WORK / "sanity2")
+    cs.add_argument("--no-untouched", action="store_true")
+    cs.add_argument("--no-references", action="store_true")
+    cs.add_argument("--workers", type=int, default=2)
+    cs.set_defaults(func=_cmd_chain_sanity)
 
 
 # --- evaluator (Task 9) ----------------------------------------------------------

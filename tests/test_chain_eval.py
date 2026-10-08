@@ -268,7 +268,8 @@ def test_cumulative_tests_carried_defects_and_staging(env):
     r = evaluate_step(step, tasks_root=env / "tasks2", execute=fake_executor(rep=rep, calls=calls))
     assert r["correct"] is True and r["missed_copy"] is False   # T3's own tests all pass
     assert r["carried_defects"] == 1 and r["carried_steps_failing"] == ["T1"]
-    assert r["carried_detail"]["T1"] == {"correct": False, "failed_tests": 1,
+    assert r["carried_detail"]["T1"] == {"correct": False, "superseded_tests": 0,
+                                         "failed_tests": 1,
                                          "consumers_passed": 2, "consumers_total": 3}
     assert r["carried_detail"]["T2"]["correct"] is True
     assert "T4" not in r["test_status"]
@@ -278,6 +279,43 @@ def test_cumulative_tests_carried_defects_and_staging(env):
         assert hidden_path(k)[len(LOOT) + 1:] in vitest_line
         assert (step / "eval" / "hidden_src" / hidden_path(k)).read_text() == f"// HIDDEN T{k}\n"
     assert hidden_path(4) not in script
+
+
+def test_superseded_tests_are_not_carried_defects(env):
+    """A later step that deliberately contradicts earlier tests (chain.json
+    ``supersedes``): from that step on those tests may fail without being carried
+    defects; before it they still count."""
+    d = env / "tasks2" / "Z1"
+    raw = json.loads((d / "chain.json").read_text())
+    raw["steps"] = ["T1", "T2", {"id": "T3", "supersedes": {"T1": ["zero skips hidden"]}}, "T4"]
+    (d / "chain.json").write_text(json.dumps(raw))
+    c = load_chain("Z1", env / "tasks2")
+    assert c.superseded(c.steps[3], c.steps[0]) == {"zero skips hidden"}
+    assert c.superseded(c.steps[1], c.steps[0]) == frozenset()
+    t1 = all_pass(1, **{"zero skips hidden": "failed"})
+    r3 = ev(make_step(env / "runs2", step="T3"), env,
+            rep=report({1: t1, 2: all_pass(2), 3: all_pass(3)}))
+    assert r3["carried_defects"] == 0 and r3["carried_detail"]["T1"]["correct"] is True
+    assert r3["carried_detail"]["T1"]["superseded_tests"] == 1
+    assert "zero skips hidden" not in r3["test_status"]["T1"]
+    # "zero" has no other T1 test, so it drops out of T1's carried consumers
+    assert r3["carried_detail"]["T1"]["consumers_total"] == 2
+    r2 = ev(make_step(env / "runs2", step="T2"), env, rep=report({1: t1, 2: all_pass(2)}))
+    assert r2["carried_defects"] == 1
+
+
+def test_supersedes_must_name_earlier_tests(env):
+    d = env / "tasks2" / "Z1"
+    raw = json.loads((d / "chain.json").read_text())
+    raw["steps"] = ["T1", {"id": "T2", "supersedes": {"T1": ["no such test"]}}, "T3", "T4"]
+    (d / "chain.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="supersedes unknown"):
+        load_chain("Z1", env / "tasks2")
+    raw["steps"] = ["T1", {"id": "T2", "supersedes": {"T3": ["copy month skips fixed"]}},
+                    "T3", "T4"]
+    (d / "chain.json").write_text(json.dumps(raw))
+    with pytest.raises(ValueError, match="not an earlier step"):
+        load_chain("Z1", env / "tasks2")
 
 
 def test_new_carried_defects_against_previous_step(env):

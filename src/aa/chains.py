@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from typing import Any
 from pathlib import Path
 
 from aa import config
@@ -89,3 +90,258 @@ def list_zones(root: Path | None = None) -> list[str]:
     if not r.exists():
         return []
     return sorted(p.name for p in r.iterdir() if (p / "chain.json").exists())
+
+
+# --------------------------------------------------------------------------- sanity
+# Plan Task 2: (a) on the untouched R and F images every consumer test fails when run
+# alone (Review Focus 3); (b) the implementer's references, applied cumulatively
+# (T1..Tk) to the untouched variant, pass steps 1..k's hidden tests with lint and
+# typecheck green; (c) no reference patch carries hidden-test content.
+# Containers mirror aa.chain_eval: aa-actual:<cond>, network off, seeded vitest.
+
+SANITY_FILE = "sanity_check.json"
+UNTOUCHED_TIMEOUT_S = 3 * 3600
+REFERENCE_TIMEOUT_S = 2 * 3600
+_LITERAL = re.compile(r"""(['"`])((?:(?!\1)[^\\\n]|\\.){12,})\1""")
+
+
+def _name_pattern(full_name: str) -> str:
+    """vitest ``-t`` regex for one JSON-report fullName. The report joins describe and
+    test titles with a space, while ``-t`` matches them joined with " > ", so every
+    space may be either; the verdict checks that only the target test ran."""
+    return "^" + re.escape(full_name).replace("\\ ", "(?: | > )") + "$"
+
+
+def _split_name(name: str, hidden: list[str]) -> tuple[list[str], str]:
+    """(loot-relative files to run, fullName) for a consumers.json key."""
+    loot = config.LOOT + "/"
+    if "::" in name:
+        f, full = name.split("::", 1)
+        return [f[len(loot):] if f.startswith(loot) else f], full
+    return [h[len(loot):] for h in hidden], name
+
+
+def untouched_script(tests: list[tuple[str, list[str], str]], all_hidden: list[str]) -> str:
+    """Bash for one untouched image: stage every hidden test, then one seeded vitest
+    process per (key, files, fullName) writing /out/u/<i>.json."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
+    from aa.evaluate import HIDDEN_SRC
+    q = shlex.quote
+    lines = ["set -u", "mkdir -p /out/u", "cd /work/actual",
+             f"for t in {' '.join(q(t) for t in all_hidden)}; do mkdir -p \"$(dirname \"$t\")\" "
+             f"&& cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 3; done",
+             f"cd {config.LOOT}",
+             f"cp /checker/{SEED_SRC.name} {SEED_DST} && cp /checker/{SEED_CONFIG_SRC.name} "
+             f"{SEED_CONFIG_DST} || exit 3"]
+    for i, (_, files, full) in enumerate(tests):
+        cmd = " ".join(q(a) for a in vitest_clean_cmd(f"/out/u/{i}.json", files))
+        lines.append(f"ENV=node timeout 600 {cmd} -t {q(_name_pattern(full))} "
+                     f"> /out/u/{i}.log 2>&1; echo $? > /out/u/{i}.rc")
+    lines.append("echo done > /out/u/done")
+    return "\n".join(lines) + "\n"
+
+
+def reference_script(step_hidden: list[list[str]], *, static_checks: bool = True) -> str:
+    """Bash for one (zone, cond): apply /refs/T<k>.patch cumulatively; after each step
+    lint + typecheck on the tree as patched, then the hidden tests of steps 1..k
+    (seeded, clean) -> /out/T<k>/report.json; hidden tests and seed removed again
+    before the next patch. A patch that does not apply stops the chain
+    (/out/T<k>/apply_error)."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
+    from aa.evaluate import HIDDEN_SRC
+    q = shlex.quote
+    commit = "git -c user.name=aa -c user.email=aa@local -c commit.gpgsign=false commit -q --no-verify"
+    lines = ["set -u", "cd /work/actual",
+             f"{{ git add -A && {commit} --allow-empty -m evalbase; }} > /out/base.log 2>&1 || exit 3"]
+    cum: list[str] = []
+    for k, hidden in enumerate(step_hidden, start=1):
+        cum += hidden
+        rel = [t[len(config.LOOT) + 1:] for t in cum]
+        out = f"/out/T{k}"
+        clean = " ".join(q(a) for a in vitest_clean_cmd(f"{out}/report.json", rel))
+        lines += [
+            f"mkdir -p {out}; cd /work/actual",
+            f"git apply --whitespace=nowarn /refs/T{k}.patch > {out}/apply.log 2>&1 "
+            f"|| {{ echo 1 > {out}/apply_error; echo done > /out/done; exit 0; }}",
+            f"git diff --stat > {out}/stat.txt",
+            f"cd {config.LOOT}",
+        ]
+        if static_checks:
+            lines += [f"timeout 1200 yarn lint > {out}/lint.log 2>&1; echo $? > {out}/lint_rc",
+                      f"timeout 1200 yarn tsgo -b > {out}/typecheck.log 2>&1; "
+                      f"echo $? > {out}/typecheck_rc"]
+        lines += [
+            f"( cd /work/actual && for t in {' '.join(q(t) for t in cum)}; do "
+            f"mkdir -p \"$(dirname \"$t\")\" && cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 1; done ) "
+            f"|| {{ echo 1 > {out}/hidden_error; }}",
+            f"cp /checker/{SEED_SRC.name} {SEED_DST} && cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST}",
+            f"ENV=node timeout 1200 {clean} > {out}/vitest.log 2>&1; echo $? > {out}/vitest_rc",
+            f"rm -f {SEED_DST} {SEED_CONFIG_DST}",
+            f"( cd /work/actual && rm -f {' '.join(q(t) for t in cum)} )",
+        ]
+    lines.append("echo done > /out/done")
+    return "\n".join(lines) + "\n"
+
+
+def _docker(cond: str, name: str, out: Path, script: str, extra: list[str]) -> list[str]:
+    from aa.checker import SEED_SRC
+    return ["docker", "run", "--rm", "--name", re.sub(r"[^\w.-]", "_", name),
+            "--network", "none", "--cpus", "2", "--memory", "6g",
+            "-v", f"{SEED_SRC.parent}:/checker:ro", "-v", f"{out}:/out", *extra,
+            f"aa-actual:{cond}", "bash", "-c", script]
+
+
+def _load_report(p: Path) -> dict | None:
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def untouched_verdicts(tests: list[tuple[str, list[str], str]], out: Path) -> dict[str, dict]:
+    """Per key: the test must be the only one that ran and it (every match) must fail."""
+    from aa.suite import parse_vitest_json
+    root = f"/work/actual/{config.LOOT}"
+    res: dict[str, dict] = {}
+    for i, (key, files, full) in enumerate(tests):
+        rep = _load_report(out / "u" / f"{i}.json")
+        if rep is None:
+            res[key] = {"ok": False, "why": "no report"}
+            continue
+        r = parse_vitest_json(rep, root)
+        ran = sorted(r.passed | r.failed)
+        mine = [t for t in ran if t.split("::", 1)[1] == full and t.split("::", 1)[0] in files]
+        others = [t for t in ran if t not in mine]
+        failed = [t for t in mine if t in r.failed]
+        ok = bool(mine) and not others and len(failed) == len(mine)
+        why = None if ok else ("did not run" if not mine else
+                               f"other tests ran: {others[:3]}" if others else "passed")
+        res[key] = {"ok": ok, "ran": len(ran), "failed": len(failed), "why": why}
+    return res
+
+
+def _read(p: Path) -> str:
+    try:
+        return p.read_text()
+    except OSError:
+        return ""
+
+
+def reference_leaks(zone: str, cond: str, root: Path | None = None) -> dict[str, Any]:
+    """Hidden-test content in a zone's reference patches: files under any step's hidden
+    paths or test files, test names, and >=12-char string literals of the hidden tests
+    on added lines that are neither in the step statements (public, case-insensitive)
+    nor already in the touched files of the untouched variant (work/variants/<cond>)."""
+    from aa.chain_eval import load_chain as eval_chain
+    ch = eval_chain(zone, root)
+    hidden_paths = {h for s in ch.steps for h in s.hidden}
+    names = {n.split("::", 1)[-1] for s in ch.steps for n in s.tests}
+    literals: set[str] = set()
+    for s in ch.steps:
+        for h in s.hidden:
+            literals |= {m.group(2) for m in _LITERAL.finditer((s.dir / "hidden" / h).read_text())}
+    public = "\n".join(s.dir.joinpath("statement.md").read_text() for s in ch.steps).lower()
+    variant = config.WORK / "variants" / cond
+    out: dict[str, Any] = {}
+    for s in ch.steps:
+        p = s.dir / f"reference.{cond}.patch"
+        if not p.exists():
+            out[s.id] = {"missing": True}
+            continue
+        text = p.read_text()
+        files = re.findall(r"^diff --git a/(\S+) b/", text, re.M)
+        added = "\n".join(l[1:] for l in text.splitlines()
+                          if l.startswith("+") and not l.startswith("+++"))
+        out[s.id] = {
+            "files": files,
+            "hidden_or_test_files": [f for f in files if f in hidden_paths
+                                     or re.search(r"\.(test|spec)\.[jt]sx?$|__mocks__|/mocks/", f)],
+            "test_names": sorted(n for n in names if n in added),
+            "literals": sorted(l for l in literals if l in added and l.lower() not in public
+                               and not any(l in _read(variant / f) for f in files)),
+        }
+    return out
+
+
+def sanity(zone: str, conds: tuple[str, ...] = config.CONDITIONS2, *, root: Path | None = None,
+           work: Path | None = None, untouched: bool = True, references: bool = True,
+           runner: Any = None) -> dict[str, Any]:
+    """Run the sanity checks for one zone; return the verdicts (also written to
+    ``tasks2/<zone>/sanity_check.json``). ``work``: scratch dir for container outputs."""
+    import subprocess
+    import tempfile
+
+    from aa.chain_eval import load_chain as eval_chain
+    from aa.chain_eval import step_outcome
+    from aa.evaluate import stage_hidden_tests
+    run = runner or (lambda argv, t: subprocess.run(argv, capture_output=True, text=True,
+                                                     timeout=t).returncode)
+    ch = eval_chain(zone, root)
+    work = Path(work or tempfile.mkdtemp(prefix=f"aa-sanity-{zone}-"))
+    result: dict[str, Any] = {"zone": zone, "conds": {}}
+    for cond in conds:
+        cres: dict[str, Any] = {"leaks": reference_leaks(zone, cond, root)}
+        if untouched:
+            out = work / cond / "untouched"
+            out.mkdir(parents=True, exist_ok=True)
+            all_hidden: list[str] = []
+            tests: list[tuple[str, list[str], str]] = []
+            for s in ch.steps:
+                all_hidden += stage_hidden_tests(s.dir, s.hidden, cond, out)
+                for key in s.tests:
+                    files, full = _split_name(key, s.hidden)
+                    tests.append((f"{s.id}::{key}", files, full))
+            run(_docker(cond, f"aa-sanity-u-{zone}-{cond}", out,
+                        untouched_script(tests, all_hidden), []), UNTOUCHED_TIMEOUT_S)
+            v = untouched_verdicts(tests, out)
+            per_step = {s.id: {k.split("::", 1)[1] if k.count("::") == 1 else k[len(s.id) + 2:]:
+                               vv for k, vv in v.items() if k.startswith(s.id + "::")}
+                        for s in ch.steps}
+            cres["untouched"] = {"all_fail_individually": all(x["ok"] for x in v.values()),
+                                 "steps": per_step}
+        if references:
+            out = work / cond / "refs"
+            refs = out / "refs"
+            refs.mkdir(parents=True, exist_ok=True)
+            step_hidden = []
+            for s in ch.steps:
+                step_hidden.append(stage_hidden_tests(s.dir, s.hidden, cond, out))
+                src = s.dir / f"reference.{cond}.patch"
+                (refs / f"{s.id}.patch").write_text(src.read_text() if src.exists() else "")
+            run(_docker(cond, f"aa-sanity-r-{zone}-{cond}", out, reference_script(step_hidden),
+                        ["-v", f"{refs}:/refs:ro"]), REFERENCE_TIMEOUT_S)
+            steps: dict[str, Any] = {}
+            for s in ch.steps:
+                d = out / s.id
+                if not d.exists():
+                    steps[s.id] = {"ok": False, "why": "not reached"}
+                    continue
+                if (d / "apply_error").exists():
+                    steps[s.id] = {"ok": False, "why": "patch does not apply",
+                                   "log": (d / "apply.log").read_text()[:500]}
+                    continue
+                rc = {k: (int((d / f"{k}_rc").read_text()) if (d / f"{k}_rc").exists() else None)
+                      for k in ("lint", "typecheck")}
+                rep = _load_report(d / "report.json")
+                # tests a later step deliberately contradicts (chain.json supersedes)
+                upto = {p.id: step_outcome(rep, p, ch.superseded(s, p)) for p in ch.steps[:s.index]}
+                failing = {sid: sorted(n for n, ok in o["tests"].items() if not ok)
+                           for sid, o in upto.items()}
+                ok = all(o["correct"] for o in upto.values()) and rc["lint"] == 0 \
+                    and rc["typecheck"] == 0
+                steps[s.id] = {"ok": ok, "lint_ok": rc["lint"] == 0,
+                               "typecheck_ok": rc["typecheck"] == 0,
+                               "own": {"consumers_passed": upto[s.id]["consumers_passed"],
+                                       "consumers_total": upto[s.id]["consumers_total"]},
+                               "superseded": {p.id: sorted(ch.superseded(s, p))
+                                              for p in ch.steps[:s.index - 1]
+                                              if ch.superseded(s, p)},
+                               "failing": {k: v for k, v in failing.items() if v}}
+            cres["references"] = {"all_ok": all(x["ok"] for x in steps.values()), "steps": steps}
+        result["conds"][cond] = cres
+    (ch.dir / SANITY_FILE).write_text(json.dumps(result, indent=2) + "\n")
+    return result

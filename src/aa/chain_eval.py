@@ -133,6 +133,18 @@ class Chain:
     steps: list[Step]
     zone_files: dict[str, list[str]] | list[str]
     t2_reuse: dict[str, Any] = field(default_factory=dict)
+    # {superseding step id: {earlier step id: [test names]}}: earlier tests a later
+    # step deliberately contradicts (chain.json ``supersedes`` on the later step).
+    supersedes: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+
+    def superseded(self, at: "Step", prev: "Step") -> frozenset[str]:
+        """Tests of ``prev`` that steps up to ``at`` supersede: from ``at`` on they are
+        expected to fail and are neither carried defects nor part of prev's
+        correctness on this tree."""
+        out: set[str] = set()
+        for s in self.steps[prev.index:at.index]:
+            out |= set(self.supersedes.get(s.id, {}).get(prev.id, ()))
+        return frozenset(out)
 
     def step(self, step_id: str) -> Step:
         for s in self.steps:
@@ -213,8 +225,21 @@ def load_chain(zone: str, tasks_root: Path | None = None) -> Chain:
     zf = raw.get("zone_files")
     if not zf:
         raise ValueError(f"{zone}: chain.json has no zone_files")
+    supersedes: dict[str, dict[str, list[str]]] = {}
+    for i, rs in enumerate(raw.get("steps") or [], start=1):
+        sup = rs.get("supersedes") if isinstance(rs, dict) else None
+        if not sup:
+            continue
+        for prev_id, names in sup.items():
+            prev = next((p for p in steps[:i - 1] if p.id == prev_id), None)
+            if prev is None:
+                raise ValueError(f"T{i}: supersedes {prev_id!r}, not an earlier step")
+            unknown = [n for n in names if n not in prev.tests]
+            if unknown:
+                raise ValueError(f"T{i}: supersedes unknown {prev_id} tests {unknown[:3]}")
+        supersedes[f"T{i}"] = {k: list(v) for k, v in sup.items()}
     return Chain(zone=base.zone, dir=base.root, steps=steps, zone_files=zf,
-                 t2_reuse=raw.get("t2_reuse") or {})
+                 t2_reuse=raw.get("t2_reuse") or {}, supersedes=supersedes)
 
 
 # --------------------------------------------------------------------------- container
@@ -382,19 +407,36 @@ def consumer_coverage(status: dict[str, bool], step: Step) -> dict[str, bool]:
     return {c: all(ok for n, ok in status.items() if step.tests[n] == c) for c in step.consumers}
 
 
-def step_outcome(report: dict | None, step: Step) -> dict[str, Any]:
+def _is_named(tid: str, name: str, files: set[str]) -> bool:
+    """Whether report id ``<file>::<fullName>`` is the consumers.json test ``name``."""
+    if "::" in name:
+        f, full = name.split("::", 1)
+        return tid == f"{_loot_rel(f)}::{full}"
+    return tid.split("::", 1)[0] in files and tid.split("::", 1)[1] == name
+
+
+def step_outcome(report: dict | None, step: Step,
+                 ignore: frozenset[str] = frozenset()) -> dict[str, Any]:
     """correct = every hidden file of the step in the report, >= 1 pass, no failure in
-    those files, and every consumers.json test passing."""
+    those files, and every consumers.json test passing. ``ignore``: consumers.json
+    names superseded by a later step (:meth:`Chain.superseded`), left out of all of it;
+    a consumer whose every test is ignored is left out too."""
     res = _report_ids(report)
+    files = {_loot_rel(h) for h in step.hidden}
+    if ignore:
+        tests = {n: c for n, c in step.tests.items() if n not in ignore}
+        step = Step(id=step.id, index=step.index, kind=step.kind, dir=step.dir,
+                    hidden=step.hidden, tests=tests,
+                    consumers=[c for c in step.consumers if c in set(tests.values())])
     status = test_status(res, step)
     cov = consumer_coverage(status, step)
-    files = {_loot_rel(h) for h in step.hidden}
     if res is None:
         passed = failed = []
         missing = list(step.hidden)
     else:
         passed = sorted(t for t in res.passed if t.split("::", 1)[0] in files)
-        failed = sorted(t for t in res.failed if t.split("::", 1)[0] in files)
+        failed = sorted(t for t in res.failed if t.split("::", 1)[0] in files
+                        and not any(_is_named(t, n, files) for n in ignore))
         present = {t.split("::", 1)[0] for t in res.passed | res.failed | res.skipped}
         present |= {os.path.relpath(f.get("name", ""), CONTAINER_LOOT)
                     for f in (report or {}).get("testResults", [])}
@@ -639,9 +681,11 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
     statuses = {step.id: own["tests"]}
     carried_detail: dict[str, Any] = {}
     for prev in chain.steps[:step.index - 1]:
-        o = step_outcome(report, prev)
+        sup = chain.superseded(step, prev)
+        o = step_outcome(report, prev, sup)
         statuses[prev.id] = o["tests"]
         carried_detail[prev.id] = {"correct": o["correct"],
+                                   "superseded_tests": len(sup),
                                    "failed_tests": sum(not v for v in o["tests"].values()),
                                    "consumers_passed": o["consumers_passed"],
                                    "consumers_total": o["consumers_total"]}
