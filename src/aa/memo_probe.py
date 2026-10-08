@@ -37,6 +37,8 @@ MAX_NO_DIFF_RETRIES = 2
 CALL_TIMEOUT_S = 600
 MEMO_RAW = config.WORK / "memo"
 CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
+# Study 1's memorisation probe covers the study-1 agents only (haiku joined in study 2).
+MEMO_AGENTS = ("claude", "codex")
 CODEX_AUTH_FILE = Path.home() / ".codex" / "auth.json"
 
 PROMPT_TEMPLATE = (
@@ -83,9 +85,9 @@ def build_prompt(statement: str, touched_files: Iterable[str]) -> str:
 
 
 def estimate(n_tasks: int, workers: int = WORKERS) -> str:
-    calls = n_tasks * len(config.AGENTS)
+    calls = n_tasks * len(MEMO_AGENTS)
     minutes = -(-calls // workers)  # ~1 min per call
-    return (f"{n_tasks} tasks x {len(config.AGENTS)} agents = {calls} calls, "
+    return (f"{n_tasks} tasks x {len(MEMO_AGENTS)} agents = {calls} calls, "
             f"~{minutes} min wall time at {workers} parallel (~1 min/call); "
             "subscription quota only, no API spend")
 
@@ -170,12 +172,12 @@ def probe_docker_argv(agent: str, out_dir: Path, auth_dir: Path | None = None) -
     model's answer lands in /out. Empty workdir, isolated agent config."""
     argv = ["docker", "run", "--rm", "-i", "-v", f"{out_dir}:/out", "-w", "/tmp/empty"]
     model = config.MODELS[agent]
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
         script = ('mkdir -p /tmp/cc /tmp/empty && cd /tmp/empty && P="$(cat)" && '
                   f'claude -p "$P" --model {model} --tools "" --output-format json < /dev/null '
                   "> /out/stdout.txt 2> /out/stderr.txt")
-    elif agent == "codex":
+    elif config.engine(agent) == "codex":
         if auth_dir is None:
             raise ValueError("codex needs auth_dir")
         argv += ["-v", f"{auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
@@ -193,7 +195,7 @@ def _run_probe_container(agent: str, prompt: str, tmp: Path,
     out = tmp / "out"
     out.mkdir()
     auth = None
-    if agent == "codex":
+    if config.engine(agent) == "codex":
         auth = tmp / "auth"
         auth.mkdir()
         shutil.copy2(CODEX_AUTH_FILE, auth / "auth.json")
@@ -258,7 +260,7 @@ def missing_entries(tasks: list[Any], tasks_dir: Path = config.TASKS) -> set[tup
     for t in tasks:
         p = _task_dir(t, tasks_dir) / "memo.json"
         memo = json.loads(p.read_text()) if p.exists() else {}
-        for agent in config.AGENTS:
+        for agent in MEMO_AGENTS:
             if (memo.get(agent) or {}).get("similarity") is None:
                 out.add((_get(t, "id"), agent))
     return out
@@ -304,7 +306,7 @@ def run_probe(
     for t in tasks:
         statement = (_task_dir(t, tasks_dir) / "statement.md").read_text()
         prompt = build_prompt(statement, _get(t, "touched_files", []))
-        for agent in config.AGENTS:
+        for agent in MEMO_AGENTS:
             if only is not None and (_get(t, "id"), agent) not in only:
                 continue
             jobs.append((t, agent, prompt, raw_dir / f"{_get(t, 'id')}.{agent}.txt"))
@@ -355,7 +357,7 @@ def run_probe(
         if not memo:
             continue
         memo_path.write_text(json.dumps(memo, indent=2) + "\n")
-        sims = [(memo.get(a) or {}).get("similarity") for a in config.AGENTS]
+        sims = [(memo.get(a) or {}).get("similarity") for a in MEMO_AGENTS]
         if any(s is not None and s >= MEMORISED_THRESHOLD for s in sims):
             verdicts[tid] = True
         elif any(s is None for s in sims):

@@ -382,14 +382,14 @@ def _cmd_memo_run(args: argparse.Namespace) -> int:
     if image_digest(PROBE_IMAGE) is None:
         print(f"docker image {PROBE_IMAGE} missing; run `aa image build-cli` first", file=sys.stderr)
         return 2
-    from aa.memo_probe import missing_entries
+    from aa.memo_probe import MEMO_AGENTS, missing_entries
     tasks = load_tasks(selected_only=False)
     if args.task:
         tasks = [t for t in tasks if t.id in set(args.task)]
     only = missing_entries(tasks) if args.missing_only else None
     if args.agents:
         agents = set(args.agents.split(","))
-        unknown = agents - set(config.AGENTS)
+        unknown = agents - set(MEMO_AGENTS)
         if unknown:
             print(f"unknown agent(s): {sorted(unknown)}", file=sys.stderr)
             return 2

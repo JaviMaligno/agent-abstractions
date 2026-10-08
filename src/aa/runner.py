@@ -42,7 +42,7 @@ INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
 PROMPT_TEMPLATE = Path(__file__).with_name("prompt.md")
 CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
-CLI_VERSIONS = {"claude": "2.1.289", "codex": "0.159.3"}
+CLI_VERSIONS = {"claude": "2.1.289", "haiku": "2.1.289", "codex": "0.159.3"}
 CPUS = "2"
 MEMORY = "6g"
 SCHEDULE_SEED = 20261005
@@ -136,13 +136,13 @@ CODEX_NO_WEB = ("--strict-config -c web_search=disabled --disable apps --disable
 def agent_command(agent: str) -> str:
     """Shell command that runs the agent inside the container, stdout -> /out/transcript.jsonl."""
     model = config.MODELS[agent]
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
                 f"--output-format stream-json --verbose --permission-mode bypassPermissions "
                 f"--effort {config.EFFORT} "
                 f"{CLAUDE_NO_WEB} --max-turns {config.TURN_LIMIT} < /dev/null "
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
-    if agent == "codex":
+    if config.engine(agent) == "codex":
         return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
                 f"-c model_reasoning_effort={config.EFFORT} {CODEX_NO_WEB} "
                 f'--skip-git-repo-check "$(cat /task/prompt.txt)" < /dev/null '
@@ -162,9 +162,9 @@ def container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S) -> str
     - The agent's exit code goes to /out/exit_code (124 = wall-clock timeout).
     """
     auth = ""
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         auth = "mkdir -p /tmp/cc"
-    elif agent == "codex":
+    elif config.engine(agent) == "codex":
         # CODEX_HOME must be writable (sessions/logs); seed it with auth.json only.
         auth = "mkdir -p /tmp/codexhome && cp /codex-auth/auth.json /tmp/codexhome/auth.json"
     else:
@@ -211,11 +211,11 @@ def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, prompt_file:
     argv = ["docker", "run", "--rm", "-i", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
             "-v", f"{prompt_file}:/task/prompt.txt:ro", "-v", f"{out_dir}:/out"]
     argv += blocked_host_args()
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         # Credentials only: empty config dir, token through the environment
         # (value inherited from the host process env, never on the argv).
         argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
-    elif agent == "codex":
+    elif config.engine(agent) == "codex":
         if codex_auth_dir is None:
             raise ValueError("codex needs codex_auth_dir")
         argv += ["-v", f"{codex_auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
@@ -300,9 +300,9 @@ def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: i
         prompt_file = tmp / "prompt.txt"
         prompt_file.write_text(prompt)
         auth_dir = None
-        if agent == "claude":
+        if config.engine(agent) == "claude":
             env["CLAUDE_CODE_OAUTH_TOKEN"] = CLAUDE_TOKEN_FILE.read_text().strip()
-        elif agent == "codex":
+        elif config.engine(agent) == "codex":
             auth_dir = tmp / "codex-auth"
             auth_dir.mkdir()
             shutil.copy(CODEX_AUTH, auth_dir / "auth.json")

@@ -285,3 +285,11 @@ the sections above and why.
       correctness per step with the timed-out steps removed
       (`sensitivity_excluding_timeouts`, with the number dropped per condition). A
       primary result that does not hold there is reported as dependent on timeouts.
+12. **Third agent: Haiku 5.5** (2026-10-08). Haiku 5.5 (Claude Code, effort medium) added
+    as a third agent, decided BEFORE any pilot result was inspected (the pilot was
+    running, no step evaluated); motivation: a weaker model gives H1 room above the
+    floor; same tasks, same pilot rule; size +256 runs. Agent `haiku` = Claude Code CLI
+    with model `claude-haiku-5-5`, identical to `claude` in every other respect (CLI
+    flags, no web, `--effort medium`, token, parsers, contamination detection,
+    transcripts); runs under `runs2*/haiku/`, reported as its own agent by `aa tables2`
+    (§4, §7: 768 runs in total).

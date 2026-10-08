@@ -383,7 +383,7 @@ def extract_trace(agent: str, lines: Iterable[str]) -> dict[str, Any]:
             continue
         if not isinstance(ev, dict):
             continue
-        if agent == "claude":
+        if config.engine(agent) == "claude":
             if ev.get("type") != "assistant":
                 continue
             msg = ev.get("message") or {}

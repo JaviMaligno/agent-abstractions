@@ -90,9 +90,9 @@ def container_name(agent: str, cond: str, zone: str, chain_idx: int, step_id: st
 # --------------------------------------------------------------------------- container
 
 def _auth_setup(agent: str) -> str:
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         return "mkdir -p /tmp/cc"
-    if agent == "codex":
+    if config.engine(agent) == "codex":
         return "mkdir -p /tmp/codexhome && cp /codex-auth/auth.json /tmp/codexhome/auth.json"
     raise ValueError(f"unknown agent {agent!r}")
 
@@ -157,9 +157,9 @@ def chain_docker_argv(agent: str, cond: str, name: str, prompt_file: Path, out_d
             "--memory", runner.MEMORY,
             "-v", f"{prompt_file}:/task/prompt.txt:ro", "-v", f"{out_dir}:/out"]
     argv += runner.blocked_host_args()
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         argv += ["-e", "CLAUDE_CONFIG_DIR=/tmp/cc", "-e", "CLAUDE_CODE_OAUTH_TOKEN"]
-    elif agent == "codex":
+    elif config.engine(agent) == "codex":
         if codex_auth_dir is None:
             raise ValueError("codex needs codex_auth_dir")
         argv += ["-v", f"{codex_auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
@@ -179,9 +179,9 @@ def docker_launcher(agent: str, cond: str, name: str, prompt_file: Path, out_dir
                     tmp: Path, wall_limit_s: int) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     auth_dir = None
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         env["CLAUDE_CODE_OAUTH_TOKEN"] = runner.CLAUDE_TOKEN_FILE.read_text().strip()
-    elif agent == "codex":
+    elif config.engine(agent) == "codex":
         auth_dir = tmp / "codex-auth"
         auth_dir.mkdir()
         shutil.copy(runner.CODEX_AUTH, auth_dir / "auth.json")

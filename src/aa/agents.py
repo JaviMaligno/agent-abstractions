@@ -13,6 +13,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from aa import config
+
 Outcome = Literal["ok", "timeout", "infra"]
 
 
@@ -258,9 +260,9 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
 
 
 def parse_stream(agent: str, lines: Iterable[str]) -> tuple[Usage, Outcome]:
-    if agent == "claude":
+    if config.engine(agent) == "claude":
         return parse_claude_stream(lines)
-    if agent == "codex":
+    if config.engine(agent) == "codex":
         return parse_codex_stream(lines)
     raise ValueError(f"unknown agent {agent!r}")
 
@@ -334,13 +336,13 @@ def _agent_actions(agent: str, evs: list[dict[str, Any]]) -> Iterable[tuple[str,
     inputs, apply_patch), where a bare number is likely just a literal.
     """
     for ev in evs:
-        if agent == "claude" and ev.get("type") == "assistant":
+        if config.engine(agent) == "claude" and ev.get("type") == "assistant":
             for b in (ev.get("message") or {}).get("content") or []:
                 if isinstance(b, dict) and b.get("type") in ("tool_use", "server_tool_use"):
                     name = str(b.get("name") or "")
                     yield (name, json.dumps(b.get("input"), ensure_ascii=False),
                            name in _CLAUDE_EDIT_TOOLS)
-        elif agent == "codex" and ev.get("type") in ("item.started", "item.completed"):
+        elif config.engine(agent) == "codex" and ev.get("type") in ("item.started", "item.completed"):
             item = ev.get("item") or {}
             it = item.get("type")
             if it in _CODEX_TOOL_ITEMS and it != "file_change":

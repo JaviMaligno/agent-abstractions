@@ -133,3 +133,8 @@ validate, sanity).
 - [ ] If base missed-copy rates are 20–80 %, amend chains to 10 per zone (dated, before
   the full run). Give time + quota estimate; full run after Javier's go.
 - [ ] Full run → evaluate → `aa tables2` → design review → `docs/results-study2.md`.
+- Note (2026-10-08, spec amendment 12): agent `haiku` (Claude Code, `claude-haiku-5-5`,
+  effort medium) added as a third agent before any pilot result was inspected. Its pilot
+  (1 chain per zone × cond, same pilot rule) and full run (+256 runs) go through the same
+  commands with `--agent haiku`; it shares the Claude subscription quota, so the estimate
+  must include it.

@@ -21,8 +21,21 @@ CONDITION_PATCHES = {
 # tasks, issue checks) never iterate over them.
 CONDITIONS2 = ("R", "F")
 ALL_CONDITIONS = CONDITIONS + CONDITIONS2
-AGENTS = ("claude", "codex")
-MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
+AGENTS = ("claude", "codex", "haiku")
+MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna", "haiku": "claude-haiku-5-5"}
+# CLI that runs each agent. `haiku` (study 2, amendment 12) is Claude Code with a
+# different model and is identical to `claude` in every other respect (flags, no-web,
+# effort, token, parsers, contamination checks); the agent name stays in outputs/paths.
+ENGINE = {"claude": "claude", "haiku": "claude", "codex": "codex"}
+
+
+def engine(agent: str) -> str:
+    """CLI engine ("claude" or "codex") of an agent; ValueError if unknown."""
+    try:
+        return ENGINE[agent]
+    except KeyError:
+        raise ValueError(f"unknown agent {agent!r}") from None
+
 # Reasoning effort pinned to the same named level for both agents (Javier,
 # 2026-10-06): with an empty config Claude Code ran an adaptive low effort
 # (median 151 thinking tokens, tests never run) against Codex's ~734.
