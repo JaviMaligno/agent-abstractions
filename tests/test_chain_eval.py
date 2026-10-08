@@ -284,6 +284,52 @@ def test_missed_copy_preexisting_leaves_out_the_t2_consumer(env):
     assert (r["consumers_preexisting_passed"], r["consumers_preexisting_total"]) == (2, 3)
 
 
+def test_depends_on_f_comment_fact_tag_reaches_the_result(env):
+    cj = env / "tasks2" / "Z1" / "chain.json"
+    meta = json.loads(cj.read_text())
+    meta["steps"] = [{"id": "T1", "depends_on_f_comment_fact": True}, "T2", "T3", "T4"]
+    cj.write_text(json.dumps(meta))
+    c = load_chain("Z1", env / "tasks2")
+    assert [s.depends_on_f_comment_fact for s in c.steps] == [True, None, None, None]
+    r = ev(make_step(env / "runs2"), env, rep=report({1: all_pass(1)}))
+    assert r["depends_on_f_comment_fact"] is True
+    r = ev(make_step(env / "runs2", step="T2"), env, rep=report({1: all_pass(1), 2: all_pass(2)}))
+    assert r["depends_on_f_comment_fact"] is None
+    meta["steps"][0]["depends_on_f_comment_fact"] = "yes"
+    cj.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="depends_on_f_comment_fact"):
+        load_chain("Z1", env / "tasks2")
+
+
+def test_real_chains_tag_every_step():
+    for zone in ("Z1", "Z2", "Z3", "Z4"):
+        tags = [s.depends_on_f_comment_fact for s in load_chain(zone).steps]
+        assert all(isinstance(t, bool) for t in tags), zone
+    assert [s.depends_on_f_comment_fact for s in load_chain("Z4").steps] == [
+        False, True, True, True]
+
+
+def test_z4_budget_template_merged_into_next_date():
+    """Spec amendment 2026-10-08, item 8: the template walks occurrences with
+    getNextDate, so its test counts towards the next-date consumer."""
+    c = load_chain("Z4")
+    assert c.preexisting_consumers == ["next-date", "upcoming-dates"]
+    t1 = c.step("T1")
+    assert "budget-template" not in t1.consumers
+    tmpl = [n for n in t1.tests if "schedule template" in n]
+    assert len(tmpl) == 1 and t1.tests[tmpl[0]] == "next-date"
+    for sid in ("T3", "T4"):
+        assert c.step(sid).consumers == ["next-date", "upcoming-dates", "dates-in-range"]
+    # next-date updated only with its template test passing too
+    status = {n: True for n in t1.tests}
+    assert chain_eval.consumer_coverage(status, t1) == {"next-date": True,
+                                                         "upcoming-dates": True}
+    status[tmpl[0]] = False
+    cov = chain_eval.consumer_coverage(status, t1)
+    assert cov == {"next-date": False, "upcoming-dates": True}
+    assert missed_copy("rule", sum(cov.values()), len(cov)) is True
+
+
 def test_missed_copy_preexisting_on_t1_and_off_rule_steps(env):
     rep = report({1: all_pass(1, **{"avg skips goal": "failed"})})
     r1 = ev(make_step(env / "runs2"), env, rep=rep)

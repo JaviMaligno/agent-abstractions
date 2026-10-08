@@ -296,3 +296,54 @@ def test_duplication_only_for_counted_steps():
     s = tables2.summarise(rows, chains)["claude"]
     assert set(s["duplication"]) == {"T0", "T1", "T2", "T3"}
     assert s["duplication_growth_T0_to_T4"]["R"]["n"] == 0
+
+
+def test_denominators_and_sensitivity_excluding_timeouts():
+    # Counted rule steps form the denominator: a timeout is counted on its tree (here
+    # a missed copy), zero consumers updated stays in as not missed; the sensitivity
+    # table drops the timeout.
+    rows = [_mini(step=1, status="timeout", correct=True, consumers_passed=2,
+                  missed_copy=None),
+            _mini(chain=1, step=1, consumers_passed=0, missed_copy=None, correct=False),
+            _mini(chain=2, step=1),
+            _mini(chain=3, step=1, status="infra"),
+            _mini(chain=0, step=2, status="timeout"),
+            _mini(cond="F", step=1)]
+    s = tables2.summarise(rows)["claude"]
+    assert (s["missed_copy"]["R"]["k"], s["missed_copy"]["R"]["n"]) == (1, 3)
+    assert s["correct_by_step"]["T1"]["R"]["k"] == 1       # the timeout is not correct
+    sv = s["sensitivity_excluding_timeouts"]
+    assert sv["timeouts_dropped"] == {"R": 2, "F": 0}
+    assert (sv["missed_copy"]["R"]["k"], sv["missed_copy"]["R"]["n"]) == (0, 2)
+    assert (sv["missed_copy_by_step"]["T1"]["R"]["k"],
+            sv["missed_copy_by_step"]["T1"]["R"]["n"]) == (0, 2)
+    assert (sv["correct_by_step"]["T1"]["R"]["k"], sv["correct_by_step"]["T1"]["R"]["n"]) \
+        == (1, 2)
+    assert sv["correct_by_step"]["T2"]["R"]["n"] == 0
+    assert sv["missed_copy"]["F"]["n"] == 1
+    md = tables2.render_markdown({"claude": s})
+    assert "### Sensitivity: without timed-out steps" in md
+    assert "Timed-out steps dropped: R 2, F 0." in md
+
+
+def test_f_comment_fact_split():
+    rows = [_mini(zone="Z4", step=1, depends_on_f_comment_fact=False),
+            _mini(zone="Z4", step=3, depends_on_f_comment_fact=True, consumers_passed=1,
+                  missed_copy=None, correct=False),
+            _mini(zone="Z4", step=2, depends_on_f_comment_fact=True),
+            _mini(cond="F", zone="Z4", step=3, depends_on_f_comment_fact=True),
+            _mini(cond="F", zone="Z1", step=1, depends_on_f_comment_fact=False)]
+    s = tables2.summarise(rows)["claude"]
+    sp = s["f_comment_fact_split"]
+    assert set(sp) == {"depends", "independent"}            # no untagged step
+    assert (sp["depends"]["missed_copy"]["R"]["k"], sp["depends"]["missed_copy"]["R"]["n"]) \
+        == (1, 1)
+    assert (sp["depends"]["correct"]["R"]["k"], sp["depends"]["correct"]["R"]["n"]) == (1, 2)
+    assert (sp["independent"]["missed_copy"]["R"]["k"],
+            sp["independent"]["missed_copy"]["R"]["n"]) == (0, 1)
+    assert sp["depends"]["missed_copy"]["F"]["n"] == 1
+    assert tables2.comment_fact_group({}) == "untagged"
+    s2 = tables2.summarise(rows + [_mini(chain=9)])["claude"]
+    assert s2["f_comment_fact_split"]["untagged"]["correct"]["R"]["n"] == 1
+    md = tables2.render_markdown({"claude": s})
+    assert "### Doc-comment confound" in md and "| depends |" in md

@@ -16,7 +16,9 @@ Input contract (written by the chain evaluator, Task 4):
   `carried_defects` (number of previous steps' hidden tests failing, or a list of
   them), `contamination_flag`, `diff` (`added`, `removed`), `tokens` (`input`,
   `output`, `cached_input`), `turns`, `tool_calls`, `wall_s`, and on T2
-  `t2_reuses_logic` (`helper` | `copy` | `reimplements` | null);
+  `t2_reuses_logic` (`helper` | `copy` | `reimplements` | null), and
+  `depends_on_f_comment_fact` (the step's tag in chain.json: its hidden tests depend on
+  a fact stated only in F's doc comments; null = untagged);
 - one chain result per chain at `<runs>/<agent>/<cond>/<zone>/<chain>/chain_result.json`
   with `duplication`: `{"T0": {"clones": n, "duplicated_lines": n}, ..., "T4": {...}}`
   (`T0` = start of the chain; intermediate steps optional).
@@ -29,13 +31,21 @@ Counting rules (spec §5, as study 1):
   not correct). T2 correctness is also reported conditional on the chain's T1 being
   correct (T2 builds on T1's tree).
 - missed copy is measured on rule steps (T1, T3) only: >= 1 consumer updated and
-  >= 1 not. Zero consumers updated is *incorrect*, not a missed copy. The primary
+  >= 1 not. Zero consumers updated is *incorrect*, not a missed copy. Denominator
+  (spec amendment 2026-10-08, item 11): every counted rule step of the condition.
+  A `timeout` step is counted, on the tree as the agent left it (missed copy if
+  0 < updated < total there); a step with zero consumers updated stays in the
+  denominator as not missed. A sensitivity table repeats missed copy and correctness
+  without the `timeout` steps (`sensitivity_excluding_timeouts`). The primary
   measure counts only the consumers listed at T1 (`missed_copy_preexisting`): at T3
   the consumer the agent added at T2 can fail because T2 failed, so it is reported
   apart (`t2_consumer_ok`), and the all-consumer measure is kept as secondary. Each
   is taken from the evaluator's field when present, else derived from the counts.
 - carried defects are counted from T2 on (T1 has no previous steps).
 - steps whose transcript tripped the contamination check are counted but flagged.
+- doc-comment confound (spec amendment 2026-10-08, item 10): missed copy and
+  correctness are also split by the step's `depends_on_f_comment_fact` tag
+  (`f_comment_fact_split`: `depends` / `independent`, plus `untagged` if any).
 - Z4 is a weak R/F contrast (R already shares the date arithmetic; only the decision
   is repeated, docs/study2-variants.md), marked as such in the per-zone table.
 """
@@ -117,6 +127,12 @@ def is_counted(r: dict) -> bool:
 
 def is_correct(r: dict) -> bool:
     return r.get("status") == "ok" and bool(r.get("correct"))
+
+
+def comment_fact_group(r: dict) -> str:
+    """`depends` / `independent` by the step's chain.json tag, `untagged` without one."""
+    v = r.get("depends_on_f_comment_fact")
+    return "untagged" if v is None else ("depends" if v else "independent")
 
 
 def missed_copy(r: dict) -> bool:
@@ -424,6 +440,34 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
                               - int(d["T0"].get("duplicated_lines", 0)))
         dup_growth[c] = _dist(deltas)
 
+    # Sensitivity: the same headline rates without the timed-out steps.
+    no_to = {c: [r for r in by[c] if r.get("status") != "timeout"] for c in CONDITIONS2}
+    no_to_rule = {c: [r for r in no_to[c] if step_of(r) in RULE_STEPS] for c in CONDITIONS2}
+    sensitivity = {
+        "timeouts_dropped": {c: sum(1 for r in by[c] if r.get("status") == "timeout")
+                             for c in CONDITIONS2},
+        "missed_copy": rates(missed_copy_preexisting, no_to_rule),
+        "missed_copy_by_step": {f"T{s}": rates(missed_copy_preexisting,
+                                               {c: [r for r in no_to_rule[c]
+                                                    if step_of(r) == s] for c in CONDITIONS2})
+                                for s in RULE_STEPS},
+        "correct_by_step": {f"T{s}": rates(is_correct, {c: [r for r in no_to[c]
+                                                            if step_of(r) == s]
+                                                        for c in CONDITIONS2})
+                            for s in STEPS},
+    }
+
+    # Doc-comment confound: missed copy (primary) and correctness by the step's tag.
+    groups = [g for g in ("depends", "independent", "untagged")
+              if g != "untagged" or any(comment_fact_group(r) == g for r in steps)]
+    fact_split = {g: {
+        "missed_copy": rates(missed_copy_preexisting,
+                             {c: [r for r in rule[c] if comment_fact_group(r) == g]
+                              for c in CONDITIONS2}),
+        "correct": rates(is_correct, {c: [r for r in by[c] if comment_fact_group(r) == g]
+                                      for c in CONDITIONS2}),
+    } for g in groups}
+
     zones = sorted({r.get("zone") for r in steps}, key=str)
     per_zone = {z: {c: {
         "missed_copy": _rate(sum(missed_copy_preexisting(r) for r in rule[c]
@@ -473,6 +517,8 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
         "duplication_growth_T0_to_T4": dup_growth,
         "duplication_model": interaction_model(
             [{**d, "y": d["duplicated_lines"]} for d in dup_rows], "y", "linear"),
+        "sensitivity_excluding_timeouts": sensitivity,
+        "f_comment_fact_split": fact_split,
         "per_zone": per_zone,
         "per_zone_notes": per_zone_notes,
     }
@@ -543,6 +589,28 @@ def render_markdown(summary: dict) -> str:
         lines += ["", "Mixed-effects logistic (zone and chain random effects): "
                   + _model_line(s["missed_copy_model"], "F")
                   + " (log-odds of F vs R).", ""]
+
+        sv = s["sensitivity_excluding_timeouts"]
+        lines += ["### Sensitivity: without timed-out steps", "",
+                  "Timed-out steps dropped: " + ", ".join(
+                      f"{c} {sv['timeouts_dropped'][c]}" for c in C) + ".", "", head, sep,
+                  "| missed copy T1+T3 | " + " | ".join(
+                      sv["missed_copy"][c]["cell"] for c in C) + " |"]
+        for st, row in sv["missed_copy_by_step"].items():
+            lines.append(f"| missed copy {st} | " + " | ".join(row[c]["cell"] for c in C)
+                         + " |")
+        for st, row in sv["correct_by_step"].items():
+            lines.append(f"| correct {st} | " + " | ".join(row[c]["cell"] for c in C) + " |")
+        lines += ["", "### Doc-comment confound: steps whose tests depend on a fact stated "
+                  "only in F's comments", "",
+                  "| group | " + " | ".join(f"{c} missed copy (T1+T3)" for c in C) + " | "
+                  + " | ".join(f"{c} correct" for c in C) + " |",
+                  "|---" * (2 * len(C) + 1) + "|"]
+        for g, row in s["f_comment_fact_split"].items():
+            lines.append(f"| {g} | " + " | ".join(row["missed_copy"][c]["cell"] for c in C)
+                         + " | " + " | ".join(row["correct"][c]["cell"] for c in C) + " |")
+        lines += ["", "An F advantage confined to `depends` is at least partly a "
+                  "documentation effect, not a shape effect.", ""]
 
         lines += ["### Correct per step", "", head, sep]
         for st, row in s["correct_by_step"].items():

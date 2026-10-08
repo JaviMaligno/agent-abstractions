@@ -222,3 +222,66 @@ the sections above and why.
    an independent agent that did not take part in building R or F or in the first
    review; F is not changed unless that review finds a straw man, in which case the
    freeze is reopened and the amendment says so before any pilot run.
+8. **Z4: the budget-template consumer is merged into next-date** (added 2026-10-08,
+   before any pilot run; from a review of the blind references). The schedule template
+   walks a schedule's occurrences with `getNextDate(..., true)`, so it is not
+   independent of the next-date site: the blind T1 reference on R changes `getNextDate`
+   (and `rule-utils.ts`, `schedules/app.ts`) and the budget-template test passes with the
+   template's own two copies untouched. A separate budget-template consumer would then
+   credit a tree with "updating" the template through the next-date edit alone, so the
+   two would not be separate copies of the rule. So, for coverage, the template's test now belongs to the `next-date`
+   consumer at T1, T3 and T4 (`consumers.json`; `chain.json` steps and
+   `consumer_sites.next-date`, whose earlier note claiming independence is corrected).
+   T4 is merged too, so the T1-listed consumers stay the pre-existing ones there and the
+   template is not taken for the consumer added at T2. Z4 has **2 pre-existing
+   consumers** (next-date, upcoming-dates); `next-date` counts as updated only when both
+   its own test and the template test pass. No test, statement or reference changes.
+   The Z4 mutant check was re-run against the blind references
+   (`tasks2/Z4/mutant_check.json`): with the full T1 reference both tests pass; with
+   `getNextDate`'s change reverted the merged consumer is not updated (R and F); on R,
+   with the template's copies updated on their own but `getNextDate` not, the template
+   test passes and the next-date test fails, so the merged consumer is still not
+   updated; on F, reverting the template's own change leaves the template test passing. Z4 remains a weak contrast (item 2); with 2
+   pre-existing consumers its missed copy means "exactly one of the two updated".
+9. **Provenance records cleaned up** (added 2026-10-08, before any pilot run). In every
+   `tasks2/*/provenance.json` the blocks that described the superseded implementer and
+   its references (`implementation` in Z1, Z3, Z4; `references` in Z2) are moved under
+   `references_superseded`, so the top level describes only the blind references; each
+   file gains `implementer_audit` pointing to the orchestrator's transcript audit
+   (`docs/audits/2026-10-08-blind-implementers.md`, clean).
+10. **Doc-comment confound tagged per step** (added 2026-10-08, before any pilot run;
+    from `docs/study2-refactor-review-independent.md`, recommendation 1). Some of F's
+    doc comments state an inconsistency between copies, not only the rule: Z1 (the
+    average actions skip a category whose group row is missing, copy does not), Z2
+    (the template's rounding of a range and why it is harmless), Z4 (`weekendSolve` vs
+    `weekendSolveMode`). Each step in `chain.json` carries
+    `depends_on_f_comment_fact: true/false`: true when the step's hidden tests depend on
+    a fact stated only in F's comments, decided by reading the hidden tests (the basis is
+    recorded in each zone's `f_comment_fact`). Result: Z1 all false (every test category
+    has an existing group); Z2 all false (from T1 on no tested value is a range midpoint,
+    so neither rounding mode is exercised); Z3 all false (its comment facts, PluggyAI's
+    `fileId` and Akahu's tables, are visible at the R copies, and no assertion depends on
+    `fileId`); Z4 T1 false (daily weekend days are dropped "whichever direction"), T2, T3
+    and T4 true (new code must move dates in the configured direction, and the tests
+    assert both directions). The evaluator copies the tag into each `result.json`;
+    `aa tables2` reports missed copy (primary) and correctness by condition for
+    `depends` and `independent` steps (`f_comment_fact_split`). An F advantage
+    confined to `depends` is read as at least partly a documentation effect, and the
+    write-up then describes the treatment as "factored + documented helpers".
+    Rule steps tagged true are only Z4 T3, so this split is a check, not a test.
+11. **Denominators of the missed-copy rate** (added 2026-10-08, before any pilot run;
+    as implemented in `src/aa/tables2.py`). The missed-copy rate (primary, item 1) is
+    k / n over the **counted rule steps** (T1, T3) of the condition, where counted means
+    status not `setup_error`, `harness_error` or `infra*`, and no `eval_error` (the
+    excluded steps are reported by reason). A step is a missed copy when at least one
+    and not all of its pre-existing consumers are updated.
+    - **Timeouts** stay in the denominator: a timed-out step is evaluated on the tree
+      the agent left, and is a missed copy or not on that tree like any other step (it
+      is never correct).
+    - **Zero consumers updated** stays in the denominator as *not* a missed copy (it is
+      incorrect, §5.2), so the rate is per counted rule step, not per partially
+      updated step.
+    - **Sensitivity:** `aa tables2` repeats the missed-copy rate (T1+T3 and per step) and
+      correctness per step with the timed-out steps removed
+      (`sensitivity_excluding_timeouts`, with the number dropped per condition). A
+      primary result that does not hold there is reported as dependent on timeouts.

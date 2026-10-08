@@ -80,3 +80,14 @@ output is `tasks2/Z4/sanity_check.json`.
 
 - The author's own `sanity.json` (an earlier, independent run of check 1) agrees.
 - No test or reference was changed.
+
+---
+
+## Consumer merge (spec amendment 2026-10-08, item 8), 2026-10-08
+
+Before any pilot run, `budget-template` was merged into `next-date` for coverage at T1, T3
+and T4: the template walks occurrences with `getNextDate(..., true)`, and the blind T1
+reference on R makes the template test pass without touching the template. Z4 now has 2
+pre-existing consumers (next-date, upcoming-dates); T3/T4 have 3 (plus dates-in-range).
+Tests, statements and references are unchanged. The mutant check was re-run on the blind
+references (`mutant_check.json`) and `aa chain sanity Z4` re-run (`sanity_check.json`).

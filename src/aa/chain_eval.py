@@ -9,7 +9,8 @@ Task side (``tasks2/<zone>/``; shape loaded by :mod:`aa.chains`, plan Task 2):
   "rule", "consumers": [...]}, ...]``); ``zone_files`` (list, or ``{"R": [...], "F":
   [...]}``; repo-relative, or relative to ``packages/loot-core/src`` as in the spec's
   zone table); optional ``t2_reuse`` (``{"helpers": {"F": [names], "R": [names]},
-  "markers": [regex, ...]}``). Step kinds default to T1/T3 ``rule``, T2
+  "markers": [regex, ...]}``); optional per-step ``depends_on_f_comment_fact``
+  (bool, copied into each result). Step kinds default to T1/T3 ``rule``, T2
   ``consumer``, T4 ``build``.
 - ``T<k>/statement.md``, ``T<k>/hidden/<repo-relative test path>`` (every file under
   ``hidden/`` is a hidden test of that step), ``T<k>/consumers.json``
@@ -132,6 +133,10 @@ class Step:
     hidden: list[str]  # repo-relative hidden test paths
     tests: dict[str, str]  # test name -> consumer id
     consumers: list[str]
+    # chain.json ``depends_on_f_comment_fact`` (spec amendment 2026-10-08, item 10):
+    # the step's hidden tests depend on a fact stated only in F's doc comments.
+    # None when chain.json does not tag the step.
+    depends_on_f_comment_fact: bool | None = None
 
 
 @dataclass
@@ -240,8 +245,13 @@ def load_chain(zone: str, tasks_root: Path | None = None) -> Chain:
         if unknown or untested:
             raise ValueError(f"{sid}: consumers without tests {untested}, "
                              f"tests mapped to unknown consumers {unknown}")
+        info = (raw.get("steps") or [])[i - 1]
+        fact = info.get("depends_on_f_comment_fact") if isinstance(info, dict) else None
+        if fact is not None and not isinstance(fact, bool):
+            raise ValueError(f"{sid}: depends_on_f_comment_fact must be true/false")
         steps.append(Step(id=sid, index=i, kind=bs.kind or DEFAULT_KINDS.get(sid, "other"),
-                          dir=sdir, hidden=hidden, tests=dict(tests), consumers=consumers))
+                          dir=sdir, hidden=hidden, tests=dict(tests), consumers=consumers,
+                          depends_on_f_comment_fact=fact))
     zf = raw.get("zone_files")
     if not zf:
         raise ValueError(f"{zone}: chain.json has no zone_files")
@@ -682,6 +692,7 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
     result: dict[str, Any] = {
         "agent": agent, "cond": cond, "zone": chain.zone, "chain": _chain_value(meta["chain"]),
         "step": step.index, "step_id": step.id, "kind": step.kind, "status": status,
+        "depends_on_f_comment_fact": step.depends_on_f_comment_fact,
         "correct": False,
         "consumers_passed": 0, "consumers_total": len(step.consumers), "consumers": None,
         "missed_copy": None,
