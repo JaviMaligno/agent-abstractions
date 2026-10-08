@@ -1,0 +1,231 @@
+diff --git a/packages/desktop-client/src/components/accounts/Balance.tsx b/packages/desktop-client/src/components/accounts/Balance.tsx
+index 645710142091b5227c24fe04dacc5816c979ad6e..5ab64d5a9971c9891d69ebd5dfd72e29205d36ee 100644
+--- a/packages/desktop-client/src/components/accounts/Balance.tsx
++++ b/packages/desktop-client/src/components/accounts/Balance.tsx
+@@ -103,15 +103,24 @@ export function SelectedBalance({
+     const scheduleId = id.slice(8).split('/')[0];
+     const schedule = schedules.find(s => s.id === scheduleId);
+     if (schedule) {
+-      // If a schedule is `between X and Y` it counts at its worst case
+-      if (schedule._amountOp === 'isbetween') {
++      // A ranged or approximate amount counts at its worst case
++      if (
++        schedule._amountOp === 'isbetween' ||
++        schedule._amountOp === 'isapprox'
++      ) {
+         isExactBalance = false;
+       }
+ 
+       if (!account || account.id === schedule._account) {
+-        scheduleBalance += getScheduledAmount(schedule._amount);
++        scheduleBalance += getScheduledAmount(
++          schedule._amount,
++          schedule._amountOp,
++        );
+       } else {
+-        scheduleBalance -= getScheduledAmount(schedule._amount);
++        scheduleBalance -= getScheduledAmount(
++          schedule._amount,
++          schedule._amountOp,
++        );
+       }
+     }
+   }
+diff --git a/packages/loot-core/src/server/api-models.ts b/packages/loot-core/src/server/api-models.ts
+index 07695780ce0dea3be124e802407e2c7092697873..fbbd6c229c12bc41ccef3792abec535fc185bbc7 100644
+--- a/packages/loot-core/src/server/api-models.ts
++++ b/packages/loot-core/src/server/api-models.ts
+@@ -253,7 +253,7 @@ export const scheduleModel = {
+       amount: schedule._amount,
+       amountOp: schedule._amountOp as 'is' | 'isapprox' | 'isbetween', // e.g. 'isapprox', 'is', etc.
+       date: schedule._date,
+-      expectedAmount: getScheduledAmount(schedule._amount),
++      expectedAmount: getScheduledAmount(schedule._amount, schedule._amountOp),
+     };
+   },
+   //just an update
+diff --git a/packages/loot-core/src/server/budget/schedule-template.ts b/packages/loot-core/src/server/budget/schedule-template.ts
+index f29d940bef4009021e80e7a908f603a518640aac..b185940dfa9632c348bf53ffa7dd5fce0e2f31bd 100644
+--- a/packages/loot-core/src/server/budget/schedule-template.ts
++++ b/packages/loot-core/src/server/budget/schedule-template.ts
+@@ -6,6 +6,7 @@ import { getRuleForSchedule } from '#server/schedules/app';
+ import { prefetchBalanceOfForTransaction } from '#server/transactions/transaction-rules';
+ import type { Currency } from '#shared/currencies';
+ import * as monthUtils from '#shared/months';
++import { getApproxNumberThreshold } from '#shared/rules';
+ import {
+   extractScheduleConds,
+   getDateWithSkippedWeekend,
+@@ -60,7 +61,8 @@ async function createScheduleList(
+     const { date: dateConditions, amount: amountCondition } =
+       extractScheduleConds(conditions);
+     // A ranged ("is between") amount is budgeted at its worst case: the end
+-    // furthest from zero (the negative end on a tie).
++    // furthest from zero (the negative end on a tie); an approximate amount at
++    // the end of its tolerance furthest from zero.
+     let scheduleAmount = amountCondition.value;
+     if (amountCondition.op === 'isbetween') {
+       const low = Math.min(
+@@ -72,6 +74,9 @@ async function createScheduleList(
+         amountCondition.value.num2,
+       );
+       scheduleAmount = -low >= high ? low : high;
++    } else if (amountCondition.op === 'isapprox') {
++      const tolerance = getApproxNumberThreshold(amountCondition.value);
++      scheduleAmount += amountCondition.value < 0 ? -tolerance : tolerance;
+     }
+     // Apply adjustment percentage if specified
+     if (template.adjustment !== undefined && template.adjustmentType) {
+diff --git a/packages/loot-core/src/server/forecast/forecast-schedules.ts b/packages/loot-core/src/server/forecast/forecast-schedules.ts
+index 3e9e5965bc5635d5fa070ec99493672d3906f9c8..1285f1b365a74b357dbd02d8e2f5c33a7e39c909 100644
+--- a/packages/loot-core/src/server/forecast/forecast-schedules.ts
++++ b/packages/loot-core/src/server/forecast/forecast-schedules.ts
+@@ -5,6 +5,7 @@ import * as db from '#server/db';
+ import { runRules } from '#server/transactions/transaction-rules';
+ import * as monthUtils from '#shared/months';
+ import { q } from '#shared/query';
++import { getApproxNumberThreshold } from '#shared/rules';
+ import {
+   extractScheduleConds,
+   getNextDate,
+@@ -49,6 +50,7 @@ type RawScheduleData = {
+   _payee?: string | null;
+   _account?: string | null;
+   _amount?: number | { num1: number; num2: number } | null;
++  _amountOp?: string | null;
+   _date?: string | RecurConfig | null;
+   _conditions?: RuleConditionEntity[];
+ };
+@@ -87,6 +89,7 @@ export function normalizeSchedule(
+     (conditions.account?.value as string | undefined) ??
+     FORECAST_UNASSIGNED_ACCOUNT_ID;
+   const amountValue = schedule._amount ?? conditions.amount?.value;
++  const amountOp = schedule._amountOp ?? conditions.amount?.op;
+   const dateValue = schedule._date ?? conditions.date?.value;
+ 
+   if (amountValue == null || dateValue == null) {
+@@ -94,10 +97,15 @@ export function normalizeSchedule(
+   }
+ 
+   // A ranged ("is between") amount is scheduled at its worst case: the end
+-  // furthest from zero (the negative end on a tie).
++  // furthest from zero (the negative end on a tie); an approximate amount at
++  // the end of its tolerance furthest from zero.
+   let amount: number;
+   if (typeof amountValue === 'number') {
+     amount = amountValue;
++    if (amountOp === 'isapprox') {
++      const tolerance = getApproxNumberThreshold(amountValue);
++      amount += amountValue < 0 ? -tolerance : tolerance;
++    }
+   } else {
+     const low = Math.min(amountValue.num1, amountValue.num2);
+     const high = Math.max(amountValue.num1, amountValue.num2);
+diff --git a/packages/loot-core/src/server/schedules/app.ts b/packages/loot-core/src/server/schedules/app.ts
+index 5499b34f95ab512918b6ad70a3236c1fe919a45b..0656fc35543820a0fa8c093a53b453d956e252c5 100644
+--- a/packages/loot-core/src/server/schedules/app.ts
++++ b/packages/loot-core/src/server/schedules/app.ts
+@@ -24,6 +24,7 @@ import { undoable } from '#server/undo';
+ import { RSchedule } from '#server/util/rschedule';
+ import { currentDay, dayFromDate } from '#shared/months';
+ import { q } from '#shared/query';
++import { getApproxNumberThreshold } from '#shared/rules';
+ import {
+   DEFAULT_UPCOMING_SCHEDULE_DAYS,
+   extractScheduleConds,
+@@ -152,13 +153,18 @@ function updateActions(
+   // yields 0, so the action is synced to 0 too, keeping it consistent with
+   // the amount the schedule actually posts. A ranged ("is between") amount
+   // is scheduled at its worst case, the end furthest from zero (the negative
+-  // end on a tie).
++  // end on a tie); an approximate amount at the end of its tolerance furthest
++  // from zero.
+   const amountValue = amountCond.value;
+   let amount: number;
+   if (amountValue == null) {
+     amount = 0;
+   } else if (typeof amountValue === 'number') {
+     amount = amountValue;
++    if (amountCond.op === 'isapprox') {
++      const tolerance = getApproxNumberThreshold(amountValue);
++      amount += amountValue < 0 ? -tolerance : tolerance;
++    }
+   } else {
+     const low = Math.min(amountValue.num1, amountValue.num2);
+     const high = Math.max(amountValue.num1, amountValue.num2);
+@@ -598,12 +604,17 @@ async function postTransactionForSchedule({
+ 
+   // A missing amount (deleted condition) posts 0; a ranged ("is between")
+   // amount posts its worst case, the end furthest from zero (the negative end
+-  // on a tie).
++  // on a tie); an approximate amount the end of its tolerance furthest from
++  // zero.
+   let amount: number;
+   if (schedule._amount == null) {
+     amount = 0;
+   } else if (typeof schedule._amount === 'number') {
+     amount = schedule._amount;
++    if (schedule._amountOp === 'isapprox') {
++      const tolerance = getApproxNumberThreshold(schedule._amount);
++      amount += schedule._amount < 0 ? -tolerance : tolerance;
++    }
+   } else {
+     const low = Math.min(schedule._amount.num1, schedule._amount.num2);
+     const high = Math.max(schedule._amount.num1, schedule._amount.num2);
+diff --git a/packages/loot-core/src/shared/schedules.ts b/packages/loot-core/src/shared/schedules.ts
+index a920399cd9fd2c56e25fe57d79a95c06893b81b7..5f50aa7745754c3e3bbc00c012ec85b834030fc7 100644
+--- a/packages/loot-core/src/shared/schedules.ts
++++ b/packages/loot-core/src/shared/schedules.ts
+@@ -7,6 +7,7 @@ import type { RuleConditionEntity, ScheduleEntity } from '#types/models';
+ 
+ import * as monthUtils from './months';
+ import { q } from './query';
++import { getApproxNumberThreshold } from './rules';
+ 
+ export const DEFAULT_UPCOMING_SCHEDULE_DAYS = '7';
+ 
+@@ -353,8 +354,12 @@ export function getDateWithSkippedWeekend(
+   return date;
+ }
+ 
++// Pass the amount's operator (`_amountOp`) to resolve an approximate ("is
++// approx") amount at the end of its matching tolerance furthest from zero;
++// without it a single amount is taken as entered.
+ export function getScheduledAmount(
+   amount: number | { num1: number; num2: number },
++  op?: string | null,
+   inverse: boolean = false,
+ ): number {
+   // this check is temporary, and required at the moment as a schedule rule
+@@ -362,7 +367,11 @@ export function getScheduledAmount(
+   if (amount == null) return 0;
+ 
+   if (typeof amount === 'number') {
+-    return inverse ? -amount : amount;
++    const worst =
++      op === 'isapprox'
++        ? amount + Math.sign(amount) * getApproxNumberThreshold(amount)
++        : amount;
++    return inverse ? -worst : worst;
+   }
+   // A ranged ("is between") amount is scheduled at its worst case: the end
+   // furthest from zero (the negative end on a tie), whatever the entry order.
+@@ -501,12 +510,17 @@ export function computeSchedulePreviewTransactions(
+       }
+ 
+       // A missing amount previews as 0; a ranged ("is between") amount as its
+-      // worst case, the end furthest from zero (the negative end on a tie).
++      // worst case, the end furthest from zero (the negative end on a tie); an
++      // approximate amount as the end of its tolerance furthest from zero.
+       let amount: number;
+       if (schedule._amount == null) {
+         amount = 0;
+       } else if (typeof schedule._amount === 'number') {
+         amount = schedule._amount;
++        if (schedule._amountOp === 'isapprox') {
++          const tolerance = getApproxNumberThreshold(schedule._amount);
++          amount += schedule._amount < 0 ? -tolerance : tolerance;
++        }
+       } else {
+         const low = Math.min(schedule._amount.num1, schedule._amount.num2);
+         const high = Math.max(schedule._amount.num1, schedule._amount.num2);

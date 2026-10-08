@@ -1,0 +1,209 @@
+diff --git a/packages/loot-core/src/server/accounts/app.ts b/packages/loot-core/src/server/accounts/app.ts
+index 23677d7..f12e9d8 100644
+--- a/packages/loot-core/src/server/accounts/app.ts
++++ b/packages/loot-core/src/server/accounts/app.ts
+@@ -52,6 +52,9 @@ type LinkAccountBaseParams = {
+   offBudget?: boolean;
+   startingDate?: string;
+   startingBalance?: number;
++  // Take the bank account over from the local account that holds its link
++  // (that account is unlinked) instead of refusing the link.
++  replaceExistingLink?: boolean;
+ };
+ 
+ export type AccountHandlers = {
+@@ -172,14 +175,16 @@ async function getAccountProperties({ id }: { id: AccountEntity['id'] }) {
+   };
+ }
+ 
+-// Rules checked before anything is written when linking a bank account:
++// Rules checked before anything else is written when linking a bank account:
+ // - a closed account cannot be linked (reopen it first);
+ // - a bank account (provider + provider account id) can feed only one local
+-//   account. Deleted accounts do not hold a link; closed ones still do.
+-async function assertBankAccountCanBeLinked(
++//   account. Deleted accounts do not hold a link; closed ones still do. With
++//   `replaceExistingLink` the account holding it is unlinked instead.
++async function prepareBankAccountLink(
+   syncSource: AccountSyncSource | 'fintegra',
+   bankAccountId: string,
+   upgradingId: AccountEntity['id'] | undefined,
++  replaceExistingLink = false,
+ ) {
+   if (upgradingId) {
+     const target = await db.first<Pick<db.DbAccount, 'closed'>>(
+@@ -193,15 +198,18 @@ async function assertBankAccountCanBeLinked(
+     }
+   }
+ 
+-  const holder = await db.first<Pick<db.DbAccount, 'id'>>(
++  const holders = await db.all<Pick<db.DbAccount, 'id'>>(
+     `SELECT id FROM accounts
+      WHERE tombstone = 0 AND account_sync_source = ? AND account_id = ?
+        AND id IS NOT ?`,
+     [syncSource, bankAccountId, upgradingId ?? null],
+   );
+-  if (holder) {
++  if (holders.length > 0 && !replaceExistingLink) {
+     throw new Error('This bank account is already linked to another account.');
+   }
++  for (const holder of holders) {
++    await clearBankLink(holder.id);
++  }
+ }
+ 
+ async function linkGoCardlessAccount({
+@@ -211,15 +219,17 @@ async function linkGoCardlessAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   requisitionId: string;
+   account: SyncServerGoCardlessAccount;
+ }) {
+   let id;
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'goCardless',
+     account.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+   const bank = await link.findOrCreateBank(account.institution, requisitionId);
+ 
+@@ -284,15 +294,17 @@ async function linkSimpleFinAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   externalAccount: SyncServerSimpleFinAccount;
+ }) {
+   let id;
+ 
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'simpleFin',
+     externalAccount.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+ 
+   const institution = {
+@@ -367,16 +379,18 @@ async function linkPluggyAiAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   externalAccount: SyncServerPluggyAiAccount;
+ }) {
+   let id;
+   const fileId = getPrefs()?.cloudFileId;
+ 
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'pluggyai',
+     externalAccount.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+ 
+   const institution = {
+@@ -452,15 +466,17 @@ async function linkAkahuAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   externalAccount: SyncServerAkahuAccount;
+ }) {
+   let id;
+ 
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'akahu',
+     externalAccount.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+ 
+   const institution = {
+@@ -532,15 +548,17 @@ async function linkEnableBankingAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   externalAccount: SyncServerEnableBankingAccount;
+ }) {
+   let id: string | undefined;
+ 
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'enableBanking',
+     externalAccount.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+ 
+   const institution = {
+@@ -623,14 +641,16 @@ async function linkFintegraAccount({
+   offBudget = false,
+   startingDate,
+   startingBalance,
++  replaceExistingLink,
+ }: LinkAccountBaseParams & {
+   externalAccount: SyncServerFintegraAccount;
+ }) {
+   let id;
+-  await assertBankAccountCanBeLinked(
++  await prepareBankAccountLink(
+     'fintegra',
+     externalAccount.account_id,
+     upgradingId,
++    replaceExistingLink,
+   );
+ 
+   const institution = {
+@@ -1841,6 +1861,21 @@ async function importTransactions({
+   }
+ }
+ 
++// Removes an account's bank link locally (what "unlink account" does to the
++// account itself), without telling the bank provider.
++async function clearBankLink(id: AccountEntity['id']) {
++  await db.updateAccount({
++    id,
++    account_id: null,
++    bank: null,
++    balance_current: null,
++    balance_available: null,
++    balance_limit: null,
++    account_sync_source: null,
++    bank_sync_status: null,
++  });
++}
++
+ async function unlinkAccount({ id }: { id: AccountEntity['id'] }) {
+   const accRow = await db.first<db.DbAccount>(
+     'SELECT * FROM accounts WHERE id = ?',
+@@ -1859,16 +1894,7 @@ async function unlinkAccount({ id }: { id: AccountEntity['id'] }) {
+ 
+   const isGoCardless = accRow.account_sync_source === 'goCardless';
+ 
+-  await db.updateAccount({
+-    id,
+-    account_id: null,
+-    bank: null,
+-    balance_current: null,
+-    balance_available: null,
+-    balance_limit: null,
+-    account_sync_source: null,
+-    bank_sync_status: null,
+-  });
++  await clearBankLink(id);
+ 
+   if (isGoCardless === false) {
+     return;
