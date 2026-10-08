@@ -15,5 +15,3 @@ exactly like a Saturday or a Sunday:
 
 When weekend handling is off, `holidays` has no effect, and schedules without the
 field behave as they do now.
-
-As with weekends, this must hold wherever the app works out a schedule's dates.

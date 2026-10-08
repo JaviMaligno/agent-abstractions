@@ -92,6 +92,84 @@ def list_zones(root: Path | None = None) -> list[str]:
     return sorted(p.name for p in r.iterdir() if (p / "chain.json").exists())
 
 
+# ------------------------------------------------------------- statement leak check
+# Study 2 statements (spec §3, amendment 2026-10-08): the study-1 leak rules (no file
+# paths, protected APIs, upstream pointers) plus two study-2 rules, because the
+# primary measure is whether the agent finds every copy on its own:
+#  * no hint to search exhaustively ("everywhere", "wherever", "every place", "make
+#    sure all", "nothing in Actual that ...", "every month-wide action", ...);
+#  * no enumeration of the zone's pre-existing consumer families (two or more named
+#    in one statement, e.g. Z1 naming the copy / zero / average bulk actions).
+# A behaviour stated once for the concept ("month-wide budget actions leave ... ")
+# is what a maintainer writes and passes.
+
+HINT_RE = re.compile(
+    r"\beverywhere\b|\bwherever\b|\bwhenever\b|\bthroughout\b|\bexhaustive(?:ly)?\b"
+    r"|\bevery\s+one\s+of\b"
+    r"|\bmake\s+sure\s+(?:that\s+)?(?:all|every|each|no|nothing)\b"
+    r"|\b(?:everything|nothing|anything|anywhere|everyone)\s+(?:else\s+)?in\s+(?:Actual|the\s+app)\b"
+    r"|\bthe\s+rest\s+of\s+(?:Actual|the\s+app)\b"
+    r"|\bacross\s+the\s+(?:app|codebase|code)\b"
+    r"|\bconsistent(?:ly)?\b|\bmust\s+(?:all\s+)?agree\b|\bmust\s+(?:keep\s+)?hold(?:ing)?\b"
+    r"|\b(?:do\s+not|don't|never)\s+miss\b"
+    r"|\b(?:every|all|any)\s+(?:other\s+)?rules?\s+that\s+appl(?:y|ies)\b"
+    r"|\b(?:every|each|all(?:\s+the)?|any)\s+(?:[\w-]+\s+){0,2}?(?:places?|sites?|copies|"
+    r"callers?|consumers?|locations?|spots?|code\s+paths?|usages?|implementations?|"
+    r"actions?|providers?|handlers?|functions?|methods?)\b",
+    re.I)
+
+# Pre-existing consumer families per zone (the T1 consumers in chain.json), as a
+# statement would name them. Two or more distinct families in one statement = leak.
+CONSUMER_TERMS: dict[str, dict[str, str]] = {
+    "Z1": {"copy-previous-month": r"\bcop(?:y|ies|ying|ied)\b",
+           "set-zero": r"\b(?:to|at)\s+zero\b|\bzero(?:ed|ing|es)\b",
+           "set-n-month-avg": r"\baverag\w*|\b\d+[- ]months?\b"},
+    "Z2": {"forecast": r"\bforecast\w*",
+           "preview": r"\bpreview\w*|\bupcoming\b",
+           "post-transaction": r"\bpost(?:s|ed|ing)?\s+(?:a\s+|the\s+)?transactions?\b",
+           "rule-action-sync": r"\brule\s+actions?\b|\bschedule(?:'s)?\s+rules?\b",
+           "budget-template": r"\btemplates?\b"},
+    "Z3": {"gocardless": r"\bgo\s?cardless\b", "simplefin": r"\bsimple\s?fin\b",
+           "pluggyai": r"\bpluggy", "akahu": r"\bakahu\b",
+           "enablebanking": r"\benable\s?banking\b"},
+    "Z4": {"next-date": r"\bnext\s+(?:date|occurrence)\b",
+           "upcoming-dates": r"\bupcoming\b|\bpreview\w*",
+           "budget-template": r"\btemplates?\b"},
+}
+
+
+def statement_leaks2(text: str, zone: str, allowed: frozenset[str] = frozenset()) -> list[str]:
+    """Leak-check findings for one study-2 statement (empty = clean). ``allowed``: the
+    public method names a consumer step introduces (e.g. ``budget/set-last-month-
+    spending``), which the study-1 path rule would otherwise read as a file path."""
+    from aa.tasks import statement_leaks
+    found = [f for f in statement_leaks(text)
+             if not (f.startswith("file path: ") and f[len("file path: "):].strip("'\"") in allowed)]
+    found += [f"exhaustive-search hint: {m.group(0)!r}" for m in HINT_RE.finditer(text)]
+    hits = {fam: m.group(0) for fam, rx in CONSUMER_TERMS.get(zone, {}).items()
+            if (m := re.search(rx, text, re.I))}
+    if len(hits) >= 2:
+        found.append("consumer enumeration: "
+                     + ", ".join(f"{f}={w!r}" for f, w in sorted(hits.items())))
+    return found
+
+
+def check_statements2(root: Path | None = None) -> dict[str, list[str]]:
+    """{'<zone>/<step>': problems} for every chain step whose statement leaks; empty =
+    all clean."""
+    out: dict[str, list[str]] = {}
+    for zone in list_zones(root):
+        ch = load_chain(zone, root)
+        meta = json.loads((ch.root / "chain.json").read_text())
+        for s, info in zip(ch.steps, meta["steps"]):
+            allowed = frozenset(re.findall(r"\b[a-z]+/[a-z0-9-]+\b", info.get("summary") or "")
+                                if s.kind == "consumer" else ())
+            probs = statement_leaks2(s.statement(), zone, allowed)
+            if probs:
+                out[f"{zone}/{s.id}"] = probs
+    return out
+
+
 # --------------------------------------------------------------------------- sanity
 # Plan Task 2: (a) on the untouched R and F images every consumer test fails when run
 # alone (Review Focus 3); (b) the implementer's references, applied cumulatively

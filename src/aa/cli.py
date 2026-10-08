@@ -507,6 +507,18 @@ def _cmd_chain_packets(args: argparse.Namespace) -> int:
     return 1 if rep["bad"] else 0
 
 
+def _cmd_chain_check_statements(args: argparse.Namespace) -> int:
+    """Study-2 statement leak check: study-1 rules + exhaustive-search hints +
+    consumer enumerations (spec amendment 2026-10-08)."""
+    from aa.chains import check_statements2
+    probs = check_statements2(args.tasks)
+    for sid, ps in probs.items():
+        for p in ps:
+            print(f"{sid}\t{p}")
+    print("statements: " + ("FAIL" if probs else "ok"))
+    return 1 if probs else 0
+
+
 def _cmd_chain_sanity(args: argparse.Namespace) -> int:
     from concurrent.futures import ThreadPoolExecutor
 
@@ -565,6 +577,10 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     cs.add_argument("--no-references", action="store_true")
     cs.add_argument("--workers", type=int, default=2)
     cs.set_defaults(func=_cmd_chain_sanity)
+    cst = chs.add_parser("check-statements", help="leak-check every chain step's statement.md "
+                         "(paths, APIs, exhaustive-search hints, consumer enumerations)")
+    cst.add_argument("--tasks", type=Path, default=TASKS2)
+    cst.set_defaults(func=_cmd_chain_check_statements)
 
 
 # --- evaluator (Task 9) ----------------------------------------------------------

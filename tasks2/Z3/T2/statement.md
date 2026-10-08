@@ -29,7 +29,8 @@ the server side only.
    other providers: a new local account (on or off budget) or, with `upgradingId`, an
    existing local account turned into a bank-synced one; the initial import with the
    chosen starting date and balance; the client notified that transactions and
-   accounts changed; and every rule that applies when linking a bank account.
+   accounts changed; and the refusal to link a bank account that another local
+   account already holds, with the same error.
 2. Fintegra accounts are stored with the sync source `fintegra`. A new account's
    name and official name are both the Fintegra account name.
 3. Accounts are grouped under one bank entry per Fintegra organisation (`orgId`)

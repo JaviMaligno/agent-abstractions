@@ -15,6 +15,3 @@ altogether. It is not moved, whichever direction the schedule is set to. Weekday
 occurrences of daily schedules are unchanged. Schedules that repeat weekly, monthly
 or yearly keep moving weekend occurrences exactly as they do now, and nothing changes
 for schedules with weekend handling off.
-
-This is a rule about when a schedule falls, so it must hold wherever the app works
-out a schedule's dates.

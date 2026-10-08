@@ -15,5 +15,4 @@ lowest value it allows**:
   -30.00.
 
 The tolerance of approximate amounts is the same as before. Single ("is") amounts and
-missing amounts are unchanged. Everything in Actual that works with the amount a
-schedule is expected to post must follow the new rule.
+missing amounts are unchanged.

@@ -14,5 +14,4 @@ at **the end of its tolerance furthest from zero**.
   to the cent, is 0.93).
 
 Ranged amounts keep the rule they have now; single ("is") amounts and missing amounts
-are unchanged. As before, everything in Actual that works with the amount a schedule is
-expected to post must agree on it.
+are unchanged.

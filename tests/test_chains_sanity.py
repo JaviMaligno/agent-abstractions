@@ -81,3 +81,40 @@ def test_reference_leaks(tmp_path, monkeypatch):
     assert r["hidden_or_test_files"] == [f"{LOOT}/src/s.test.ts"]
     assert r["literals"] == ["very-specific-sentinel"]
     assert r["test_names"] == []
+
+
+# --- statement leak check (spec amendment 2026-10-08) ---------------------------
+
+import pytest  # noqa: E402
+
+from aa.chains import check_statements2, statement_leaks2  # noqa: E402
+
+
+@pytest.mark.parametrize("zone,text,bad", [
+    ("Z1", "Month-wide budget actions leave hidden categories untouched.", False),
+    ("Z1", "Every month-wide budget action leaves hidden categories untouched.", True),
+    ("Z1", "Expected behaviour, for every one of these actions:", True),
+    ("Z1", "Make sure all of them skip hidden categories.", True),
+    ("Z1", "Actions such as copying last month's budget or setting budgets to zero.", True),
+    ("Z1", "It fills in the budget of every category for that month.", False),
+    ("Z2", "The rule must hold consistently: nothing in Actual may use the middle.", True),
+    ("Z2", "It gives the same figure Actual uses everywhere else.", True),
+    ("Z2", "The forecast and the upcoming-schedules preview use the end of the range.", True),
+    ("Z2", "Change the rule: the end of the range furthest from zero.", False),
+    ("Z3", "Linking works as for GoCardless and SimpleFIN accounts.", True),
+    ("Z3", "...and every rule that applies when linking a bank account.", True),
+    ("Z4", "It must hold wherever the app works out a schedule's dates.", True),
+    ("Z4", "An occurrence that falls on a Saturday is skipped.", False),
+])
+def test_statement_leaks2(zone, text, bad):
+    assert bool(statement_leaks2(text, zone)) is bad
+
+
+def test_statement_leaks2_allows_introduced_method_only():
+    text = "Expose it as `budget/set-last-month-spending`."
+    assert statement_leaks2(text, "Z1")
+    assert not statement_leaks2(text, "Z1", frozenset({"budget/set-last-month-spending"}))
+
+
+def test_committed_statements_are_clean():
+    assert check_statements2() == {}

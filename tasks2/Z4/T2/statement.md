@@ -11,8 +11,9 @@ days on which the schedule falls between `start` and `end`.
 - The result is an array of days (`YYYY-MM-DD`) in ascending order, each day at most
   once.
 
-The days must be the ones the schedule really falls on, following the same date
-rules the app applies to schedules everywhere else, including what happens to
-occurrences that land on a weekend. Whether a day belongs to the period is decided
+The days must be the ones the schedule really falls on, including weekend handling:
+when it is on, an occurrence on a Saturday or a Sunday is moved to the Friday before
+or the Monday after, as the schedule is set, except for daily schedules, whose
+weekend occurrences are skipped. Whether a day belongs to the period is decided
 by that final day, not by the date the occurrence had before any adjustment: an
 occurrence moved into the period is listed, one moved out of it is not.

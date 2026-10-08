@@ -5,5 +5,4 @@ is tedious. An entry in a schedule's `holidays` list may now also be a month and
 day, `MM-DD` (for example `12-25`), meaning that day in every year.
 
 Full `YYYY-MM-DD` entries keep meaning that one day only, and both kinds can be mixed
-in the same list. Everything else about holidays stays as it is, and the rule must
-keep holding wherever the app works out a schedule's dates.
+in the same list. Everything else about holidays stays as it is.
