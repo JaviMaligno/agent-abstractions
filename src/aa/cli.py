@@ -397,6 +397,41 @@ def _cmd_run_one(args: argparse.Namespace) -> int:
     return 0
 
 
+
+# --- study 2: chain runner (plan Task 3) -------------------------------------------
+
+def _chain_args(args: argparse.Namespace) -> tuple[list[str], list[str]] | None:
+    from aa.chain_runner import CONDITIONS2
+    from aa.chains import list_zones
+    conds = args.conds.split(",")
+    bad = [c for c in conds if c not in CONDITIONS2]
+    zones = list_zones(args.tasks) if args.zones == "all" else args.zones.split(",")
+    if bad or not zones:
+        print(f"unknown condition(s) {bad}" if bad else f"no chains under {args.tasks}",
+              file=sys.stderr)
+        return None
+    return conds, zones
+
+
+def _cmd_chain_run(args: argparse.Namespace) -> int:
+    from aa.chain_runner import parse_indices, run_all_chains
+    sel = _chain_args(args)
+    if sel is None:
+        return 2
+    results = run_all_chains(args.agent, sel[0], sel[1], parse_indices(args.chains),
+                             workers=args.workers, runs_root=args.runs, tasks_root=args.tasks)
+    for job, status in sorted(results.items(), key=lambda kv: str(kv[0])):
+        print(f"{job}\t{status}")
+    return 0
+
+
+def _cmd_chain_run_one(args: argparse.Namespace) -> int:
+    from aa.chain_runner import run_chain
+    res = run_chain(args.agent, args.cond, args.zone, args.chain, runs_root=args.runs,
+                    tasks_root=args.tasks, only_step=args.step)
+    print(f"{res.status}\t{res.step_path}")
+    return 0 if res.status == "ok" else 1
+
 # --- evaluator (Task 9) ----------------------------------------------------------
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
@@ -570,6 +605,30 @@ def build_parser() -> argparse.ArgumentParser:
     r1.add_argument("--task", required=True)
     r1.add_argument("--pass", dest="pass_idx", type=int, default=0)
     r1.set_defaults(func=_cmd_run_one)
+
+    from aa.chain_runner import CHAINS, CONDITIONS2, RUNS2
+    from aa.chains import TASKS2
+    chp = sub.add_parser("chain", help="study 2: task chains (state carried between steps)"
+                         ).add_subparsers(dest="cmd", required=True)
+    cr_ = chp.add_parser("run", help="run chains in parallel, steps in series (resumable)")
+    cr_.add_argument("--agent", required=True, choices=config.AGENTS)
+    cr_.add_argument("--conds", default=",".join(CONDITIONS2))
+    cr_.add_argument("--zones", default="all", help="comma list or 'all' (tasks2/*/chain.json)")
+    cr_.add_argument("--chains", default=str(CHAINS),
+                     help="count ('8' = 0..7) or indices ('0,2-3')")
+    cr_.add_argument("--workers", type=int, default=config.CONCURRENCY)
+    cr_.set_defaults(func=_cmd_chain_run)
+    c1 = chp.add_parser("run-one", help="one chain (resumable), or one step with --step")
+    c1.add_argument("--agent", required=True, choices=config.AGENTS)
+    c1.add_argument("--cond", required=True, choices=CONDITIONS2)
+    c1.add_argument("--zone", required=True)
+    c1.add_argument("--chain", type=int, default=0)
+    c1.add_argument("--step", default=None, help="run only this step (e.g. T2); later steps "
+                    "are removed")
+    c1.set_defaults(func=_cmd_chain_run_one)
+    for c in (cr_, c1):
+        c.add_argument("--runs", type=Path, default=RUNS2)
+        c.add_argument("--tasks", type=Path, default=TASKS2)
 
     vw = sub.add_parser("view", help="render <run_dir>/view.html")
     vw.add_argument("run_dir")
