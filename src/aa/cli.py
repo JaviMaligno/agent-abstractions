@@ -444,6 +444,13 @@ def _cmd_tables(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tables2(args: argparse.Namespace) -> int:
+    from aa.tables2 import build
+    build(args.runs, args.out)
+    print(args.out / "tables2.md")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="aa")
     sub = p.add_subparsers(dest="group", required=True)
@@ -581,6 +588,11 @@ def build_parser() -> argparse.ArgumentParser:
     tb.add_argument("--by", choices=("source", "ai_label", "contaminated"), default=None,
                     help="split every table by this per-task field of result.json")
     tb.set_defaults(func=_cmd_tables)
+
+    t2 = sub.add_parser("tables2", help="study 2: write out2/tables2.md and out2/summary2.json")
+    t2.add_argument("--runs", type=Path, default=config.ROOT / "runs2")
+    t2.add_argument("--out", type=Path, default=config.ROOT / "out2")
+    t2.set_defaults(func=_cmd_tables2)
     return p
 
 
