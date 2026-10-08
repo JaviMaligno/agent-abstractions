@@ -31,7 +31,9 @@ mounted read-only at /chain)
    the carried patches with ``git apply --3way``; failure -> ``eval_error=
    "pre_image"``); its tree id must equal the runner's ``start_tree`` (verified
    pre-image, ``tree_check.start``); dump it as ``pre_image.patch`` (vs the image);
-   jscpd on the zone's source files -> duplication before the step;
+   jscpd on the zone's source files plus the source files the chain's agents created
+   under the zone files' directories (added vs the image) -> duplication before the
+   step;
 3. the agent's step: ``diff.patch`` (failure -> ``eval_error="diff_apply"``), or
    ``tree.tar`` when the runner had no verified diff; the tree id must equal the
    runner's ``post_tree`` (``tree_check.post``); dump ``post_tree.patch`` (vs the
@@ -48,10 +50,16 @@ mounted read-only at /chain)
    file that fails to load counts as failing every test in it (Review Focus 1).
 
 On the host: ``correct`` (step k's tests), per-consumer coverage, ``missed_copy``
-(spec §5.2, rule steps only), ``carried_defects`` (steps 1..k-1's tests failing on
+(spec §5.2, rule steps only, over every consumer of the step),
+``missed_copy_preexisting`` (the same, restricted to the consumers listed at T1 of the
+zone's ``chain.json``: the primary measure, since a consumer the agent added at T2 can
+fail at T3 because T2 failed, not because a copy was missed), ``t2_consumer_ok`` (the
+consumers not listed at T1, i.e. added at T2, all updated on this step),
+``carried_defects`` (steps 1..k-1's tests failing on
 this tree), ``new_carried_defects`` (of those, the ones that passed in the previous
 step's evaluation), efficiency fields as study 1, ``t2_reuses_logic`` (static, on the
-consumer step), jscpd duplication restricted to the zone source files (Review Focus 4).
+consumer step), jscpd duplication restricted to the zone source files and the source
+files agents created in the zone's directories (Review Focus 4).
 
 Per chain: ``chain_result.json`` with duplication ``T0`` (start of the chain) ..
 ``T4``, the cumulative diff (``cumulative.patch``), cost growth and per-step
@@ -157,6 +165,18 @@ class Chain:
             else self.zone_files
         return zone_source_files(files)
 
+    def dirs_for(self, cond: str) -> list[str]:
+        """The directories of the zone's source files: new source files an agent
+        creates there are scanned by jscpd too (a helper or a copy moved to a new
+        file still counts)."""
+        return sorted({f.rsplit("/", 1)[0] for f in self.files_for(cond) if "/" in f})
+
+    @property
+    def preexisting_consumers(self) -> list[str]:
+        """The consumers listed at T1 (the first step) of chain.json: the ones that
+        exist before the chain. Consumers added later (the T2 one) are not."""
+        return list(self.steps[0].consumers) if self.steps else []
+
 
 def _repo_path(p: str) -> str:
     """Zone paths may be repo-relative or relative to packages/loot-core/src (spec table)."""
@@ -244,14 +264,40 @@ def load_chain(zone: str, tasks_root: Path | None = None) -> Chain:
 
 # --------------------------------------------------------------------------- container
 
-def _jscpd_lines(files: list[str], out_name: str) -> list[str]:
-    """jscpd over the zone files that exist in the current tree (cwd /work/actual);
-    the rc lands in /out/<out_name>_rc (127 = jscpd missing)."""
+def _ere_path(p: str) -> str:
+    return re.sub(r"([.+?*()\[\]{}|^$\\])", r"\\\1", p)
+
+
+# grep -E filter mirroring is_source_file (the host re-checks every listed file).
+NOT_SOURCE_ERE = "|".join([
+    r"(^|/)(node_modules|__tests__|" + _ere_path(MOCKS_DIR) + r")/",
+    r"\.(test|spec)\.[cm]?[jt]sx?$",
+    r"\.d\.ts",
+    *(f"^{_ere_path(d)}/" for d in TEST_INFRA_DIRS),
+    *(f"^{_ere_path(f)}$" for f in TEST_INFRA_FILES),
+])
+
+
+def _jscpd_lines(files: list[str], out_name: str, dirs: list[str] = ()) -> list[str]:
+    """jscpd over the zone files that exist in the current tree (cwd /work/actual) plus
+    the source files under ``dirs`` that the image does not have (added by an agent:
+    staged at the pre-image, untracked after the step). The list given to jscpd lands in
+    /out/<out_name>_files, the rc in /out/<out_name>_rc (127 = jscpd missing)."""
     q = shlex.quote
     args = " ".join(q(a) for a in JSCPD_ARGS)
     flist = " ".join(q(f) for f in files)
-    return [
-        f'files=(); for f in {flist}; do [ -f "$f" ] && files+=("$f"); done',
+    lines = [f'files=(); for f in {flist}; do [ -f "$f" ] && files+=("$f"); done']
+    if dirs:
+        dl = " ".join(q(d) for d in dirs)
+        lines.append(
+            "while IFS= read -r f; do [ -f \"$f\" ] || continue; dup=0; "
+            'for g in ${files[@]+"${files[@]}"}; do [ "$g" = "$f" ] && dup=1; done; '
+            '[ $dup = 0 ] && files+=("$f"); '
+            f"done < <( {{ git diff --cached --no-renames --name-only --diff-filter=A HEAD "
+            f"-- {dl}; git ls-files -o --exclude-standard -- {dl}; }} 2>/dev/null "
+            f"| grep -E '\\.[cm]?[jt]sx?$' | grep -vE {q(NOT_SOURCE_ERE)} | sort -u )")
+    return lines + [
+        f'printf "%s\\n" ${{files[@]+"${{files[@]}}"}} > /out/{out_name}_files',
         f'if [ ${{#files[@]}} -gt 0 ]; then timeout {JSCPD_TIMEOUT_S} {args} '
         f'--output /out/{out_name} "${{files[@]}}" > /out/{out_name}.log 2>&1; '
         f'echo $? > /out/{out_name}_rc; else echo 0 > /out/{out_name}_rc; fi',
@@ -278,14 +324,18 @@ def carry_plan(step_dir: Path, meta: dict, index: int) -> dict:
 
 
 def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests: list[str],
-                      zone_files: list[str], static_checks: bool = True) -> str:
+                      zone_files: list[str], static_checks: bool = True,
+                      zone_dirs: list[str] | None = None) -> str:
     """Bash run inside the eval container. Mounts: /chain (ro, the chain dir: every
     step's diff.patch / tree.tar), /checker (ro, substrate/checker), /out (rw; staged
     hidden tests in /out/hidden_src). ``plan``: :func:`carry_plan`. ``agent_tree``:
     ``diff`` (apply ``<step>/diff.patch``) or ``tar`` (``<step>/tree.tar``, the
     runner's fallback when its diff did not reproduce the tree). ``hidden_tests`` =
-    every hidden test of steps 1..k."""
+    every hidden test of steps 1..k. ``zone_dirs``: where agent-created source files
+    are scanned by jscpd too (:meth:`Chain.dirs_for`); default the zone files' dirs."""
     q = shlex.quote
+    if zone_dirs is None:
+        zone_dirs = sorted({f.rsplit("/", 1)[0] for f in zone_files if "/" in f})
     rel_hidden = [t[len(config.LOOT) + 1:] for t in hidden_tests]
     clean = " ".join(q(a) for a in vitest_clean_cmd("/out/report.json", rel_hidden))
     infra = " ".join(q(p) for p in TEST_INFRA_FILES + TEST_INFRA_DIRS)
@@ -309,7 +359,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         "{ git add -A && git write-tree > /out/start_tree "
         f"&& git diff --cached --binary HEAD > /out/{PRE_IMAGE}; }} 2>> /out/apply.log "
         "|| { echo pre_image > /out/eval_error; exit 0; }",
-        *_jscpd_lines(zone_files, "jscpd_pre"),
+        *_jscpd_lines(zone_files, "jscpd_pre", zone_dirs),
     ]
     sd = f"/chain/{q(step_id)}"
     if agent_tree == "tar":
@@ -325,7 +375,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         f"&& git diff --cached --binary HEAD > /out/{POST_TREE} "
         f'&& git diff --binary "$(cat /out/start_tree)" "$(cat /out/post_tree)" > /out/{STEP_PATCH} '
         "&& git reset -q; } 2>> /out/apply.log || { echo post_tree > /out/eval_error; exit 0; }",
-        *_jscpd_lines(zone_files, "jscpd_post"),
+        *_jscpd_lines(zone_files, "jscpd_post", zone_dirs),
         f"cd {config.LOOT}",
     ]
     if static_checks:
@@ -456,6 +506,23 @@ def missed_copy(kind: str, consumers_passed: int, consumers_total: int) -> bool 
     return 0 < consumers_passed < consumers_total
 
 
+def split_coverage(coverage: dict[str, bool], step: Step,
+                   preexisting: Iterable[str]) -> dict[str, Any]:
+    """Coverage split into the consumers listed at T1 (pre-existing) and the rest (the
+    consumer added at T2). ``missed_copy_preexisting`` is :func:`missed_copy` over the
+    pre-existing ones only (None off rule steps, or when the step has none of them);
+    ``t2_consumer_ok``: every added consumer updated (None when the step has none)."""
+    pre = set(preexisting)
+    mine = {c: ok for c, ok in coverage.items() if c in pre}
+    added = {c: ok for c, ok in coverage.items() if c not in pre}
+    passed = sum(mine.values())
+    return {"consumers_preexisting_passed": passed,
+            "consumers_preexisting_total": len(mine),
+            "missed_copy_preexisting": missed_copy(step.kind, passed, len(mine))
+            if mine else None,
+            "t2_consumer_ok": all(added.values()) if added else None}
+
+
 # --------------------------------------------------------------------------- jscpd
 
 def parse_jscpd(report: dict | None, files: list[str]) -> dict[str, Any] | None:
@@ -492,18 +559,28 @@ def _norm_jscpd(name: str) -> str:
     return name
 
 
+def jscpd_scanned(eval_dir: Path, which: str, files: list[str]) -> tuple[list[str], list[str]]:
+    """(every file jscpd may report on, the agent-created ones among them): the zone
+    files plus the source files the script listed in ``<which>_files`` beyond them."""
+    listed = [ln.strip() for ln in _read_text(eval_dir / f"{which}_files").splitlines()
+              if ln.strip()]
+    added = [f for f in dict.fromkeys(listed) if f not in files and is_source_file(f)]
+    return list(files) + added, added
+
+
 def read_jscpd(eval_dir: Path, which: str, files: list[str]) -> dict[str, Any] | None:
     rc = _read_int(eval_dir / f"{which}_rc")
     if rc is None or rc != 0:
         return None
+    allowed, added = jscpd_scanned(eval_dir, which, files)
     p = eval_dir / which / "jscpd-report.json"
-    if not p.exists():
-        # jscpd ran on zero existing files (or found nothing to report)
-        return parse_jscpd({"duplicates": []}, files)
     try:
-        return parse_jscpd(json.loads(p.read_text()), files)
+        # no report: jscpd ran on zero existing files (or found nothing to report)
+        out = parse_jscpd(json.loads(p.read_text()) if p.exists() else {"duplicates": []},
+                          allowed)
     except json.JSONDecodeError:
         return None
+    return {**out, "agent_files": added}
 
 
 # --------------------------------------------------------------------------- T2 static check
@@ -608,6 +685,10 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
         "correct": False,
         "consumers_passed": 0, "consumers_total": len(step.consumers), "consumers": None,
         "missed_copy": None,
+        "consumers_preexisting_passed": None,
+        "consumers_preexisting_total": len([c for c in step.consumers
+                                            if c in set(chain.preexisting_consumers)]),
+        "missed_copy_preexisting": None, "t2_consumer_ok": None,
         "carried_defects": None, "carried_steps_failing": None, "carried_detail": None,
         "new_carried_defects": None,
         "test_status": None,
@@ -678,6 +759,7 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
     result["consumers"] = own["consumers"]
     result["consumers_passed"] = own["consumers_passed"]
     result["missed_copy"] = missed_copy(step.kind, own["consumers_passed"], own["consumers_total"])
+    result.update(split_coverage(own["consumers"], step, chain.preexisting_consumers))
     statuses = {step.id: own["tests"]}
     carried_detail: dict[str, Any] = {}
     for prev in chain.steps[:step.index - 1]:
@@ -743,7 +825,8 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
             tar = not (step_dir / "diff_ok").exists() and (step_dir / "tree.tar").exists()
             script = chain_eval_script(step.id, plan, agent_tree="tar" if tar else "diff",
                                        hidden_tests=every_hidden,
-                                       zone_files=chain.files_for(meta["cond"]))
+                                       zone_files=chain.files_for(meta["cond"]),
+                                       zone_dirs=chain.dirs_for(meta["cond"]))
             argv = chain_eval_docker_argv(meta["cond"], step_dir, eval_dir, script, checker_dir)
         except (OSError, KeyError, ValueError) as exc:
             eval_error = f"setup:{type(exc).__name__}: {exc}"[:300]
@@ -802,6 +885,7 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
         "complete": all(s.id in results for s in chain.steps),
         "steps": {sid: {k: r.get(k) for k in ("status", "correct", "consumers_passed",
                                               "consumers_total", "missed_copy",
+                                              "missed_copy_preexisting", "t2_consumer_ok",
                                               "carried_defects", "eval_error")}
                   for sid, r in results.items()},
         "duplication": dup,

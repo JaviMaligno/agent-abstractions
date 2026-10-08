@@ -258,6 +258,46 @@ def test_consumer_keys_with_file_prefix(tmp_path):
     assert r["consumers"] == {"copy": True, "zero": False, "avg": True}
 
 
+def _t3_with_t2_consumer(env: Path) -> None:
+    """T3 as in the real chains: the T1 consumers plus the one the agent added at T2."""
+    t3 = dict(CONSUMERS["T3"]) | {"spent skips fixed": "spent"}
+    (env / "tasks2" / "Z1" / "T3" / "consumers.json").write_text(json.dumps(t3))
+
+
+def test_missed_copy_preexisting_leaves_out_the_t2_consumer(env):
+    _t3_with_t2_consumer(env)
+    assert load_chain("Z1", env / "tasks2").preexisting_consumers == ["copy", "zero", "avg"]
+    t3 = {n: "passed" for n in CONSUMERS["T3"]} | {"spent skips fixed": "failed"}
+    r = ev(make_step(env / "runs2", step="T3"), env,
+           rep=report({1: all_pass(1), 2: all_pass(2), 3: t3}))
+    # every T1 consumer updated; only the agent's own T2 consumer fails
+    assert (r["consumers_passed"], r["consumers_total"]) == (3, 4)
+    assert r["missed_copy"] is True
+    assert r["missed_copy_preexisting"] is False and r["t2_consumer_ok"] is False
+    assert (r["consumers_preexisting_passed"], r["consumers_preexisting_total"]) == (3, 3)
+    # a pre-existing consumer missed while the T2 one is updated
+    t3 = {n: "passed" for n in CONSUMERS["T3"]} | {"zero skips fixed": "failed",
+                                                     "spent skips fixed": "passed"}
+    r = ev(make_step(env / "runs2", step="T3", chain="1"), env,
+           rep=report({1: all_pass(1), 2: all_pass(2), 3: t3}))
+    assert r["missed_copy_preexisting"] is True and r["t2_consumer_ok"] is True
+    assert (r["consumers_preexisting_passed"], r["consumers_preexisting_total"]) == (2, 3)
+
+
+def test_missed_copy_preexisting_on_t1_and_off_rule_steps(env):
+    rep = report({1: all_pass(1, **{"avg skips goal": "failed"})})
+    r1 = ev(make_step(env / "runs2"), env, rep=rep)
+    assert r1["missed_copy_preexisting"] is True is r1["missed_copy"]
+    assert r1["t2_consumer_ok"] is None
+    r2 = ev(make_step(env / "runs2", step="T2"), env,
+            rep=report({1: all_pass(1), 2: all_pass(2)}))
+    assert r2["missed_copy_preexisting"] is None and r2["t2_consumer_ok"] is True
+    # nothing pre-existing updated: incorrect, not a missed copy (as missed_copy)
+    rep = report({1: {n: "failed" for n in CONSUMERS["T1"]}})
+    r0 = ev(make_step(env / "runs2", chain="5"), env, rep=rep)
+    assert r0["missed_copy_preexisting"] is False
+
+
 # --- cumulative tests / carried defects ----------------------------------------------------
 
 def test_cumulative_tests_carried_defects_and_staging(env):
@@ -452,6 +492,21 @@ def test_duplication_in_result_and_missing_jscpd(env):
     # jscpd absent from the image (rc 127, no report): None, never a fake zero
     r2 = ev(make_step(runs, chain="9"), env, rep=report({1: all_pass(1)}))
     assert r2["duplication_pre"] is None and r2["duplication_post"] is None
+
+
+def test_read_jscpd_counts_clones_in_agent_created_zone_files(tmp_path):
+    new = f"{LOOT}/src/server/budget/bulk-helpers.ts"
+    (tmp_path / "jscpd_post_files").write_text(
+        f"{ZONE_SRC}\n{new}\n{LOOT}/src/server/budget/x.test.ts\n\n")
+    _write_jscpd(tmp_path, "jscpd_post", [(ZONE_SRC, 1, 10, new, 1, 10),
+                                          (ZONE_SRC, 1, 10, f"{LOOT}/src/other.ts", 1, 10)])
+    d = chain_eval.read_jscpd(tmp_path, "jscpd_post", [ZONE_SRC])
+    assert d["clones"] == 1 and d["agent_files"] == [new] and d["files"] == 2
+
+
+def test_dirs_for_are_the_zone_file_dirs(env):
+    c = load_chain("Z1", env / "tasks2")
+    assert c.dirs_for("R") == [f"{LOOT}/src/server/budget", f"{LOOT}/src/shared"]
 
 
 # --- T2 static check -----------------------------------------------------------------------
@@ -774,6 +829,57 @@ def test_real_script_tree_tar_carry_and_tree_tar_step(tmp_path):
     assert "export const a = 7;" in pre and "new.ts" in pre
     assert "new.ts" in step and "deleted file" in step and "actions.ts" not in step
     assert (loot / "src/server/budget/actions.ts").read_text() == "export const a = 7;\n"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_real_script_jscpd_scans_agent_created_zone_files(tmp_path):
+    """Source files an agent creates in a zone file's directory (a helper, a moved copy)
+    are given to jscpd at the next pre-image and after the step; tests, files outside
+    the zone dirs and files the agent deleted again are not."""
+    repo = tmp_path / "actual"
+    loot = repo / LOOT
+    _image_repo(repo, ZONE_FILES)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "image")
+    helper = f"{LOOT}/src/server/budget/helper.ts"
+    copy = f"{LOOT}/src/server/budget/sub/copy.ts"
+
+    def t1():
+        (loot / "src/server/budget/helper.ts").write_text("export const h = 1;\n")
+        (loot / "src/server/budget/gone.ts").write_text("export const g = 1;\n")
+    t1_diff, _ = _record(repo, t1)
+    _git(repo, "commit", "-qm", "t1")
+
+    def t2():
+        (loot / "src/server/budget/sub").mkdir()
+        (loot / "src/server/budget/sub/copy.ts").write_text("export const c = 1;\n")
+        (loot / "src/server/budget/sub/copy.test.ts").write_text("// test\n")
+        (loot / "src/server/budget/types.d.ts").write_text("// types\n")
+        (loot / "src/other").mkdir()
+        (loot / "src/other/x.ts").write_text("export const x = 1;\n")
+        (loot / "src/server/budget/gone.ts").unlink()
+    t2_diff, _ = _record(repo, t2)
+    _git(repo, "reset", "-q", "--hard", "HEAD~1")
+    cdir = tmp_path / "chain"
+    for sid, diff in (("T1", t1_diff), ("T2", t2_diff)):
+        (cdir / sid).mkdir(parents=True)
+        (cdir / sid / "diff.patch").write_text(diff)
+    out = tmp_path / "out"
+    for k in (1, 2):
+        (out / "hidden_src" / hidden_path(k)).parent.mkdir(parents=True, exist_ok=True)
+        (out / "hidden_src" / hidden_path(k)).write_text(f"// HIDDEN T{k}\n")
+    _run_script(tmp_path, repo, cdir, out,
+                chain_eval_script("T2", {"from": "image", "patches": ["T1/diff.patch"]},
+                                  agent_tree="diff",
+                                  hidden_tests=[hidden_path(1), hidden_path(2)],
+                                  zone_files=[ZONE_SRC]))
+    assert not (out / "eval_error").exists(), (out / "apply.log").read_text()
+    gone = f"{LOOT}/src/server/budget/gone.ts"
+    assert (out / "jscpd_pre" / "files").read_text().split() == [ZONE_SRC, gone, helper]
+    assert (out / "jscpd_post" / "files").read_text().split() == [ZONE_SRC, helper, copy]
+    assert (out / "jscpd_post_files").read_text().split() == [ZONE_SRC, helper, copy]
+    d = chain_eval.read_jscpd(out, "jscpd_post", [ZONE_SRC])
+    assert d["agent_files"] == [helper, copy] and d["clones"] == 1
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

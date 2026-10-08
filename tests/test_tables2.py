@@ -193,3 +193,106 @@ def test_cli_writes_tables(runs, tmp_path, capsys):
     assert "Per zone" in md
     data = json.loads((out / "summary2.json").read_text())
     assert data["claude"]["missed_copy"]["F"]["k"] == 1
+
+
+# --- evaluated-only counting, pre-existing consumers, conditional T2, flags -------------
+
+def _mini(cond="R", zone="Z1", chain=0, step=1, **kw):
+    r = {"agent": "claude", "cond": cond, "zone": zone, "chain": chain, "step": step,
+         "status": "ok", "eval_error": None, "correct": True, "consumers_passed": 5,
+         "consumers_total": 5, "missed_copy": False, "carried_defects": 0,
+         "diff": {"added": 1, "removed": 0},
+         "tokens": {"input": 10, "output": 1, "cached_input": 0},
+         "turns": 1, "tool_calls": 1, "wall_s": 1}
+    return r | kw
+
+
+def test_only_evaluated_steps_are_counted(tmp_path):
+    rows = [_mini(chain=i) for i in range(2)] + [
+        _mini(chain=2, status="setup_error", correct=False, eval_error="not_evaluated"),
+        _mini(chain=3, status="harness_error", eval_error="not_evaluated"),
+        _mini(chain=4, status="infra"),
+        _mini(chain=5, status="infra_exhausted", eval_error="not_evaluated"),
+        _mini(chain=6, eval_error="test_infra_restore", missed_copy=True),
+        _mini(chain=7, eval_error="container"),
+        _mini(cond="F", chain=0)]
+    s = tables2.summarise(rows)["claude"]
+    assert s["n_by_status"]["R"] == {"ok": 2}
+    assert s["missed_copy"]["R"]["n"] == 2 and s["missed_copy"]["R"]["k"] == 0
+    assert s["excluded"]["total"] == 6
+    assert s["excluded"]["by_reason"] == {"eval_error": 2, "harness_error": 1, "infra": 1,
+                                          "infra_exhausted": 1, "setup_error": 1}
+    assert s["excluded"]["eval_errors"] == {"container": 1, "test_infra_restore": 1}
+    assert s["excluded"]["by_cond"] == {"R": 6, "F": 0}
+    assert s["excluded_infra"] == 2
+    md = tables2.render_markdown({"claude": s})
+    assert "excluded: 6 (eval_error 2, harness_error 1" in md
+    assert "eval errors: container 1, test_infra_restore 1" in md
+    assert "`error`" not in tables2.__doc__ and "|`error`|" not in tables2.__doc__
+
+
+def test_missed_copy_primary_is_preexisting_consumers():
+    # T3 in a chain whose T2 consumer is broken: every T1 consumer updated, the T2-added
+    # one not -> missed copy on all consumers, not on the pre-existing ones.
+    t3 = _mini(step=3, consumers_passed=5, consumers_total=6, missed_copy=True,
+               consumers_preexisting_passed=5, consumers_preexisting_total=5,
+               missed_copy_preexisting=False, t2_consumer_ok=False, correct=False)
+    t3b = _mini(chain=1, step=3, consumers_passed=5, consumers_total=6, missed_copy=True,
+                consumers_preexisting_passed=4, consumers_preexisting_total=5,
+                missed_copy_preexisting=True, t2_consumer_ok=True, correct=False)
+    rows = [_mini(), _mini(chain=1), t3, t3b, _mini(cond="F"), _mini(cond="F", step=3)]
+    s = tables2.summarise(rows)["claude"]
+    assert (s["missed_copy"]["R"]["k"], s["missed_copy"]["R"]["n"]) == (1, 4)
+    assert s["missed_copy_by_step"]["T3"]["R"]["k"] == 1
+    assert s["missed_copy_all_consumers"]["R"]["k"] == 2
+    assert (s["t2_consumer_ok"]["T3"]["R"]["k"], s["t2_consumer_ok"]["T3"]["R"]["n"]) == (1, 2)
+    assert s["t2_consumer_ok"]["T3"]["F"]["n"] == 0
+    assert s["per_zone"]["Z1"]["R"]["missed_copy"]["k"] == 1
+    assert s["coverage"]["R"]["median"] == 1          # 1, 1, 1, 0.8
+    # derived from the split counts when the boolean is absent
+    assert tables2.missed_copy_preexisting({"consumers_preexisting_passed": 2,
+                                            "consumers_preexisting_total": 3,
+                                            "missed_copy": False})
+    assert not tables2.missed_copy_preexisting({"consumers_preexisting_passed": 0,
+                                                "consumers_preexisting_total": 3})
+    md = tables2.render_markdown({"claude": s})
+    assert "| secondary: all consumers, T1+T3 |" in md
+    assert "| T2-added consumer updated at T3 |" in md
+
+
+def test_t2_correct_conditional_on_t1():
+    rows = [_mini(chain=0, step=1), _mini(chain=0, step=2),
+            _mini(chain=1, step=1), _mini(chain=1, step=2, correct=False),
+            _mini(chain=2, step=1, correct=False), _mini(chain=2, step=2),
+            _mini(chain=3, step=1, status="infra"), _mini(chain=3, step=2),
+            _mini(cond="F", chain=0, step=1), _mini(cond="F", chain=0, step=2)]
+    s = tables2.summarise(rows)["claude"]
+    g = s["t2_correct_given_t1"]
+    assert (g["T1_correct"]["R"]["k"], g["T1_correct"]["R"]["n"]) == (1, 2)
+    assert (g["T1_incorrect"]["R"]["k"], g["T1_incorrect"]["R"]["n"]) == (1, 1)
+    assert s["correct_by_step"]["T2"]["R"]["n"] == 4   # chain 3's T2 counts unconditionally
+    assert (g["T1_correct"]["F"]["k"], g["T1_correct"]["F"]["n"]) == (1, 1)
+    assert "| T2 given T1 correct |" in tables2.render_markdown({"claude": s})
+
+
+def test_contamination_flagged_and_z4_weak_contrast():
+    rows = [_mini(), _mini(chain=1, contamination_flag=True),
+            _mini(zone="Z4"), _mini(cond="F"), _mini(cond="F", zone="Z4")]
+    s = tables2.summarise(rows)["claude"]
+    assert s["contamination"]["by_cond"] == {"R": 1, "F": 0}
+    assert s["contamination"]["steps"] == ["R/Z1/1/T1"]
+    assert set(s["per_zone_notes"]) == {"Z4"}
+    md = tables2.render_markdown({"claude": s})
+    assert "**Contamination flagged**" in md and "R/Z1/1/T1" in md
+    assert "| Z4 (weak contrast) | R |" in md and "| Z1 | R |" in md
+    assert "Z4: weak contrast" in md
+
+
+def test_duplication_only_for_counted_steps():
+    rows = [_mini(step=k) for k in (1, 2, 3)] + [_mini(step=4, eval_error="container")]
+    chains = [{"agent": "claude", "cond": "R", "zone": "Z1", "chain": "0",
+               "duplication": {f"T{k}": {"clones": k, "duplicated_lines": k}
+                               for k in range(5)}}]
+    s = tables2.summarise(rows, chains)["claude"]
+    assert set(s["duplication"]) == {"T0", "T1", "T2", "T3"}
+    assert s["duplication_growth_T0_to_T4"]["R"]["n"] == 0

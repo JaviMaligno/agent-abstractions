@@ -7,23 +7,37 @@ Input contract (written by the chain evaluator, Task 4):
 - one step result per step at
   `<runs>/<agent>/<cond>/<zone>/<chain>/T<k>/result.json` with at least
   `agent`, `cond` (`R`|`F`), `zone` (`Z1`..`Z4`), `chain` (int), `step` (1..4),
-  `status` (`ok`|`timeout`|`error`|`infra`), `correct`, `consumers_passed`,
-  `consumers_total`, `missed_copy`, `carried_defects` (number of previous
-  steps' hidden tests failing, or a list of them), `diff` (`added`, `removed`),
-  `tokens` (`input`, `output`, `cached_input`), `turns`, `tool_calls`, `wall_s`,
-  and on T2 `t2_reuses_logic` (`helper` | `copy` | `reimplements` | null);
+  `status` (the runner's: `ok` | `timeout` | `infra` | `infra_exhausted` |
+  `setup_error` | `harness_error`), `eval_error` (None when the evaluation ran
+  cleanly), `correct`, `consumers_passed`, `consumers_total`, `missed_copy` (all of
+  the step's consumers), `missed_copy_preexisting` + `consumers_preexisting_passed` /
+  `consumers_preexisting_total` (only the consumers listed at T1 of the zone's
+  chain.json), `t2_consumer_ok` (the consumer added at T2, on later steps),
+  `carried_defects` (number of previous steps' hidden tests failing, or a list of
+  them), `contamination_flag`, `diff` (`added`, `removed`), `tokens` (`input`,
+  `output`, `cached_input`), `turns`, `tool_calls`, `wall_s`, and on T2
+  `t2_reuses_logic` (`helper` | `copy` | `reimplements` | null);
 - one chain result per chain at `<runs>/<agent>/<cond>/<zone>/<chain>/chain_result.json`
   with `duplication`: `{"T0": {"clones": n, "duplicated_lines": n}, ..., "T4": {...}}`
   (`T0` = start of the chain; intermediate steps optional).
 
 Counting rules (spec §5, as study 1):
-- `infra` steps are never counted (reported as `excluded_infra`).
-- `correct` only if `status == "ok"` and the hidden tests passed.
+- only evaluated steps are counted: status not `setup_error` / `harness_error` /
+  `infra*`, and `eval_error` None. The rest are reported as excluded, by status and
+  by eval error (`excluded`; `excluded_infra` = the `infra*` ones).
+- `correct` only if `status == "ok"` and the hidden tests passed (`timeout` counts as
+  not correct). T2 correctness is also reported conditional on the chain's T1 being
+  correct (T2 builds on T1's tree).
 - missed copy is measured on rule steps (T1, T3) only: >= 1 consumer updated and
-  >= 1 not. Zero consumers updated is *incorrect*, not a missed copy. The
-  evaluator's `missed_copy` is used when present, otherwise derived from
-  `consumers_passed` / `consumers_total`.
+  >= 1 not. Zero consumers updated is *incorrect*, not a missed copy. The primary
+  measure counts only the consumers listed at T1 (`missed_copy_preexisting`): at T3
+  the consumer the agent added at T2 can fail because T2 failed, so it is reported
+  apart (`t2_consumer_ok`), and the all-consumer measure is kept as secondary. Each
+  is taken from the evaluator's field when present, else derived from the counts.
 - carried defects are counted from T2 on (T1 has no previous steps).
+- steps whose transcript tripped the contamination check are counted but flagged.
+- Z4 is a weak R/F contrast (R already shares the date arithmetic; only the decision
+  is repeated, docs/study2-variants.md), marked as such in the per-zone table.
 """
 
 from __future__ import annotations
@@ -41,6 +55,11 @@ STEPS = (1, 2, 3, 4)
 RULE_STEPS = (1, 3)
 ZONES = ("Z1", "Z2", "Z3", "Z4")
 T2_REUSE = ("helper", "copy", "reimplements")
+EXCLUDED_STATUSES = ("setup_error", "harness_error")
+WEAK_CONTRAST_ZONES = {
+    "Z4": "weak contrast: in R the weekend date arithmetic is already shared "
+          "(getDateWithSkippedWeekend); only the decision is repeated",
+}
 
 
 # --- loading ------------------------------------------------------------------------
@@ -78,14 +97,52 @@ def chain_id(r: dict) -> str:
     return f"{r.get('zone')}/{r.get('cond')}/{r.get('chain')}"
 
 
+def is_infra(status: object) -> bool:
+    return str(status).startswith("infra")
+
+
+def exclusion(r: dict) -> str | None:
+    """Why a step is not counted (None = counted): its status, or `eval_error`."""
+    status = r.get("status")
+    if status in EXCLUDED_STATUSES or is_infra(status):
+        return str(status)
+    if r.get("eval_error") is not None:
+        return "eval_error"
+    return None
+
+
+def is_counted(r: dict) -> bool:
+    return exclusion(r) is None
+
+
 def is_correct(r: dict) -> bool:
     return r.get("status") == "ok" and bool(r.get("correct"))
 
 
 def missed_copy(r: dict) -> bool:
+    """All of the step's consumers (secondary measure)."""
     if r.get("missed_copy") is not None:
         return bool(r["missed_copy"])
     k, n = int(r.get("consumers_passed") or 0), int(r.get("consumers_total") or 0)
+    return 0 < k < n
+
+
+def preexisting_counts(r: dict) -> tuple[int, int]:
+    """(updated, total) over the consumers listed at T1. Results without the split
+    (T1, or written before it existed) fall back to all consumers."""
+    if r.get("consumers_preexisting_total") is not None \
+            and r.get("consumers_preexisting_passed") is not None:
+        return int(r["consumers_preexisting_passed"]), int(r["consumers_preexisting_total"])
+    return int(r.get("consumers_passed") or 0), int(r.get("consumers_total") or 0)
+
+
+def missed_copy_preexisting(r: dict) -> bool:
+    """Primary measure: missed copy over the consumers listed at T1 only."""
+    if r.get("missed_copy_preexisting") is not None:
+        return bool(r["missed_copy_preexisting"])
+    if r.get("consumers_preexisting_total") is None and r.get("missed_copy") is not None:
+        return bool(r["missed_copy"])
+    k, n = preexisting_counts(r)
     return 0 < k < n
 
 
@@ -173,13 +230,14 @@ def _agents(steps: list[dict], chains: list[dict]) -> list[str]:
 
 def missed_copy_model(rows: list[dict]) -> dict:
     """Mixed-effects logistic `missed ~ F` with zone and chain random effects
-    (statsmodels `BinomialBayesMixedGLM`, as study 1). `rows`: counted rule steps."""
+    (statsmodels `BinomialBayesMixedGLM`, as study 1). `rows`: counted rule steps;
+    the outcome is the primary measure (pre-existing consumers)."""
     try:
         import pandas as pd
         from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
     except ImportError:
         return {"available": False, "reason": "statsmodels not installed"}
-    data = [{"y": int(missed_copy(r)), "F": int(r.get("cond") == "F"),
+    data = [{"y": int(missed_copy_preexisting(r)), "F": int(r.get("cond") == "F"),
              "zone": str(r.get("zone")), "chain": chain_id(r)}
             for r in rows if r.get("cond") in CONDITIONS2]
     if len({d["y"] for d in data}) < 2:
@@ -252,21 +310,41 @@ def _duplication_rows(chains: list[dict]) -> list[dict]:
     return rows
 
 
+def _step_key(r: dict) -> tuple[str, int]:
+    return chain_id(r), step_of(r)
+
+
 def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict]) -> dict:
     by = {c: [r for r in steps if r.get("cond") == c] for c in CONDITIONS2}
     rule = {c: [r for r in by[c] if step_of(r) in RULE_STEPS] for c in CONDITIONS2}
 
-    missed = {c: _rate(sum(missed_copy(r) for r in rule[c]), len(rule[c]))
-              for c in CONDITIONS2}
-    missed_by_step = {f"T{s}": {c: _rate(sum(missed_copy(r) for r in rule[c]
-                                             if step_of(r) == s),
-                                         sum(1 for r in rule[c] if step_of(r) == s))
-                                for c in CONDITIONS2} for s in RULE_STEPS}
+    def rates(fn, rows_by_cond):
+        return {c: _rate(sum(fn(r) for r in rows_by_cond[c]), len(rows_by_cond[c]))
+                for c in CONDITIONS2}
+
+    def by_step(fn):
+        return {f"T{s}": rates(fn, {c: [r for r in rule[c] if step_of(r) == s]
+                                    for c in CONDITIONS2}) for s in RULE_STEPS}
+
+    missed = rates(missed_copy_preexisting, rule)
+    missed_by_step = by_step(missed_copy_preexisting)
+    missed_all = rates(missed_copy, rule)
+    missed_all_by_step = by_step(missed_copy)
+    t2_ok = {f"T{s}": rates(lambda r: bool(r.get("t2_consumer_ok")),
+                            {c: [r for r in by[c] if step_of(r) == s
+                                 and r.get("t2_consumer_ok") is not None]
+                             for c in CONDITIONS2}) for s in STEPS[2:]}
     correct = {f"T{s}": {c: _rate(sum(is_correct(r) for r in by[c] if step_of(r) == s),
                                   sum(1 for r in by[c] if step_of(r) == s))
                          for c in CONDITIONS2} for s in STEPS}
-    coverage = {c: _dist([int(r.get("consumers_passed") or 0) / int(r["consumers_total"])
-                          for r in rule[c] if r.get("consumers_total")])
+    # T2 builds on T1's tree: T2 correct among chains whose T1 is counted and correct.
+    t1_correct = {chain_id(r): is_correct(r) for r in steps if step_of(r) == 1}
+    t2_given = {}
+    for label, want in (("T1_correct", True), ("T1_incorrect", False)):
+        t2_given[label] = rates(is_correct, {c: [r for r in by[c] if step_of(r) == 2
+                                                 and t1_correct.get(chain_id(r)) is want]
+                                             for c in CONDITIONS2})
+    coverage = {c: _dist([k / n for k, n in map(preexisting_counts, rule[c]) if n])
                 for c in CONDITIONS2}
     t2 = {c: {k: sum(1 for r in by[c] if step_of(r) == 2 and r.get("t2_reuses_logic") == k)
               for k in (*T2_REUSE, None)} for c in CONDITIONS2}
@@ -322,7 +400,10 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
                                      if x["cond"] == c and x["step"] == s]) else None}
                              for c in CONDITIONS2} for s in STEPS[1:]}
 
-    dup_rows = _duplication_rows(chains)
+    # Duplication after step k only where step k is counted (T0 = the chain's start).
+    counted_keys = {_step_key(r) for r in steps}
+    dup_rows = [d for d in _duplication_rows(chains)
+                if d["step"] == 0 or (d["chain"], d["step"]) in counted_keys]
     dup_tab = {}
     for s in sorted({d["step"] for d in dup_rows}):
         dup_tab[f"T{s}"] = {}
@@ -338,31 +419,51 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
         deltas = []
         for ch in [x for x in chains if x.get("cond") == c]:
             d = ch.get("duplication") or {}
-            if "T0" in d and "T4" in d:
+            if "T0" in d and "T4" in d and (chain_id(ch), 4) in counted_keys:
                 deltas.append(int(d["T4"].get("duplicated_lines", 0))
                               - int(d["T0"].get("duplicated_lines", 0)))
         dup_growth[c] = _dist(deltas)
 
     zones = sorted({r.get("zone") for r in steps}, key=str)
     per_zone = {z: {c: {
-        "missed_copy": _rate(sum(missed_copy(r) for r in rule[c] if r.get("zone") == z),
+        "missed_copy": _rate(sum(missed_copy_preexisting(r) for r in rule[c]
+                                 if r.get("zone") == z),
                              sum(1 for r in rule[c] if r.get("zone") == z)),
         "correct": _rate(sum(is_correct(r) for r in by[c] if r.get("zone") == z),
                          sum(1 for r in by[c] if r.get("zone") == z)),
         "tokens": _dist([total_tokens(r) for r in by[c] if r.get("zone") == z]),
         "lines_added": _dist([lines_added(r) for r in by[c] if r.get("zone") == z]),
     } for c in CONDITIONS2} for z in zones}
+    per_zone_notes = {z: WEAK_CONTRAST_ZONES[z] for z in zones if z in WEAK_CONTRAST_ZONES}
+
+    reasons = [x for x in map(exclusion, all_steps) if x is not None]
+    eval_errors = [str(r.get("eval_error")) for r in all_steps
+                   if exclusion(r) == "eval_error"]
+    contaminated = [r for r in steps if r.get("contamination_flag")]
 
     return {
         "n_by_status": {c: {s: sum(1 for r in by[c] if r.get("status") == s)
                             for s in sorted({str(r.get("status")) for r in by[c]})}
                         for c in CONDITIONS2},
-        "excluded_infra": sum(1 for r in all_steps if r.get("status") == "infra"),
+        "excluded_infra": sum(1 for x in reasons if is_infra(x)),
+        "excluded": {"total": len(reasons),
+                     "by_reason": {k: reasons.count(k) for k in sorted(set(reasons))},
+                     "eval_errors": {k: eval_errors.count(k) for k in sorted(set(eval_errors))},
+                     "by_cond": {c: sum(1 for r in all_steps if r.get("cond") == c
+                                        and exclusion(r) is not None) for c in CONDITIONS2}},
+        "contamination": {"by_cond": {c: sum(1 for r in contaminated if r.get("cond") == c)
+                                      for c in CONDITIONS2},
+                          "steps": [f"{r.get('cond')}/{r.get('zone')}/{r.get('chain')}/"
+                                    f"T{step_of(r)}" for r in contaminated]},
         "missed_copy": missed,
         "missed_copy_by_step": missed_by_step,
         "missed_copy_model": missed_copy_model(rule.get("R", []) + rule.get("F", [])),
+        "missed_copy_all_consumers": missed_all,
+        "missed_copy_all_consumers_by_step": missed_all_by_step,
+        "t2_consumer_ok": t2_ok,
         "coverage": coverage,
         "correct_by_step": correct,
+        "t2_correct_given_t1": t2_given,
         "t2_reuse": t2,
         "efficiency": efficiency,
         "cost_growth_T4_over_T1": growth,
@@ -373,6 +474,7 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
         "duplication_model": interaction_model(
             [{**d, "y": d["duplicated_lines"]} for d in dup_rows], "y", "linear"),
         "per_zone": per_zone,
+        "per_zone_notes": per_zone_notes,
     }
 
 
@@ -382,7 +484,7 @@ def summarise(steps: list[dict], chains: list[dict] | None = None) -> dict:
     for agent in _agents(steps, chains):
         mine = [r for r in steps if r.get("agent") == agent]
         out[agent] = _summarise_agent(
-            [r for r in mine if r.get("status") != "infra"],
+            [r for r in mine if is_counted(r)],
             [c for c in chains if c.get("agent") == agent], mine)
     return out
 
@@ -406,19 +508,38 @@ def render_markdown(summary: dict) -> str:
     lines = ["# Study 2 results tables", "",
              "Generated by `aa tables2` from `result.json` / `chain_result.json` files. "
              "Rates are `rate [Wilson 95% CI]`; distributions are `median [IQR] (n)`; "
-             "`infra` steps excluded, `timeout` counts as not correct.", ""]
+             "Only evaluated steps are counted (not `setup_error` / `harness_error` / "
+             "`infra*`, no `eval_error`); `timeout` counts as not correct.", ""]
     for agent, s in summary.items():
+        ex = s["excluded"]
         lines += [f"## {agent}", "",
                   "Steps counted: " + ", ".join(
                       f"{c} {sum(s['n_by_status'][c].values())}" for c in C)
-                  + f"; infra excluded: {s['excluded_infra']}.", ""]
+                  + f"; excluded: {ex['total']} ("
+                  + (", ".join(f"{k} {v}" for k, v in ex["by_reason"].items()) or "none")
+                  + ")" + ("; eval errors: " + ", ".join(
+                      f"{k} {v}" for k, v in ex["eval_errors"].items())
+                      if ex["eval_errors"] else "") + ".", ""]
+        ct = s["contamination"]
+        if ct["steps"]:
+            lines += ["**Contamination flagged** (counted, read with care): "
+                      + ", ".join(f"{c} {ct['by_cond'][c]}" for c in C)
+                      + " — " + ", ".join(ct["steps"][:20])
+                      + (" …" if len(ct["steps"]) > 20 else "") + ".", ""]
 
-        lines += ["### Missed copy on rule steps (T1, T3) — H1", "", head, sep,
+        lines += ["### Missed copy on rule steps (T1, T3) — H1", "",
+                  "Primary: consumers listed at T1 only (the T2-added consumer apart).",
+                  "", head, sep,
                   "| T1+T3 | " + " | ".join(s["missed_copy"][c]["cell"] for c in C) + " |"]
         for st, row in s["missed_copy_by_step"].items():
             lines.append(f"| {st} | " + " | ".join(row[c]["cell"] for c in C) + " |")
-        lines.append("| consumer coverage | "
+        lines.append("| consumer coverage (T1 consumers) | "
                      + " | ".join(_fmt_dist(s["coverage"][c]) for c in C) + " |")
+        lines.append("| secondary: all consumers, T1+T3 | " + " | ".join(
+            s["missed_copy_all_consumers"][c]["cell"] for c in C) + " |")
+        for st, row in s["t2_consumer_ok"].items():
+            lines.append(f"| T2-added consumer updated at {st} | "
+                         + " | ".join(row[c]["cell"] for c in C) + " |")
         lines += ["", "Mixed-effects logistic (zone and chain random effects): "
                   + _model_line(s["missed_copy_model"], "F")
                   + " (log-odds of F vs R).", ""]
@@ -426,6 +547,9 @@ def render_markdown(summary: dict) -> str:
         lines += ["### Correct per step", "", head, sep]
         for st, row in s["correct_by_step"].items():
             lines.append(f"| {st} | " + " | ".join(row[c]["cell"] for c in C) + " |")
+        for label, row in s["t2_correct_given_t1"].items():
+            lines.append(f"| T2 given {label.replace('_', ' ')} | "
+                         + " | ".join(row[c]["cell"] for c in C) + " |")
         lines += ["", "T2 new consumer: " + "; ".join(
             f"{c} " + ", ".join(f"{k} {v}" for k, v in s["t2_reuse"][c].items()) for c in C)
             + ".", ""]
@@ -469,11 +593,13 @@ def render_markdown(summary: dict) -> str:
                   "| zone | cond | missed copy | correct | tokens | lines added |",
                   "|---|---|---|---|---|---|"]
         for z, row in s["per_zone"].items():
+            zl = f"{z} (weak contrast)" if z in s["per_zone_notes"] else z
             for c in C:
                 v = row[c]
-                lines.append(f"| {z} | {c} | {v['missed_copy']['cell']} | "
+                lines.append(f"| {zl} | {c} | {v['missed_copy']['cell']} | "
                              f"{v['correct']['cell']} | {_fmt_dist(v['tokens'])} | "
                              f"{_fmt_dist(v['lines_added'])} |")
+        lines += [""] + [f"{z}: {note}." for z, note in s["per_zone_notes"].items()]
         lines += ["", "Differences are read with their intervals; nothing near p = 0.05 "
                   "is read as an effect on its own.", ""]
     return "\n".join(lines)
