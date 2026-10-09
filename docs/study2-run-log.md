@@ -10,3 +10,10 @@
   `work/superseded/runs2-overload/` and not used.
 - Rerun: after Codex finishes, Claude alone (3 workers), then Haiku alone (3 workers) — the load
   of the pilot. Conditions R/F stay interleaved by the scheduler within each agent.
+- 2026-10-09 ~15:00 and ~21:24: Docker Desktop was quit manually on the host (Javier, to stop
+  unrelated containers; he did not know the study used it). The first time, 2 Codex steps went
+  `infra` and were retried by the runner. The second time, 38 Claude and all 64 Haiku steps failed
+  instantly with `setup_error` ("failed to connect to the docker API"), and part of the evaluation
+  ran without Docker (`eval_error=container`). Those 102 step dirs (only those with that exact
+  error) were deleted so the runner re-runs them from that step; the evaluation is redone with
+  `--force` for every step. Codex completed all 256 steps (254 ok, 2 timeouts).
