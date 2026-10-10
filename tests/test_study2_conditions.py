@@ -11,7 +11,7 @@ from aa.cli import build_parser
 def test_study1_conditions_unchanged():
     assert config.CONDITIONS == ("A", "AL", "AP", "APL")
     assert config.CONDITIONS2 == ("R", "F")
-    assert config.ALL_CONDITIONS == config.CONDITIONS + config.CONDITIONS2
+    assert config.ALL_CONDITIONS[:6] == config.CONDITIONS + config.CONDITIONS2
 
 
 def test_r_and_f_patches_exist_and_start_from_lint_script():

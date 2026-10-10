@@ -62,8 +62,9 @@ def image_tag(cond: str) -> str:
 
 def image_target(cond: str) -> str:
     """Dockerfile stage for a condition. Named explicitly for study 1 too: the file's
-    last stage is now `study2`, and an untargeted build would pick it."""
-    return "study2" if cond in config.CONDITIONS2 else "actual"
+    last stage is now `study2`, and an untargeted build would pick it. Study-3 arms
+    build `study2` like R (RL's lint runs jscpd; the arms differ only by patch)."""
+    return "study2" if cond in config.CONDITIONS2 + config.CONDITIONS3 else "actual"
 
 
 def build_image(cond: str, variant: Path | None = None) -> str:
