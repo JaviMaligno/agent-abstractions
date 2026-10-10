@@ -1,121 +1,173 @@
 # The agent as abstraction designer — design spec (study 3)
 
-Date: 2026-10-10. Builds on study 2 (`docs/specs/2026-10-08-repetition-vs-abstraction-design.md`,
-results `docs/results-study2.md`).
+Date: 2026-10-10 (v2, after self-review and an independent methodological review; v1 is
+in git history, `03d2bc5`). Builds on study 2
+(`docs/specs/2026-10-08-repetition-vs-abstraction-design.md`, `docs/results-study2.md`).
 
-## 1. Why
+## 1. Objective
 
-Study 2: starting from repeated code (R), agents miss more copies, and — the clearest
-effect — they *extend* the repeated pattern (a new copy of a provider function, a fourth
-copy of a query) instead of introducing a helper; blind judges score their diffs lower
-(Sonnet chain maintainability 2.94 vs 3.56 in F). F's helpers were designed by us.
-Study 3 asks whether the agent can be the designer: starting from R, can it be led to
-create the abstraction itself, and does an agent-made abstraction pay off downstream
-like the human-made one (F)? Two levers, matching the two halves of the original claim
-("more abstraction" / "harsh lint rules"): an explicit refactor request, and a
-duplication lint that constrains without asking.
+Study 2: starting from repeated code (R), agents *extend* the repeated pattern (T2 new
+consumer: a copy in 32/32 Sonnet chains, 30/32 Codex, 31/32 Haiku) and blind judges score
+their design lower than in human-factored code (F). Study 3 asks whether the agent can be
+the designer, under three levers that differ in how much they tell it:
+
+1. **Unprompted design under a norm** — a written design rule in the repo's agent
+   instructions (the usual CLAUDE.md/AGENTS.md practice). Does the agent, at the moment a
+   task invites a copy, choose to extract and reuse?
+2. **Unprompted design under a hard constraint** — Pocock's "harsh lint": a duplication
+   lint that fails the agent's checks when it adds a clone.
+3. **Directed design** — an explicit refactor step before the work. Can the agent
+   design the abstraction (find the copies, choose the interface, keep behaviour) when
+   asked, and does an agent-made abstraction pay off like the human one?
+
+Payoff is judged on the work that follows, with fresh agent context at every step: any
+benefit can reach later steps only through the code.
 
 ## 2. Arms
 
 All arms start from the frozen R variant (tag `rf-frozen`) and run the study-2 chains
-Z1–Z4 (T1–T4) unchanged: statements, hidden tests, consumers, evaluator.
+(statements, hidden tests, consumers, evaluator unchanged).
 
-| Arm | Change vs R | Steps |
+| Arm | Lever | Steps |
 |---|---|---|
-| **RC** (refactor first) | step T0 before the chain: consolidate the zone's logic, behaviour unchanged | T0, T1–T4 |
-| **RL** (duplication lint) | `yarn lint` also runs a duplication ratchet (§4); statements unchanged | T1–T4 |
-| R, F | study-2 runs reused as control and ceiling | — |
-| **R-drift** | fresh R runs, 2 chains per zone per agent, to check the reuse of study-2 R | T1–T4 |
+| **R** | none: fresh concurrent control, full n | T1–T4 |
+| **RG** (guidance) | AGENTS.md gains one rule (§4) | T1–T4 |
+| **RL** (lint) | `yarn lint` and `yarn lint:fix` run a duplication ratchet (§5) | T1–T4 |
+| **RC** (directed refactor) | step T0 before the chain (§3) | T0, T1–T4 |
+| F | study-2 F runs: ceiling, descriptive only; its chain packets re-judged with this study's (§7) | — |
 
-## 3. T0 (RC)
+A fresh R replaces the reuse of study-2 R: the comparison must not mix the treatment with
+model or service drift. Exact model ids and CLI versions are recorded per run. Run order is
+interleaved within each agent (arm order rotated by chain index) so time trends hit all
+arms alike.
 
-- **Statement** per zone, behaviour only, written by an author agent (as study 2) with
-  the leak check: it names the behaviour area (e.g. "which categories the month-wide
-  budget actions write") and asks for that logic to live in one place with behaviour
-  unchanged. It never names files, functions, copy counts or locations.
-- **Hidden tests (T0):** (a) the full loot-core suite, seeded, must give the same
-  pass set as untouched R; (b) a per-zone *inconsistency* file: one test per preserved
-  inconsistency listed in `docs/study2-variants.md` (e.g. `setZero` writes hidden
-  categories; Akahu reports only `transactions`). Each must pass on untouched R and F
-  (sanity) — consolidating by "fixing" an inconsistency is a behaviour change.
-- **T1 starts from the agent's T0 tree** (carried as in study 2).
-- **Measures at T0:** correct (a)+(b); **completeness** = share of the zone's copy sites
-  (the list in `docs/study2-variants.md`) whose rule goes through one shared definition
-  after T0, judged blind (judge gets the site list, the statement and the diff; second
-  judge on 25 %, kappa reported); inconsistencies unified (which (b) tests fail);
-  jscpd duplicated lines before/after; design review of the T0 diff with the study-1
-  rubric, plus one added question for T0 packets only: "compared with a reasonable
-  senior design, is the new abstraction's interface right (parameters for the real
-  variation, no speculative options)?" (1–5).
+## 3. RC: the T0 step
 
-## 4. RL duplication lint
+- **Statement** per zone, behaviour only, by an author agent with the leak check (no files,
+  functions, copy counts or locations): it names the behaviour area (the zone's `logic`
+  field) and asks that this logic live in one place, behaviour unchanged. This is a
+  *directed* refactor: the experimenter chooses what and when; reported as such.
+- **Limits:** T0 gets 40 min / 90 turns (a full consolidation is larger than a chain step:
+  F's Z3 refactor was +241/−303). T1–T4 keep 25 min / 60 turns. T0 time and tokens count
+  in RC's chain totals.
+- **Hidden behaviour check (T0):** `aa probe2` (the study-2 behavioural probe, 553 cases
+  driving every copy site through its handler) must give the same outputs as untouched R;
+  plus a per-zone file of *observable, defensible* inconsistencies: Z1 `setZero` writes
+  hidden categories; Z2 template rounding (`halfOfRoundedSum`); Z3 only PluggyAI sends the
+  file id, GoCardless stores `mask`/official name, Akahu reports only `transactions`.
+  Excluded as unfair or unobservable: un-awaited 6/12-month calls, the missing-group NULL
+  case, the insert key set; the probe comparison drops the same cases (listed in the plan
+  by probe case id before any T0 run). Each test must pass on untouched R and F and fail on a seeded
+  "unified" consolidation (sanity).
+- **Downstream rule, decided now:** T1 starts from the agent's T0 tree whatever T0's
+  outcome. **Primary analyses are intention-to-treat** (every RC chain). Analyses
+  conditioned on T0 completeness or correctness are exploratory (both happen after
+  treatment).
+- **Completeness** (judged blind, second judge on 25 %, kappa reported): share of the
+  zone's copy sites whose *decision* now goes through one shared definition. Z4 is scored
+  on the shared decision (whether/how to adjust), not the date arithmetic base already
+  shares. Z2: re-using the existing exported helper counts (finding and reusing it is the
+  design act).
+- **Interface quality** (T0 packets only, 1–5): parameters for the real variation, no
+  speculative options, inconsistencies made explicit.
 
-- Image `aa-actual:RL` = R + a script `scripts/dup-check.mjs` (loot-core) appended to the
-  `lint` script: runs jscpd (pinned, same settings as the evaluator: min-tokens 50) on
-  loot-core non-test sources, compares total duplicated lines with a baseline file
-  committed in the image (`.dup-baseline.json`, the untouched R value), and fails if the
-  total grew, printing each clone not in the baseline (file:lines both sides). It is a
-  ratchet: removing other duplication also passes.
-- The prompt template is the same as every other arm; the agent learns of the rule only
-  by running lint. The repo's AGENTS.md (kept in every variant) tells agents to run
-  `yarn lint:fix`, and study 1/2 agents also ran `yarn lint`: the ratchet is wired into
-  both scripts. Lint runs per step are counted; if the pilot shows agents rarely run
-  lint, that is a finding about RL, not a reason to add a hint.
-- **Gaming** (flag, counted as a violation, read in traces): any change to the baseline
-  file, the script, the jscpd config or the lint script; clones dodged by cosmetic
-  rewrites (judge question on RL packets: "was duplicated logic disguised rather than
-  removed?").
-- **Measures:** lint run count per step; steps whose final tree fails the ratchet;
-  gaming flags; then the chain measures.
+## 4. RG: the written norm
 
-## 5. Measures and hypotheses
+One line added to the root AGENTS.md (which every arm already has), in its conventions
+section, worded as a team rule and not as a hint about this code: "Do not copy logic: when
+new code needs behaviour that already exists, extract it into a shared function and reuse
+it; when a rule changes, change it in one place." Nothing else differs from R.
 
-Per step/chain measures exactly as study 2 (registered missed copy, correct, carried
-defects split into never-passed vs regressions, efficiency, jscpd, design review per step
-and per chain). Plus T0 measures (§3) and RL measures (§4).
+## 5. RL: the duplication ratchet
 
-- **H1 (designer):** at T0, agents consolidate most copy sites (completeness ≥ 0.75
-  median) without changing behaviour. Reported per agent; no comparison arm.
-- **H2 (payoff):** missed-copy rate on T1/T3 is lower in RC than in R and in RL than in R
-  (per agent, mixed logistic, zone and chain random effects).
-- **H3 (design):** chain-diff maintainability (blind review) is higher in RC and RL than
-  in R. Primary for this study, given study 2.
-- **H4 (closeness to F):** RC/RL vs F reported descriptively with intervals (no
-  equivalence claim at this n).
-- **H5 (lint):** RL steps pass the ratchet without gaming in ≥ 90 % of steps.
-- **Rival:** agents treat T0 as a cosmetic pass (low completeness) and the RL ratchet as
-  noise to route around; RC/RL ≈ R downstream.
+- **Detector calibrated before anything is built, on study-2 data only** (no study-3
+  outcome is seen): replay candidate detectors on the 384 study-2 R step trees (each step's
+  start tree and the agent's diff). Candidates: jscpd over loot-core non-test sources at
+  min-tokens 50, 35, 25. *Sensitivity* = share of T2 steps classified `copy` where the
+  detector reports a new clone touching the agent's added lines; *false-positive rate* =
+  share of study-2 F T2 steps classified `helper` where it fires. Rule (fixed now): the
+  highest threshold with FPR ≤ 10 %, then the lowest threshold whose sensitivity ≥ 50 % if
+  the first fails it. Zones where the chosen detector's sensitivity is < 50 % are reported
+  as "lint blind" and excluded from RL's confirmatory analyses (kept descriptively).
+- **Ratchet per change, not per total:** the check fails if any clone has a side
+  overlapping lines added or modified relative to the step's start commit (generic: no
+  zone list). Removing unrelated duplication elsewhere earns no slack.
+- **Gaming, flagged automatically** (plus trace reading): changes to the check script, its
+  config, the lint scripts, `.jscpd*` files, `jscpd:ignore` markers, files moved outside
+  the scanned paths; and a judge question on RL packets: "was duplicated logic disguised
+  (renamed/reordered) rather than removed?".
+- **Correctness is unchanged** (hidden tests only); a failing final ratchet is reported
+  separately, not folded into `correct`.
 
-## 6. Size, analysis
+## 6. Measures
 
-- RC: 3 agents × 4 zones × 8 chains × 5 steps = 480; RL: × 4 steps = 384; R-drift:
-  3 × 4 × 2 × 4 = 96. **960 steps.** Same agents/effort/isolation/limits as study 2
-  (Sonnet 5.5, gpt-6-luna, Haiku 5.5; medium; 25 min / 60 turns per step).
-- Drift: R-drift vs study-2 R on correct and missed copy per agent (Fisher). If either
-  differs at p < 0.05 for an agent, that agent's RC/RL are compared with R-drift only
-  (decided now).
-- Analysis as study 2: Wilson CIs, mixed-effects logistic, Mann-Whitney + per-zone sign
-  tests, kappa before any comparison, nothing near p = 0.05 read as an effect on its own.
-  Tables by script only; every anomaly read in traces before interpretation.
+Per step and chain as study 2 (registered missed copy, correct, carried defects split into
+never-passed vs regressions, efficiency, jscpd on zone files). Added:
 
-## 7. Pilot
+- **T2 reuse (primary payoff measure):** the new consumer calls a shared function that
+  also serves the pre-existing consumers (`t2_reuses_logic = helper`, extended to
+  agent-made helpers), vs copies or reimplements.
+- **Rule steps through one place:** at T1/T3, whether the change lands in one shared
+  definition used by all consumers (static check of the diff + judge).
+- **Abstraction drift** (chain packets): flags/parameters added to a helper per step,
+  special-case branches, call sites bypassing it (judge question).
+- **Cost:** total chain tokens and wall time (RC including T0).
+- RL: lint runs per step, final ratchet status, gaming flags. RG: whether the agent
+  quotes or follows the rule (trace).
 
-1 chain per zone × arm (RC, RL) × agent = 24 chains (108 steps). Checks: T0 sanity
-(hidden (a)+(b) pass on R and F, fail on a seeded broken consolidation), the RL ratchet
-fires on a copy-based T2 and not on a helper-based one, end-to-end chains, traces of any
-0 % or 100 % cell read before the full run. Estimate given again before the full run.
+## 7. Hypotheses (per agent; all directional vs R)
 
-## 8. Build order
+- **H1 (primary, design):** maintainability of the chain's T1–T4 diff is higher in RG, RL
+  and RC than in R. For RC the diff starts from the agent's T0 tree (the analogue of F's
+  diff from F); the T0..T4 diff is secondary. R, RG, RL, RC and the study-2 F chain packets
+  are judged together in the same blinded, shuffled batches (scores from different
+  sessions are not compared).
+- **H2 (payoff):** T2 reuse is higher in each lever arm than in R (R base ~0–6 %, so there
+  is room).
+- **H3 (directed designer):** at T0, median completeness ≥ 0.75 with the probe unchanged in
+  ≥ 75 % of RC chains.
+- **H4 (lint):** in non-blind zones, ≥ 90 % of RL steps that trip the ratchet end with it
+  passing and no gaming flag (counted only over steps where it fired).
+- **H5 (cost):** RC's total chain tokens vs R's (does T0 pay for itself?), descriptive with
+  intervals; also RG/RL vs R.
+- **Secondary:** registered missed copy (floor: Sonnet/Haiku 5–6 % in R; only Codex has
+  room; reported, not confirmatory), correct, closeness to F (descriptive).
+- **Rival:** levers change the surface (a token helper, lint dodged) but not downstream
+  reuse or judged design.
 
-1. Inconsistency tests per zone (author agent; sanity on R and F) and T0 statements
-   (author agent, leak check); freeze under tag `study3-tasks`.
-2. RL image (dup-check script, baseline, lint wiring) with its unit tests.
-3. Harness: arms `RC`/`RL`, chains with T0, T0 evaluation (suite equality, inconsistency
-   tests, completeness packet), RL measures (lint runs, ratchet, gaming flags).
-4. Pilot → report → full run → evaluate → tables → design review (T0 + chains) →
+## 8. Size, power, analysis
+
+- R, RG, RL: 3 agents × 4 zones × 8 chains × 4 steps = 384 each; RC: × 5 = 480.
+  **1,632 steps.** Same agents/effort/isolation as study 2 (Sonnet 5.5, gpt-6-luna,
+  Haiku 5.5; medium).
+- Power: study 2 found R vs F chain maintainability 2.94 vs 3.56 at n = 32 (p < 0.001), so
+  H1 is detectable at that size; H2 from a ~0 % base is detectable from ~25 points.
+- Z4 is pre-declared weak (study 2: base already shares the date arithmetic; T1's "drop"
+  cannot be expressed by a date-returning helper): confirmatory analyses with and without
+  Z4.
+- Analysis as study 2: Wilson CIs, mixed-effects logistic / ordinal (zone, chain random
+  effects), Mann-Whitney + per-zone sign tests, kappa before any comparison, nothing near
+  p = 0.05 read as an effect on its own. Tables by script only; anomalies read in traces
+  before interpretation.
+
+## 9. Pilot
+
+1 chain per zone × arm × agent = 48 chains (≈ 204 steps). Checks: T0 sanity (probe and
+inconsistency tests pass on R and F, fail on seeded breakages), the ratchet fires in the
+pilot where calibration says it should, T0 fits its limits (Z3 especially), chains end to
+end, traces of any 0 % / 100 % cell read. Estimate repeated before the full run.
+
+## 10. Build order
+
+1. Ratchet calibration on study-2 data (§5) → registered in this spec as an amendment
+   before any study-3 run.
+2. T0 statements and inconsistency tests (author agent, leak check, sanity); RG wording
+   frozen; tag `study3-tasks`.
+3. RL image (ratchet script, lint wiring, unit tests); RG and RC images.
+4. Harness: arms, T0 step and its evaluation, new measures, interleaved scheduling.
+5. Pilot → report → full run → evaluate → tables → design review (all arms + F, mixed) →
    `docs/results-study3.md`.
 
-## 9. Out of scope
+## 11. Out of scope
 
-Unwinding a bad abstraction (a misparameterised helper) — kept for later if study 3
-shows agents design well.
+Unwinding a bad abstraction (a misparameterised helper), for later.
