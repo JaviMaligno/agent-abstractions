@@ -214,3 +214,19 @@ def test_modified_line_inside_a_preexisting_clone_counts(repo):
     p.write_text("".join(lines))
     clones = ratchet.new_clones(tree, start, 50)
     assert len(clones) == 1 and clones[0].a == clones[0].b == f"{SRC}/misc.ts"
+
+
+@pytest.mark.integration
+def test_same_basename_files_resolve(repo):
+    """jscpd 5.4 names files given as a list by a lossy short name (``app.ts``); the
+    staged-directory run must still say which ``app.ts`` holds the copy."""
+    tree, start = repo
+    for d in ("budget", "accounts", "rules"):
+        (tree / SRC / d).mkdir()
+        (tree / SRC / d / "app.ts").write_text(f"export const {d} = 1;\n")
+    (tree / SRC / "accounts" / "app.ts").write_text(
+        BLOCK.replace("summarise", "summariseAccounts"))
+    clones = ratchet.clones_by_threshold(tree, start, [50])[50]
+    assert clones["unresolved"] == 0
+    assert [{c.a, c.b} for c in clones["new"]] == [
+        {f"{SRC}/report.ts", f"{SRC}/accounts/app.ts"}]

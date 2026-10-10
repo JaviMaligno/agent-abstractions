@@ -8,15 +8,18 @@ is generic (no zone list) and per change: duplication elsewhere neither counts a
 the change nor earns it slack.
 
 jscpd is the pinned 5.4.0 inside ``aa-actual:R`` (the same binary study 2's evaluator
-used), run with ``docker run --network none`` on the tree mounted read-only. jscpd
-reports names relative to the common root of the files it is given (a bare basename
-when they share one directory; :func:`aa.chain_eval._resolve_jscpd`), so names are
-resolved back by unique path-segment suffix; ambiguous names are dropped and counted.
+used), run with ``docker run --network none``. Given a list of files, jscpd 5.4 shortens
+the reported names lossily (a bare ``app.ts`` for any of loot-core's many ``app.ts``;
+cf. :func:`aa.chain_eval._resolve_jscpd`), so the scanned files are copied, at their
+repo paths, into a staging directory that holds nothing else and jscpd is given that
+directory: names come back relative to it and are resolved by unique path-segment
+suffix (anything unresolved is dropped and counted).
 """
 from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -139,25 +142,32 @@ def touching(clones: Iterable[Clone], changed: dict[str, set[int]]) -> list[Clon
 
 
 def jscpd_script(thresholds: Iterable[int]) -> str:
-    """Bash run in the container: the file list is /out/files (one path per line,
-    relative to the tree at /src); one JSON report per threshold in /out/t<N>/."""
+    """Bash run in the container: the staged sources are under /src/<repo path>; one
+    JSON report per threshold in /out/t<N>/."""
     runs = "; ".join(
         f"jscpd --min-tokens {int(t)} --reporters json --silent --output /out/t{int(t)} "
-        f'"${{files[@]}}" > /out/t{int(t)}.log 2>&1; echo $? > /out/t{int(t)}.rc'
+        f"{SCOPE} > /out/t{int(t)}.log 2>&1; echo $? > /out/t{int(t)}.rc"
         for t in thresholds)
-    return (f"set -u; cd {CONTAINER_TREE}; jscpd --version > /out/version; "
-            f"mapfile -t files < /out/files; {runs}")
+    return f"set -u; cd {CONTAINER_TREE}; jscpd --version > /out/version; {runs}"
 
 
 def jscpd_reports(tree: Path, files: list[str], thresholds: Iterable[int], *,
                   image: str = JSCPD_IMAGE) -> dict[int, dict[str, Any]]:
-    """One container, every threshold: {min_tokens: jscpd JSON report}."""
+    """One container, every threshold: {min_tokens: jscpd JSON report} over exactly
+    ``files`` (repo-relative, under :data:`SCOPE`)."""
     thresholds = list(dict.fromkeys(int(t) for t in thresholds))
-    with tempfile.TemporaryDirectory(prefix="aa-ratchet-") as out:
-        o = Path(out)
-        (o / "files").write_text("".join(f + "\n" for f in files))
+    with tempfile.TemporaryDirectory(prefix="aa-ratchet-") as tmp:
+        o, stage = Path(tmp) / "out", Path(tmp) / "src"
+        o.mkdir()
+        for f in files:
+            if not f.startswith(SCOPE + "/"):
+                raise ValueError(f"{f} is outside {SCOPE}")
+            dst = stage / f
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(tree) / f, dst)
+        (stage / SCOPE).mkdir(parents=True, exist_ok=True)
         argv = ["docker", "run", "--rm", "--network", "none",
-                "-v", f"{Path(tree).resolve()}:{CONTAINER_TREE}:ro", "-v", f"{o}:/out",
+                "-v", f"{stage}:{CONTAINER_TREE}:ro", "-v", f"{o}:/out",
                 "--entrypoint", "bash", image, "-c", jscpd_script(thresholds)]
         subprocess.run(argv, check=True, capture_output=True, timeout=JSCPD_TIMEOUT_S)
         version = (o / "version").read_text().strip()
