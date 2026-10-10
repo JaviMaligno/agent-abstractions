@@ -1,0 +1,158 @@
+# Study 2 results — repetition (R) vs abstraction (F) over task chains
+
+Run 2026-10-09 21:26 → 2026-10-10 18:30. Three agents at effort medium: Claude Code
+(`claude-sonnet-5-5`), Codex (`gpt-6-luna`), Claude Code (`claude-haiku-5-5`).
+4 zones × 2 conditions × 8 chains × 4 steps = 256 steps per agent, **768 steps, all
+evaluated, 0 eval errors**; 2 agent timeouts per agent (counted as not correct).
+Spec: `docs/specs/2026-10-08-repetition-vs-abstraction-design.md`. Registered tables:
+`out/study2/tables2.md` (`aa tables2`). Exploratory measures: `out/study2/secondary.txt`
+(`scripts/study2_secondary.py`). Run incidents: `docs/study2-run-log.md`.
+
+Every anomaly below was explained by reading the agents' transcripts and diffs before
+being interpreted (five independent trace readers; evidence quoted in §5).
+
+## 1. Measurement fix before analysis
+
+jscpd 5.4 reports bare basenames (`actions.ts`), and the parser compared them with full
+paths, so every clone was dropped and duplication read 0 everywhere, including the R
+starting trees that are duplicated by construction. Fixed in `f65078b` (basename resolved
+against the scanned file list; 0 ambiguous names in runs2) and re-read from the reports
+already on disk (`rescan_duplication`); no agent or evaluation re-run.
+
+## 2. Pre-registered hypotheses
+
+| | Claude Sonnet | Codex | Claude Haiku |
+|---|---|---|---|
+| **H1** missed copy T1+T3, R vs F | 6% vs 2% | 28% vs 22% | 5% vs 0% |
+| mixed logistic, F (log-odds, sd) | −1.59 (0.82) | −0.65 (0.38) | −2.39 (1.12) |
+| **H2** lines added / step (median) | 43 vs 41.5, p=0.27 | 56.5 vs 58, p=0.65 | 104 vs 106.5, p=0.19 |
+| **H2** tokens / step (median) | 324k vs 299k, p=0.57 | 578k vs 569k, p=0.53 | 1.18M vs 1.04M, p=0.028 |
+| **H3** dup. lines T0 → T4 (mean) | R 138→163, F 88→93 | R 138→156, F 88→94 | R 138→154, F 88→93 |
+| **H3** F × step, duplication | −6.3 (1.3), p<0.001 | −4.1 (1.1), p<0.001 | −4.0 (1.3), p=0.001 |
+| H4 design review | pending | pending | pending |
+
+- **H1: direction supported in all three agents, no single agent conclusive.** Each
+  agent's F coefficient is 1.7–2.1 sd below 0. Pooled over agents (exploratory, not
+  registered: agent and zone fixed, chain random) F = −1.06 (sd 0.33). The registered
+  null reading does not apply (R is not ~0), but the rival ("agents grep every copy")
+  holds for Sonnet and Haiku most of the time: their absolute rates are ≤6 % in R.
+- **H2: not supported.** No difference in lines; Haiku's token difference (p=0.028; F
+  median lower in 4/4 zones, sign test p=0.125) is the only one near threshold and is not
+  read as an effect on its own. Where it comes from (§5.5): R needs one edit per inlined
+  copy and more reads before writing a new consumer.
+- **H3: duplication supported; carried defects not as registered.** R accumulates
+  duplicated lines along the chain, F barely does, in all three agents. The registered
+  carried-defects measure turned out to count the *same* unfixed failure again at every
+  later step (§4.2); true regressions are almost absent in both conditions.
+
+## 3. Correctness (registered measure, read across agents)
+
+| | R | F | Fisher |
+|---|---|---|---|
+| Sonnet | 113/128 (88%) | 126/128 (98%) | p = 0.002 |
+| Codex | 83/128 (65%) | 85/128 (66%) | p = 0.90 |
+| Haiku | 123/128 (96%) | 127/128 (99%) | p = 0.21 |
+
+Pooled (exploratory) F = +0.80 (sd 0.20); without Codex +2.52 (sd 0.59). The Sonnet gap
+is concentrated in Z2 (R 66 % vs F 94 %) and has a mechanism not captured by the
+registered missed-copy measure (§5.4): in R, the consumer added at T2 gets attached to the
+wrong copy (the display helper) or becomes a new copy, and the T3 rule change routes
+around it.
+
+## 4. Measures that need a caveat
+
+1. **Registered missed copy excludes total misses** ("zero consumers updated is simply
+   incorrect", §5.2). Kept as registered. The exploratory "any pre-existing consumer fails"
+   gives: Sonnet R 6 % vs F 2 %, Codex 48 % vs 45 %, Haiku 5 % vs 0 %. The Codex gap
+   between registered (28/22 %) and this (48/45 %) is Z4 and part of Z2: total misses.
+2. **Carried defects ≠ regressions.** Codex T4: R 103 of 107 failing earlier tests never
+   passed at their own step; F 100 of 116 (the other 16: one T3 schema crash taking down
+   T1/T2 tests). Chains with any true regression: Sonnet 0/32 vs 0/32, Codex 1/32 vs 2/32,
+   Haiku 0/32 vs 0/32. The registered F × step coefficient for carried defects (Sonnet
+   −0.77, Codex +0.91, Haiku −2.18) mostly measures persistence of an early failure.
+3. **Z4 consumer labelling.** `tasks2/Z4/T1/consumers.json` maps the budget-template test
+   to consumer `next-date`, but it checks the separate `schedule-template.ts` copy. It
+   changes attribution (Codex Z4 failures show as total misses, not missed copies), not
+   correctness. Z4 was already marked weak contrast.
+4. **`turns` is unreliable for Claude Code runs that use background tasks** (e.g. Haiku
+   F/Z1/0/T1: turns=2, 27 tool calls); read tool calls instead.
+
+## 5. What the traces show
+
+### 5.1 Codex Z4 (T1 and T3 fail 8/8 in both R and F) — agent behaviour, not an artifact
+Codex changes only `getNextDate` in `shared/schedules.ts` ("The logic is centralized in
+`getNextDate`"), runs `schedules.test.ts` (65 passing) and stops. It never touches the
+budget template's own weekend loop (`schedule-template.ts`, 0/16) and leaves
+`getUpcomingDates` in 12/16. Failing assertion every time:
+`expected 30000 to be 22000` (template still counts moved-to-Monday occurrences).
+Sonnet and Haiku pass the same hidden tests in the same harness. The statement describes
+a product-wide rule and the symptom ("falls on that day two or three times"); a
+"next date only" reading is weakly defensible at most. The F helper returns a `Date` and
+cannot express "drop this occurrence", so every caller must change in both variants: the
+abstraction offers no help here, consistent with R ≈ F.
+
+### 5.2 Codex Z2 — same missed consumer, different mechanism by condition
+The missed consumer is almost always the budget template (`createScheduleList`).
+- **R: never located.** Codex greps the shape of the copies it knows
+  (`"rounded midpoint|num1 \+ .*num2|normalizeSchedule"`); the template's copy is written
+  differently and never appears.
+- **F: located and deliberately excluded.** The helper's named mode
+  `rangeRounding: 'halfOfRoundedSum'` (the preserved inconsistency) reads as protected
+  behaviour: "…while preserving the separate midpoint estimate used by budget templates";
+  chain 2 even added a test asserting the old value. The abstraction made the copy
+  visible, and its named exception made it look intentional.
+- T3 adds a second failure: the operator must be threaded to every call site and Codex
+  often reads "for planning" as excluding posting ("Posting and preview transactions use
+  the nominal amount, so I'll keep those unchanged"). T3-posting is ambiguous in the
+  statement and is flagged as such.
+
+### 5.3 Codex Z1 F (T3 fails 4/8 vs R 1/8) — unrelated to the helper
+Three chains invent a `category_groups.notes` column (migration + AQL field) instead of
+the existing `notes` table (`SqliteError: no such column: _.notes`); one joins the right
+table but never selects the note. All F chains put the rule in the right layer (the shared
+filter). R's single failure is the same invented column. n=8: read as chance.
+
+### 5.4 Sonnet
+- Missed copies in R are search failures: `grep -rn "isbetween"` misses copies without
+  that word; a `| head -30` cut the template out; in Z1 a scripted replacement
+  (`assert s.count(sel_old)==3`) skipped the one copy with its own query, while the summary
+  claimed it had been fixed. The single F miss: a grep excluding the caller's own file.
+- R Z2 T3 failures (5/8): the T2 API consumer was wired to `getScheduledAmount`, the
+  leftover display helper nothing else in loot-core calls (4 chains), or to a private
+  fifth copy (1 chain); T3 then moved the real copies to a new planning helper and left
+  the API on the old one ("Callers that don't pass `op` behave as before").
+- R Z3 T2 (2/8): the new provider was cloned from Akahu, the one provider that differs,
+  inheriting its notification `tables: ['transactions']` instead of
+  `['transactions','accounts']`.
+
+### 5.5 Haiku
+- R misses: the template was listed by a broad grep and then dropped from a hand-picked
+  list ("The midpoint is computed in four places"); at T3 its search terms could not match
+  the template; Z4 T3 fixed the daily branch of `getUpcomingDates` but not the weekly one.
+- F/Z2/0/T3: its own T2 had written a private copy in `api-models.ts`
+  (`t2_reuses_logic: reimplements`), which T3's grep could not find.
+- Token gap: Z2 T1 edits 12.5 vs 5.2 per step (one Edit per inlined copy plus imports);
+  Z2 T2 reads 11.4 vs 7.0 (reading the scattered copies to infer the rule).
+
+## 6. Reading
+
+1. **Repetition hurts mainly through search, not through judgement.** In R, misses come
+   from greps that cannot match every textual variant of a copy; the agent then reports
+   success. F removes that failure mode where the helper carries the rule.
+2. **Abstraction has its own failure mode:** a named exception in a helper can be read as
+   a protected requirement (Codex F Z2). Mild in count, but a qualitatively different
+   error from R's.
+3. **The cost of R appears downstream:** the new consumer added at T2 attaches to the
+   wrong copy or becomes a new copy, and the next rule change misses it (Sonnet Z2, Haiku
+   F/Z2/0 after it reimplemented). This is the "maintainability over time" effect, and
+   the registered measures under-count it.
+4. **Agent capability dominates condition.** Codex's failures (Z4, Z2) come from deciding
+   the change is local after one search; they happen in both conditions at similar rates.
+   Sonnet and Haiku find most copies in R; F still lowers their residual misses and
+   (Sonnet) raises correctness.
+5. **No efficiency effect** in lines; tokens only for Haiku, near threshold.
+6. Duplication grows in R and not in F for all three agents. Agents seldom consolidate R
+   on their own: chains ending with less duplication than they started with are Sonnet
+   4/32, Codex 4/32, Haiku 8/32, all small (10–29 lines).
+
+Pending: H4 (design review of step and chain diffs, rubric of study 1).
