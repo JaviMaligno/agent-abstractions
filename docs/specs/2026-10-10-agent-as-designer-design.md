@@ -171,3 +171,49 @@ end, traces of any 0 % / 100 % cell read. Estimate repeated before the full run.
 ## 11. Out of scope
 
 Unwinding a bad abstraction (a misparameterised helper), for later.
+
+## Amendment 2026-10-10: ratchet calibration (§5), registered before any study-3 run
+
+Calibration replayed on study-2 data only (`scripts/study3_calibrate_ratchet.py`,
+report `out/study3/ratchet-calibration.md`, per-step data
+`out/study3/ratchet-calibration.json`). Detector: `aa.ratchet` (jscpd 5.4.0 pinned in
+`aa-actual:R`, over the non-test sources under `packages/loot-core/src`; a step fires
+when a clone has a side on a line added or modified since the step's start tree). Replay
+set: the 192 study-2 T2 steps (the plan's reading of §5's "R step trees": T2 is the
+step with a copy/helper label); sensitivity over R steps labelled `copy` (n = 93), FPR
+over F steps labelled `helper` (n = 91); the 8 other-labelled steps are left out.
+
+| min-tokens | sensitivity | FPR |
+|---|---|---|
+| 50 | 28/93 = 30 % [22–40] | 20/91 = 22 % [15–32] |
+| 35 | 47/93 = 51 % [41–60] | 29/91 = 32 % [23–42] |
+| 25 | 56/93 = 60 % [50–70] | 50/91 = 55 % [45–65] |
+
+**Chosen threshold: min-tokens 25.** The §5 rule, applied as written: no threshold has
+FPR ≤ 10 %, so the second clause applies: the lowest threshold with sensitivity ≥ 50 % is
+25. (Read literally, "lowest" picks the most sensitive and noisiest detector. Had it meant
+the highest such threshold, the result would be 35. That reading was not applied.)
+
+Per zone at min-tokens 25 (pooled over agents):
+
+| zone | sensitivity | FPR | status |
+|---|---|---|---|
+| Z1 | 24/24 = 100 % | 15/24 = 62 % | in |
+| Z2 | 2/22 = 9 % | 0/20 = 0 % | **lint blind** |
+| Z3 | 24/24 = 100 % | 24/24 = 100 % | in |
+| Z4 | 6/23 = 26 % | 11/23 = 48 % | **lint blind** |
+
+**Lint-blind zones: Z2, Z4.** Excluded from RL's confirmatory analyses (H4 and RL's arm
+of H1/H2) and kept descriptively.
+
+What the numbers mean for RL (read in the replayed clones, not a change to the rule):
+- The FPR is real duplication, not a detector artefact. Z3's helper-style F steps still
+  add a provider download function that repeats the shape of the existing ones (e.g.
+  `sync.ts` 319–358 vs 296–319). Z1's F steps add short loops (26–33 tokens) parallel to
+  their neighbours. The ratchet is generic, so it will also ask for that duplication to
+  be removed. In Z3 it fires on every replayed step, helper or copy, so in Z3 it cannot
+  tell the two designs apart.
+- Z2's R copies are a one-line expression or call, below jscpd's reach at any threshold.
+  Z4's copies are short date-adjust branches.
+- Any interpretation of RL must keep in mind that, at this threshold, the lint also
+  fires on changes judged good in study 2.
