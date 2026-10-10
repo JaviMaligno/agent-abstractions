@@ -423,3 +423,337 @@ def sanity(zone: str, conds: tuple[str, ...] = config.CONDITIONS2, *, root: Path
         result["conds"][cond] = cres
     (ch.dir / SANITY_FILE).write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+# ===================================================================== study 3: T0
+# The RC arm's directed refactor (spec 2026-10-10 section 3, plan Task 2). Layout::
+#
+#     tasks3/<zone>/T0/statement.md      behaviour only (zone logic), leak-checked
+#     tasks3/<zone>/T0/hidden/...        inconsistency tests (spec section 3 list only;
+#                                        none for a zone with no listed case)
+#     tasks3/<zone>/T0/consumers.json    {vitest fullName: inconsistency id}
+#     tasks3/<zone>/T0/sites.json        copy sites, for the completeness judge
+#     tasks3/<zone>/T0/sanity/<seed>.patch, sanity/seeds.json
+#                                        seeded consolidations of R: {seed: {"kind":
+#                                        "inconsistency"|"excluded", "target": id}}
+#     tasks3/<zone>/T0/sanity.json       t0_sanity verdicts
+#     tasks3/probe-exclusions.json       probe cases the T0 comparison drops
+
+TASKS3 = config.ROOT / "tasks3"
+T0_ID = "T0"
+T0_LIMITS = {"minutes": 40, "turns": 90}
+PROBE_EXCLUSIONS_FILE = "probe-exclusions.json"
+T0_SANITY_FILE = "sanity.json"
+_SEED_KINDS = ("inconsistency", "excluded")
+
+
+class T0Error(ValueError):
+    """A malformed ``tasks3/<zone>/T0/`` directory or exclusion file."""
+
+
+@dataclass(frozen=True)
+class T0Task:
+    zone: str
+    dir: Path
+    statement_path: Path
+    hidden: tuple[str, ...]
+    tests: dict[str, str]           # vitest fullName -> inconsistency id
+    sites: dict[str, Any]
+    seeds: dict[str, dict[str, str]]
+
+    def statement(self) -> str:
+        return self.statement_path.read_text()
+
+    @property
+    def inconsistencies(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(self.tests.values()))
+
+    def seed_patch(self, name: str) -> Path:
+        return self.dir / "sanity" / f"{name}.patch"
+
+
+def list_t0_zones(root: Path | None = None) -> list[str]:
+    r = root or TASKS3
+    if not r.exists():
+        return []
+    return sorted(p.name for p in r.iterdir() if (p / T0_ID / "statement.md").exists())
+
+
+def load_t0(zone: str, root: Path | None = None) -> T0Task:
+    """Load and validate ``<root>/<zone>/T0``."""
+    from aa.chain_eval import is_source_file
+    d = (root or TASKS3) / zone / T0_ID
+    st = d / "statement.md"
+    if not st.exists() or not st.read_text().strip():
+        raise T0Error(f"{st} missing or empty")
+    hdir = d / "hidden"
+    hidden = tuple(sorted(p.relative_to(hdir).as_posix() for p in hdir.rglob("*")
+                          if p.is_file())) if hdir.is_dir() else ()
+    for h in hidden:
+        if not h.startswith(config.LOOT + "/") or is_source_file(h):
+            raise T0Error(f"{zone}/T0: hidden path is not a loot-core test file: {h}")
+    try:
+        tests = json.loads((d / "consumers.json").read_text())
+        sites = json.loads((d / "sites.json").read_text())
+    except (OSError, ValueError) as e:
+        raise T0Error(f"{zone}/T0: {e}") from e
+    if not isinstance(tests, dict) or bool(tests) != bool(hidden):
+        raise T0Error(f"{zone}/T0: consumers.json must map the hidden tests' names to "
+                      "inconsistency ids (empty only when there are no hidden tests)")
+    texts = "\n".join((hdir / h).read_text() for h in hidden)
+    for name in tests:
+        if not any(part in texts for part in _title_parts(name)):
+            raise T0Error(f"{zone}/T0: test {name!r} not found in the hidden files")
+    seeds_file = d / "sanity" / "seeds.json"
+    seeds = json.loads(seeds_file.read_text()) if seeds_file.exists() else {}
+    for name, s in seeds.items():
+        if s.get("kind") not in _SEED_KINDS:
+            raise T0Error(f"{zone}/T0: seed {name}: kind must be one of {_SEED_KINDS}")
+        if s["kind"] == "inconsistency" and s.get("target") not in tests.values():
+            raise T0Error(f"{zone}/T0: seed {name} targets unknown inconsistency "
+                          f"{s.get('target')!r}")
+        if not (d / "sanity" / f"{name}.patch").is_file():
+            raise T0Error(f"{zone}/T0: seed {name} has no patch")
+    unseeded = sorted(set(tests.values()) - {s["target"] for s in seeds.values()
+                                             if s["kind"] == "inconsistency"})
+    if unseeded:
+        raise T0Error(f"{zone}/T0: inconsistencies without a seeded patch: {unseeded}")
+    return T0Task(zone=zone, dir=d, statement_path=st, hidden=hidden, tests=dict(tests),
+                  sites=sites, seeds=seeds)
+
+
+def _title_parts(full_name: str) -> list[str]:
+    """Candidate literal titles inside a fullName ('describe test'): its every suffix
+    starting at a word, longest first (the `it` title is one of them)."""
+    words = full_name.split(" ")
+    return [" ".join(words[i:]) for i in range(len(words))][:-1] or [full_name]
+
+
+# T0 statements (spec section 3): behaviour only, no files, functions, copy counts or
+# locations. On top of the study-2 rules (statement_leaks2): code identifiers
+# (camelCase / inner-capital names, calls, code spans), counts of places, and words
+# that point at where the code lives.
+_T0_IDENT_RE = re.compile(r"`[^`]+`|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[A-Z][a-z]+[A-Z]\w*\b"
+                          r"|\b\w+\(\)")
+_T0_COUNT_RE = re.compile(
+    r"\b(?:two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:[\w-]+\s+){0,2}?"
+    r"(?:places?|copies|sites?|times|functions?|handlers?|actions?|providers?|callers?|"
+    r"spots?|definitions?|implementations?|requests?|files?|versions?)\b"
+    r"|\btwice\b|\bboth\b", re.I)
+_T0_LOCATION_RE = re.compile(
+    r"\b(?:files?|modules?|folders?|director(?:y|ies)|packages?|lines?\s+\d+|"
+    r"(?:server|client)[- ]side)\b", re.I)
+
+
+def t0_statement_leaks(text: str, zone: str) -> list[str]:
+    """Leak-check findings for one T0 statement (empty = clean)."""
+    found = statement_leaks2(text, zone)
+    found += [f"code identifier: {m.group(0)!r}" for m in _T0_IDENT_RE.finditer(text)]
+    found += [f"copy count: {m.group(0)!r}" for m in _T0_COUNT_RE.finditer(text)]
+    found += [f"location: {m.group(0)!r}" for m in _T0_LOCATION_RE.finditer(text)]
+    return found
+
+
+def check_statements_t0(root: Path | None = None) -> dict[str, list[str]]:
+    """{'<zone>/T0': problems} for every T0 statement that leaks; empty = all clean."""
+    out: dict[str, list[str]] = {}
+    for zone in list_t0_zones(root):
+        probs = t0_statement_leaks(load_t0(zone, root).statement(), zone)
+        if probs:
+            out[f"{zone}/{T0_ID}"] = probs
+    return out
+
+
+def load_probe_exclusions(root: Path | None = None) -> list[dict[str, Any]]:
+    """``tasks3/probe-exclusions.json`` -> its exclusion list (validated)."""
+    p = (root or TASKS3) / PROBE_EXCLUSIONS_FILE
+    try:
+        ex = json.loads(p.read_text())["exclusions"]
+    except (OSError, ValueError, KeyError) as e:
+        raise T0Error(f"{p}: {e}") from e
+    for e in ex:
+        if not e.get("id") or not e.get("reason") or not isinstance(e.get("cases"), list):
+            raise T0Error(f"{p}: every exclusion needs id, reason and a cases list: {e}")
+        bad = [c for c in e["cases"] if not re.match(r"^(db|template):\S", c)]
+        if bad:
+            raise T0Error(f"{p}: {e['id']}: case ids must be db:<key> or template:<key>: {bad}")
+    return ex
+
+
+# ------------------------------------------------------------------- T0 sanity
+# For each tree (untouched R, untouched F, R + one seeded patch): the T0 hidden tests of
+# every zone in one seeded vitest run (/out/tests.json), then the study-2 probe in
+# another (/out/probe/{db,template}.json, /out/probe/report.json). Verdicts (spec
+# section 3): every inconsistency test passes on untouched R and F; an "inconsistency"
+# seed fails its target test and the probe minus exclusions flags it; an "excluded" seed
+# is invisible to the probe minus exclusions and fails no T0 test.
+
+T0_SANITY_TIMEOUT_S = 3600
+
+
+def t0_script(hidden: list[str], *, patch: bool) -> str:
+    """Bash for one container (cwd-independent). ``hidden``: repo-relative T0 test paths,
+    staged under /out/hidden_src; ``patch``: apply /seed/seed.patch first."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
+    from aa.evaluate import HIDDEN_SRC
+    from aa.probe2 import PROBE_DIR, PROBE_FILES
+    q = shlex.quote
+    lines = ["set -u", "cd /work/actual"]
+    if patch:
+        lines.append("git apply --whitespace=nowarn /seed/seed.patch > /out/apply.log 2>&1 "
+                     "|| { echo 1 > /out/apply_error; echo done > /out/done; exit 0; }")
+    lines.append("git diff --stat > /out/stat.txt")
+    if hidden:
+        lines.append(f"for t in {' '.join(q(t) for t in hidden)}; do mkdir -p \"$(dirname \"$t\")\" "
+                     f"&& cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 3; done")
+    lines += [f"cd {config.LOOT}",
+              f"cp /checker/{SEED_SRC.name} {SEED_DST} && cp /checker/{SEED_CONFIG_SRC.name} "
+              f"{SEED_CONFIG_DST} || exit 3"]
+    if hidden:
+        rel = [t[len(config.LOOT) + 1:] for t in hidden]
+        cmd = " ".join(q(a) for a in vitest_clean_cmd("/out/tests.json", rel))
+        lines.append(f"ENV=node timeout 1200 {cmd} > /out/tests.log 2>&1; echo $? > /out/tests_rc")
+        lines.append(f"rm -f {' '.join(q(r) for r in rel)}")
+    lines.append("mkdir -p /out/probe")
+    for src, dst in PROBE_FILES.items():
+        lines.append(f"cp /probe/{q(src)} {q(dst)}")
+    cmd = " ".join(q(a) for a in vitest_clean_cmd("/out/probe/report.json", list(PROBE_FILES.values())))
+    lines.append(f"ENV=node AA_PROBE_OUT=/out/probe timeout 1800 {cmd} > /out/probe/vitest.log "
+                 f"2>&1; echo $? > /out/probe/rc")
+    lines.append("echo done > /out/done")
+    assert PROBE_DIR.name == "probe"
+    return "\n".join(lines) + "\n"
+
+
+def t0_test_results(report: dict | None, tests: dict[str, str]) -> dict[str, str]:
+    """{fullName: passed|failed|skipped|missing} for one zone's T0 tests."""
+    from aa.suite import parse_vitest_json
+    if report is None:
+        return {n: "missing" for n in tests}
+    r = parse_vitest_json(report, f"/work/actual/{config.LOOT}")
+    status: dict[str, str] = {}
+    for kind, ids in (("passed", r.passed), ("failed", r.failed), ("skipped", r.skipped)):
+        for tid in ids:
+            status[tid.split("::", 1)[1]] = kind
+    return {n: status.get(n, "missing") for n in tests}
+
+
+def t0_seed_verdict(seed: dict[str, str], tests: dict[str, str], results: dict[str, str],
+                    raw: list[str], kept: list[str]) -> dict[str, Any]:
+    """Verdict for one seeded patch: ``results`` of the zone's T0 tests on R + seed,
+    ``raw`` / ``kept`` the probe differences from untouched R before / after exclusions."""
+    target = [n for n, i in tests.items() if i == seed["target"]]
+    others = [n for n in tests if n not in target]
+    v: dict[str, Any] = {"kind": seed["kind"], "target": seed["target"], "tests": results,
+                         "probe_raw": raw, "probe_minus_exclusions": kept}
+    if seed["kind"] == "inconsistency":
+        v["target_fails"] = bool(target) and all(results.get(n) == "failed" for n in target)
+        v["other_tests_pass"] = all(results.get(n) == "passed" for n in others)
+        v["probe_flags"] = bool(kept)
+        v["ok"] = v["target_fails"] and v["probe_flags"]
+    else:
+        v["tests_pass"] = all(results.get(n) == "passed" for n in tests)
+        v["probe_flags"] = bool(kept)
+        v["ok"] = v["tests_pass"] and not kept
+    return v
+
+
+def _image_id(cond: str) -> str | None:
+    import subprocess
+    r = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", f"aa-actual:{cond}"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() or None
+
+
+def t0_sanity(zones: list[str] | None = None, *, root: Path | None = None,
+              work: Path | None = None, workers: int = 3, runner: Any = None,
+              write: bool = True) -> dict[str, Any]:
+    """Run the T0 sanity checks in Docker for ``zones`` (default: all) and write each
+    zone's ``tasks3/<zone>/T0/sanity.json``; returns {zone: verdicts}."""
+    import datetime
+    import subprocess
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aa.evaluate import stage_hidden_tests
+    from aa.probe2 import PROBE_DIR, diff_probe, probe_doc
+    run = runner or (lambda argv, t: subprocess.run(argv, capture_output=True, text=True,
+                                                     timeout=t).returncode)
+    zones = zones or list_t0_zones(root)
+    tasks = {z: load_t0(z, root) for z in zones}
+    exclusions = load_probe_exclusions(root)
+    # absolute: docker treats a relative -v source as a named volume
+    work = Path(work or tempfile.mkdtemp(prefix="aa-t0-sanity-")).resolve()
+    loot_root = f"/work/actual/{config.LOOT}"
+    hidden_all = [(t.dir, h) for t in tasks.values() for h in t.hidden]
+
+    jobs: list[tuple[str, str, Path | None]] = [("untouched-R", "R", None),
+                                                ("untouched-F", "F", None)]
+    for t in tasks.values():
+        jobs += [(f"{t.zone}-{name}", "R", t.seed_patch(name)) for name in t.seeds]
+
+    def one(job: tuple[str, str, Path | None]) -> tuple[str, dict]:
+        label, cond, patch = job
+        out = work / label
+        out.mkdir(parents=True, exist_ok=True)
+        staged: list[str] = []
+        for d, h in hidden_all:
+            staged += stage_hidden_tests(d, [h], cond, out)
+        extra = ["-v", f"{PROBE_DIR}:/probe:ro"]
+        if patch is not None:
+            (out / "seed").mkdir(exist_ok=True)
+            (out / "seed" / "seed.patch").write_text(patch.read_text())
+            extra += ["-v", f"{out / 'seed'}:/seed:ro"]
+        rc = run(_docker(cond, f"aa-t0-sanity-{label}", out,
+                         t0_script(staged, patch=patch is not None), extra), T0_SANITY_TIMEOUT_S)
+        res = {"docker_rc": rc, "finished": (out / "done").exists(),
+               "apply_error": (out / "apply_error").exists(),
+               "tests_report": _load_report(out / "tests.json"),
+               "probe": probe_doc(out / "probe", _load_report(out / "probe" / "report.json"),
+                                  loot_root)}
+        return label, res
+
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        runs = dict(ex.map(one, jobs))
+    ref = runs["untouched-R"]["probe"]
+    images = {c: _image_id(c) for c in ("R", "F")}
+    out_all: dict[str, Any] = {}
+    for z, t in tasks.items():
+        untouched = {}
+        for cond in ("R", "F"):
+            r = t0_test_results(runs[f"untouched-{cond}"]["tests_report"], t.tests)
+            untouched[cond] = {"tests": r, "all_pass": all(s == "passed" for s in r.values())}
+        f_raw = diff_probe(ref, runs["untouched-F"]["probe"])
+        seeds = {}
+        for name, s in t.seeds.items():
+            rr = runs[f"{z}-{name}"]
+            if rr["apply_error"] or not rr["finished"]:
+                seeds[name] = {**s, "ok": False, "docker_rc": rr["docker_rc"],
+                               "why": "patch does not apply" if rr["apply_error"]
+                               else "container did not finish"}
+                continue
+            seeds[name] = t0_seed_verdict(
+                s, t.tests, t0_test_results(rr["tests_report"], t.tests),
+                diff_probe(ref, rr["probe"]), diff_probe(ref, rr["probe"], exclusions))
+        probe_ok = runs["untouched-R"]["finished"] and not ref["failed"] and ref.get("db") is not None and ref.get("template") is not None
+        res = {
+            "zone": z, "date": datetime.date.today().isoformat(),
+            "images": images,
+            "probe_cases": {"db": len(ref.get("db") or {}), "template": len(ref.get("template") or {})},
+            "probe_reference_ok": probe_ok,
+            "untouched": untouched,
+            "containers_finished": {k: v["finished"] for k, v in runs.items()
+                                    if k.startswith(("untouched-", f"{z}-"))},
+            "probe_F_vs_R": {"raw": f_raw, "minus_exclusions": diff_probe(
+                ref, runs["untouched-F"]["probe"], exclusions)},
+            "seeds": seeds,
+        }
+        res["all_ok"] = (probe_ok and all(res["containers_finished"].values()) and all(u["all_pass"] for u in untouched.values())
+                         and not res["probe_F_vs_R"]["raw"]
+                         and all(s["ok"] for s in seeds.values()))
+        if write:
+            (t.dir / T0_SANITY_FILE).write_text(json.dumps(res, indent=2) + "\n")
+        out_all[z] = res
+    return out_all

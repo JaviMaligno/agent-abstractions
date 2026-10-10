@@ -510,8 +510,9 @@ def _cmd_chain_packets(args: argparse.Namespace) -> int:
 def _cmd_chain_check_statements(args: argparse.Namespace) -> int:
     """Study-2 statement leak check: study-1 rules + exhaustive-search hints +
     consumer enumerations (spec amendment 2026-10-08)."""
-    from aa.chains import check_statements2
+    from aa.chains import check_statements2, check_statements_t0
     probs = check_statements2(args.tasks)
+    probs.update({f"tasks3/{k}": v for k, v in check_statements_t0(args.tasks3).items()})
     for sid, ps in probs.items():
         for p in ps:
             print(f"{sid}\t{p}")
@@ -541,6 +542,22 @@ def _cmd_chain_sanity(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+def _cmd_chain_t0_sanity(args: argparse.Namespace) -> int:
+    """Study 3 T0 sanity in Docker: inconsistency tests pass on untouched R and F; each
+    seeded consolidation fails its test and is flagged by the probe minus exclusions;
+    each excluded difference is invisible after the exclusions."""
+    from aa.chains import t0_sanity
+    res = t0_sanity(args.zones or None, root=args.tasks3, work=args.work, workers=args.workers)
+    bad = 0
+    for z, r in res.items():
+        seeds = " ".join(f"{n}={'ok' if s['ok'] else 'FAIL'}" for n, s in r["seeds"].items())
+        print(f"{z}\tuntouched_R={r['untouched']['R']['all_pass']}\t"
+              f"untouched_F={r['untouched']['F']['all_pass']}\t"
+              f"F_vs_R={len(r['probe_F_vs_R']['raw'])}\t{seeds}\tall_ok={r['all_ok']}")
+        bad += not r["all_ok"]
+    return 1 if bad else 0
+
+
 def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersAction:
     """The `aa chain` group (created by the chain runner's CLI when present)."""
     parent = sub.choices.get("chain")
@@ -552,6 +569,7 @@ def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersA
 
 def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     from aa.chain_eval import RUNS2, TASKS2
+    from aa.chains import TASKS3
     chs = _chain_subcommands(sub)
     ce = chs.add_parser("evaluate", help="evaluate chain steps (result.json) and chains "
                         "(chain_result.json)")
@@ -580,7 +598,15 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     cst = chs.add_parser("check-statements", help="leak-check every chain step's statement.md "
                          "(paths, APIs, exhaustive-search hints, consumer enumerations)")
     cst.add_argument("--tasks", type=Path, default=TASKS2)
+    cst.add_argument("--tasks3", type=Path, default=TASKS3)
     cst.set_defaults(func=_cmd_chain_check_statements)
+    ct0 = chs.add_parser("t0-sanity", help="study 3: T0 inconsistency tests and probe "
+                         "exclusions on untouched R/F and on the seeded patches (Docker)")
+    ct0.add_argument("zones", nargs="*")
+    ct0.add_argument("--tasks3", type=Path, default=TASKS3)
+    ct0.add_argument("--work", type=Path, default=config.WORK / "sanity3")
+    ct0.add_argument("--workers", type=int, default=3)
+    ct0.set_defaults(func=_cmd_chain_t0_sanity)
 
 
 # --- evaluator (Task 9) ----------------------------------------------------------
