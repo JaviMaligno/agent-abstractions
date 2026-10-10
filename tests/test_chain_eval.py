@@ -1001,13 +1001,15 @@ def test_export_review_packets_verifies_pre_images(env):
     runs = env / "runs2"
     steps = {"T1": ("", patch("one", "two"), ok_tc),
              "T2": (patch("one", "two"), patch("two", "three"), ok_tc),
-             "T3": (patch("one", "three"), patch("three", "four"), {"start": False, "post": True}),
+             # tree ids never match by repo scope: ignored; T3's measured change is not the
+             # agent's diff -> rejected
+             "T3": (patch("one", "three"), patch("three", "four"), {"start": False, "post": False}),
              "T4": (patch("one", "four"), patch("WRONG", "five"), ok_tc)}  # wrong context
     for sid, (pre, diff, tc) in steps.items():
         d = make_step(runs, step=sid, diff=diff)
         (d / "eval").mkdir()
         (d / "eval/pre_image.patch").write_text(pre)
-        (d / "eval/step.patch").write_text(diff)
+        (d / "eval/step.patch").write_text(patch("three", "FOUR") if sid == "T3" else diff)
         (d / "result.json").write_text(json.dumps(
             {"status": "ok", "diff_applies_to_pre_image": True, "tree_check": tc}))
     cdir = runs / "claude/R/Z1/0"
@@ -1023,7 +1025,7 @@ def test_export_review_packets_verifies_pre_images(env):
                                 variants_root=variants, salt="s")
     assert len(rep["ok"]) == 3 and len(rep["bad"]) == 2
     bad = {b["step"]: b["reason"] for b in rep["bad"]}
-    assert bad["T3"].startswith("tree_check") and bad["T4"].startswith("diff")
+    assert bad["T3"].startswith("step patch differs") and bad["T4"].startswith("diff")
     mapping = json.loads(mapping_p.read_text())
     assert sorted((m["kind"], m.get("step")) for m in mapping.values()) == [
         ("chain", None), ("step", "T1"), ("step", "T2")]

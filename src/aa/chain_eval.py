@@ -1050,6 +1050,13 @@ def materialise_pre_image(variant_repo: Path, pre_image: Path | None, dest: Path
     return dest
 
 
+def _same_patch(a: str, b: str) -> bool:
+    """Two diffs equal up to ``index``/``similarity`` header lines."""
+    def norm(t: str) -> list[str]:
+        return [ln for ln in t.splitlines() if not ln.startswith(("index ", "similarity"))]
+    return norm(a) == norm(b)
+
+
 def _neutral(salt: str, *parts: Any) -> str:
     return hashlib.sha256("\x00".join([salt, *map(str, parts)]).encode()).hexdigest()[:10]
 
@@ -1066,8 +1073,9 @@ def export_review_packets(runs_root: Path, out_dir: Path, mapping_path: Path, *,
     (a neutral base-tree name; the judge's tree is that base with the pre-image
     applied, :func:`materialise_pre_image`).
 
-    Pre-images are verified twice before export: the evaluator rebuilt the step's
-    start tree with the runner's tree id (``tree_check.start``), and here the diff is
+    Pre-images are verified twice before export: the change the evaluator measured on
+    its rebuilt start tree equals the agent's own ``diff.patch`` (:func:`_same_patch`;
+    the runner/evaluator tree ids differ by repo scope, see below), and the diff is
     checked against the variant + pre-image with ``git apply --check``. Failures are
     listed under ``bad`` in ``apply-check.json`` and not exported. The mapping (packet
     id -> agent/cond/zone/chain/step) goes to ``mapping_path``, outside ``out_dir``."""
@@ -1113,9 +1121,12 @@ def export_review_packets(runs_root: Path, out_dir: Path, mapping_path: Path, *,
                 if r.get("status") not in EVALUATED or not r.get("diff_applies_to_pre_image") \
                         or not step_patch.strip():
                     continue
-                tc = r.get("tree_check") or {}
-                problem = None if tc.get("start") is True and tc.get("post") is not False \
-                    else f"tree_check: {tc}"
+                # The runner hashes a fresh `git init` of the tree, the evaluator the
+                # image's repo (whose excludes hide ~30 docs/e2e files), so their tree
+                # ids never match (2026-10-10). Content check instead: the change the
+                # evaluator measured must be the agent's own diff.
+                problem = None if _same_patch(step_patch, _read_text(sd / "diff.patch")) \
+                    else "step patch differs from the agent's diff"
                 where = {"kind": "step", "agent": agent, "cond": cond, "zone": zone,
                          "chain": cidx, "step": s.id, "run_dir": str(sd)}
                 emit(_neutral(salt, "step", agent, cond, zone, cidx, s.id), cond,

@@ -39,3 +39,17 @@ random effect (or Mann-Whitney + per-task sign test if the model fails). Seconda
 the other four scores, `duplicated_blocks`, `would_merge`. Lint factor (AL, APL)
 reported descriptively. Multiple comparisons stated; no single p near 0.05 is read as
 an effect.
+
+## Study 2 addendum (2026-10-10, before any study-2 score is seen)
+Same rubric, judge model and instructions, applied to `work/review2/packets/` (960 packets:
+768 step diffs + 192 cumulative chain diffs, R and F, three agents; exported by
+`aa chain packets`, every diff verified with `git apply --check` on its base tree plus
+pre-image, and the evaluator's measured change verified identical to the agent's diff).
+Base trees are two fresh single-commit repos with neutral names (`work/review2/trees/`);
+for a step packet the judge applies `pre-image.patch` in a temporary worktree.
+Blindness is partial: F's helpers are recognisable. Judges are not told conditions,
+agents, hypotheses or that conditions exist. Batches of 12, seeded shuffle; a second judge
+scores a seeded 15 % (144 packets); kappa reported before any comparison.
+Analysis (H4): maintainability F vs R per agent, step packets and chain packets separately;
+Mann-Whitney + per-zone sign test, ordinal mixed model with chain random effect if it fits.
+Secondary as in study 1. Nothing near p = 0.05 read as an effect on its own.
