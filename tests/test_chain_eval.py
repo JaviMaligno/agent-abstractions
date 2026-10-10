@@ -528,6 +528,27 @@ def test_parse_jscpd_keeps_only_zone_clones():
     assert parse_jscpd(None, files) is None
 
 
+def test_parse_jscpd_resolves_bare_basenames():
+    # jscpd 5.4 as run in the images reports only the basename of each file
+    files = [ZONE_SRC, f"{LOOT}/src/shared/schedules.ts", f"{LOOT}/src/a/index.ts",
+             f"{LOOT}/src/b/index.ts"]
+    rep = {"duplicates": [
+        {"lines": 10, "firstFile": {"name": "actions.ts", "start": 136, "end": 145},
+         "secondFile": {"name": "actions.ts", "start": 156, "end": 165}},
+        {"lines": 4, "firstFile": {"name": "actions.ts", "start": 1, "end": 4},
+         "secondFile": {"name": "schedules.ts", "start": 1, "end": 4}},
+        # ambiguous basename: dropped and counted, never guessed
+        {"lines": 7, "firstFile": {"name": "index.ts", "start": 1, "end": 7},
+         "secondFile": {"name": "actions.ts", "start": 30, "end": 36}},
+        # not a scanned file
+        {"lines": 9, "firstFile": {"name": "other.ts", "start": 1, "end": 9},
+         "secondFile": {"name": "actions.ts", "start": 40, "end": 48}},
+    ]}
+    d = parse_jscpd(rep, files)
+    assert d["clones"] == 2 and d["duplicated_lines"] == 14 and d["unresolved"] == 2
+    assert {c["a"] for c in d["clone_list"]} == {ZONE_SRC}
+
+
 def test_duplication_in_result_and_missing_jscpd(env):
     runs = env / "runs2"
     r = ev(make_step(runs), env, rep=report({1: all_pass(1)}),

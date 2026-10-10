@@ -544,10 +544,12 @@ def parse_jscpd(report: dict | None, files: list[str]) -> dict[str, Any] | None:
     allowed = set(files)
     clones = []
     covered: set[tuple[str, int]] = set()
+    unresolved = 0
     for d in report.get("duplicates") or []:
         a, b = d.get("firstFile") or {}, d.get("secondFile") or {}
-        na, nb = _norm_jscpd(a.get("name", "")), _norm_jscpd(b.get("name", ""))
-        if na not in allowed or nb not in allowed:
+        na, nb = (_resolve_jscpd(_norm_jscpd(x.get("name", "")), allowed) for x in (a, b))
+        if na is None or nb is None:
+            unresolved += 1
             continue
         lines = int(d.get("lines") or 0)
         clones.append({"a": na, "a_start": a.get("start"), "a_end": a.get("end"),
@@ -559,7 +561,19 @@ def parse_jscpd(report: dict | None, files: list[str]) -> dict[str, Any] | None:
                 covered.update((name, ln) for ln in range(s, e + 1))
     return {"clones": len(clones), "duplicated_lines": sum(c["lines"] for c in clones),
             "duplicated_lines_unique": len(covered), "files": len(files),
-            "clone_list": clones[:200]}
+            "unresolved": unresolved, "clone_list": clones[:200]}
+
+
+def _resolve_jscpd(name: str, allowed: set[str]) -> str | None:
+    """jscpd 5.4 reports a bare basename (``actions.ts``) for files given on the
+    command line: map it to the one allowed path with that basename; ambiguous or
+    unknown names -> None (dropped, counted as ``unresolved``)."""
+    if name in allowed:
+        return name
+    if "/" in name:
+        return None
+    hits = [f for f in allowed if f.rsplit("/", 1)[-1] == name]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _norm_jscpd(name: str) -> str:
@@ -1124,3 +1138,26 @@ def export_review_packets(runs_root: Path, out_dir: Path, mapping_path: Path, *,
     mapping_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(mapping_path, mapping)
     return report
+
+
+def rescan_duplication(root: Path | None = None, *, tasks_root: Path | None = None) -> int:
+    """Re-read the jscpd reports already on disk into every step's ``result.json``
+    (``duplication_pre`` / ``duplication_post``) and rewrite ``chain_result.json``.
+    No container runs: for parser fixes only (2026-10-10, bare-basename names)."""
+    n = 0
+    for chain_dir in chain_dirs(root or RUNS2):
+        chain = load_chain(chain_dir.parts[-2], tasks_root)
+        for d in _steps_of(chain_dir):
+            rp, ed = d / "result.json", d / EVAL_DIR
+            if not rp.exists() or not ed.is_dir():
+                continue
+            r = json.loads(rp.read_text())
+            files = chain.files_for(r["cond"])
+            if r.get("duplication_pre") is not None:
+                r["duplication_pre"] = read_jscpd(ed, "jscpd_pre", files)
+            if r.get("duplication_post") is not None:
+                r["duplication_post"] = read_jscpd(ed, "jscpd_post", files)
+            _write_json(rp, r)
+            n += 1
+        summarise_chain(chain_dir, chain)
+    return n
