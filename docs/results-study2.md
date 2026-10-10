@@ -29,7 +29,8 @@ already on disk (`rescan_duplication`); no agent or evaluation re-run.
 | **H2** tokens / step (median) | 324k vs 299k, p=0.57 | 578k vs 569k, p=0.53 | 1.18M vs 1.04M, p=0.028 |
 | **H3** dup. lines T0 → T4 (mean) | R 138→163, F 88→93 | R 138→156, F 88→94 | R 138→154, F 88→93 |
 | **H3** F × step, duplication | −6.3 (1.3), p<0.001 | −4.1 (1.1), p<0.001 | −4.0 (1.3), p=0.001 |
-| H4 design review | pending | pending | pending |
+| **H4** maintainability, step diffs R vs F | 3.69 vs 4.07, p<0.001 | 3.26 vs 3.61, p<0.001 | 4.24 vs 4.38, p=0.07 |
+| **H4** maintainability, chain diffs R vs F | 2.94 vs 3.56, p<0.001 | 2.59 vs 2.97, p=0.10 | 3.72 vs 4.09, p=0.007 |
 
 - **H1: direction supported in all three agents, no single agent conclusive.** Each
   agent's F coefficient is 1.7–2.1 sd below 0. Pooled over agents (exploratory, not
@@ -155,4 +156,51 @@ filter). R's single failure is the same invented column. n=8: read as chance.
    on their own: chains ending with less duplication than they started with are Sonnet
    4/32, Codex 4/32, Haiku 8/32, all small (10–29 lines).
 
-Pending: H4 (design review of step and chain diffs, rubric of study 1).
+## 7. H4 — blind design review
+
+Rubric and analysis pre-registered (`docs/design-review-rubric.md`, study 2 addendum,
+`3700fef`, committed before any score). 960 packets (768 step diffs + 192 cumulative chain
+diffs), Claude Opus 5.5 judges, batches of 12; second judge on a seeded 15 % (144).
+Script `scripts/study2_design_review.py` → `out/study2/design_review.txt`.
+
+Before export the packet check had to be fixed: runner and evaluator tree ids never
+match by construction (the image repo excludes ~30 docs/e2e files that a fresh `git init`
+includes); the check is now that the change the evaluator measured equals the agent's own
+diff, true for all 768 steps (so the evaluation itself is unaffected). 30 of 1104 judge
+files used an abbreviated JSON shape with the same content; normalised on load.
+
+**Reliability** (quadratic-weighted kappa): maintainability 0.77, duplication 0.87, reuse
+0.82, placement 0.73, scope 0.63; `would_merge` exact agreement 90 %.
+
+**Maintainability (1–5), R vs F, Mann-Whitney; zones with F higher out of 4:**
+
+| | step diffs | chain diffs |
+|---|---|---|
+| Sonnet | 3.69 vs 4.07, p=0.0001, 4/4 | 2.94 vs 3.56, p=0.0006, 4/4 |
+| Codex | 3.26 vs 3.61, p=0.001, 3/4 | 2.59 vs 2.97, p=0.10, 3/4 |
+| Haiku | 4.24 vs 4.38, p=0.07, 2/4 | 3.72 vs 4.09, p=0.007, 4/4 |
+
+Duplication and reuse move the same way (Sonnet and Codex p<0.001 on step diffs);
+duplicated blocks per step diff: Sonnet 0.75 vs 0.35, Codex 1.16 vs 0.50, Haiku 0.27 vs
+0.25. `would_merge = yes` on step diffs: Sonnet 53 → 71 %, Codex 35 → 48 %, Haiku
+82 → 85 %; on chain diffs Sonnet 3 → 28 %, Codex 0 → 16 %, Haiku 44 → 59 %. Placement
+does not differ except Sonnet chains. Scope is slightly *lower* in F for Haiku (4.84 vs
+4.66): judges cite the same unrelated import reorder in `schedules/app.ts` in most of those
+packets, a variant/tooling artifact rather than a design choice.
+
+**What the judges penalise in R** (sampled justifications of R step diffs with
+duplication ≤ 3, 142 packets): agents adding one more copy, not merely touching existing
+ones: "linkFintegraAccount is a ~70-line copy of linkAkahuAccount", "the hidden-category
+query is pasted into setZero, making four identical copies", "getExpectedAmount is a
+line-for-line copy of getScheduledAmount". Agents in R extend the repeated pattern they
+find instead of introducing a helper.
+
+**Caveats.** Blindness is partial (F's helpers are recognisable, and the R tree is visibly
+duplicated); a judge may partly score the starting code rather than the change. The
+per-zone sign tests never reach significance with 4 zones (best p = 0.125).
+
+**Reading.** H4 is supported for Sonnet and Codex on step diffs and for Sonnet and Haiku
+on chain diffs; Codex chains are in the same direction (p=0.10). The gap widens over the
+chain for Sonnet (step 3.69 vs 4.07 → chain 2.94 vs 3.56): repeated code invites more
+copies, and the accumulated change is judged worse than any single step. This is the
+clearest effect in the study, larger than the effect on missed copies.
