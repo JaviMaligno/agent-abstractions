@@ -65,3 +65,17 @@ def test_study3_images_have_jscpd_like_r():
     # RL's lint needs jscpd, and the arms must differ only by their patch.
     from aa.runner import image_target
     assert [image_target(c) for c in config.CONDITIONS3] == ["study2"] * 4
+
+
+def test_rl_ratchet_is_in_the_lint_the_prompt_names():
+    # The prompt (same in every arm) says `yarn lint` in packages/loot-core must pass; in
+    # R that is `tsgo -b` (lint-script.patch). RL must put the ratchet in that command,
+    # not only in the root lint the agent is never told to run.
+    prompt = (config.ROOT / "src" / "aa" / "prompt.md").read_text()
+    assert "`yarn lint` in packages/loot-core must pass" in " ".join(prompt.split())
+    rl = (config.PATCHES / "study3" / "rl.patch").read_text()
+    loot = rl.split("+++ b/packages/loot-core/package.json\n", 1)[1].split("\ndiff --git ", 1)[0]
+    added = [ln for ln in loot.splitlines() if ln.startswith('+    "lint":')]
+    assert len(added) == 1 and "tsgo -b" in added[0] and "dup-check.mjs" in added[0]
+    for p in config.CONDITION_PATCHES["R"]:  # R's own loot-core lint has no ratchet
+        assert "dup-check" not in (config.PATCHES / p).read_text()

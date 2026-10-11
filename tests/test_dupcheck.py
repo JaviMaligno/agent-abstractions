@@ -2,24 +2,32 @@
 Review Focus 1/2), run from ``substrate/patches/study3/rl.patch`` on fixture repos.
 
 Static checks (patch wiring, pinned threshold) run everywhere; the script itself runs
-with node and the pinned jscpd inside ``aa-actual:R`` and skips without Docker. Each
-fixture repo is built the way the chain runner builds a step (``git init`` + one
-commit named ``start``); the agent's work is the working tree on top of it."""
+with node and the pinned jscpd inside ``aa-actual:RL`` (the arm's own image) and skips
+without Docker. Each fixture repo is built the way the chain runner builds a step
+(``git init`` + one commit named ``start``); the agent's work is the working tree on
+top of it. The smoke tests at the end run the real ``yarn lint`` entry points on the
+Actual tree inside ``aa-actual:RL``."""
 import json
 import re
 import shutil
 import subprocess
+import tempfile
 import textwrap
+from pathlib import Path
 
 import pytest
 
-from aa import config, ratchet
+from aa import config, ratchet, runner
 
 RL_PATCH = config.PATCHES / "study3" / "rl.patch"
 SCRIPT = "packages/loot-core/bin/dup-check.mjs"
 CONFIG = "packages/loot-core/bin/dup-check.config.json"
 SRC = "packages/loot-core/src/server"
 CHECK = f"node {SCRIPT}"
+RL_IMAGE = "aa-actual:RL"
+HEADER = "dup-check: duplicated code on lines added or changed in this task:"
+PASS_CONDITION = ("The check passes when no duplicated block includes a line added or "
+                  "changed in this task.")
 
 
 def _added_file(patch: str, path: str) -> str:
@@ -36,16 +44,44 @@ def test_rl_patch_pins_the_calibrated_threshold():
     assert cfg == {"minTokens": config.RATCHET_MIN_TOKENS, "scope": ratchet.SCOPE}
 
 
-def test_rl_patch_wires_the_check_into_root_lint_and_lint_fix_only():
+# Every lint entry point runs the check, and runs it even when the command before it
+# failed (an agent fixing a type or format error still sees its clones); the script
+# fails when either part failed. Shell: yarn 4's portable shell (`;`, `$?`, `[`).
+def _then_check(before: str, check: str) -> str:
+    return f"{before}; a=$?; {check}; b=$?; [ $a -eq 0 ] && [ $b -eq 0 ]"
+
+
+LOOT_CHECK = "node bin/dup-check.mjs"  # loot-core scripts run with cwd packages/loot-core
+WIRING = {
+    "package.json": [
+        ("lint", "oxfmt --check . && oxlint --type-aware --quiet", CHECK),
+        ("lint:fix", "oxfmt . && oxlint --fix --type-aware --quiet", CHECK),
+    ],
+    # the prompt's `yarn lint` in packages/loot-core (lint-script.patch: `tsgo -b`)
+    "packages/loot-core/package.json": [("lint", "tsgo -b", LOOT_CHECK)],
+}
+
+
+def _patch_block(patch: str, path: str) -> list[str]:
+    return patch.split(f"+++ b/{path}\n", 1)[1].split("\ndiff --git ", 1)[0].splitlines()
+
+
+def test_rl_patch_wires_the_check_into_every_lint_script():
     patch = RL_PATCH.read_text()
     touched = re.findall(r"^\+\+\+ b/(\S+)$", patch, re.M)
-    assert sorted(touched) == sorted(["package.json", SCRIPT, CONFIG])
-    added = [ln[1:].strip() for ln in patch.split("+++ b/package.json\n", 1)[1]
-             .split("\ndiff --git ", 1)[0].splitlines() if ln.startswith("+")]
-    assert added == [
-        f'"lint": "oxfmt --check . && oxlint --type-aware --quiet && {CHECK}",',
-        f'"lint:fix": "oxfmt . && oxlint --fix --type-aware --quiet && {CHECK}",',
-    ]
+    assert sorted(touched) == sorted([*WIRING, SCRIPT, CONFIG])
+    for path, scripts in WIRING.items():
+        block = _patch_block(patch, path)
+        added = [ln[1:].strip() for ln in block if ln.startswith("+")]
+        removed = [ln[1:].strip() for ln in block if ln.startswith("-")]
+        assert added == [f'"{k}": "{_then_check(b, c)}",' for k, b, c in scripts], path
+        assert removed == [f'"{k}": "{b}",' for k, b, _ in scripts], path
+
+
+def test_lint_script_patch_still_gives_loot_core_lint_as_tsgo():
+    # RL rewrites the loot-core `lint` line that lint-script.patch adds (R's lint).
+    lp = (config.PATCHES / "lint-script.patch").read_text()
+    assert '+    "lint": "tsgo -b",' in lp
 
 
 # --------------------------------------------------------------------------- runs
@@ -89,12 +125,12 @@ HELPER_CALL = ("import { summarise } from './report';\n\n"
 PASTED = "import { x } from './x';\n\n" + BLOCK.replace("summarise", "summariseForConsumer")
 
 
-def _docker_or_skip():
+def _docker_or_skip(image: str = RL_IMAGE):
     if shutil.which("docker") is None:
         pytest.skip("docker missing")
-    if subprocess.run(["docker", "image", "inspect", ratchet.JSCPD_IMAGE],
+    if subprocess.run(["docker", "image", "inspect", image],
                       capture_output=True).returncode != 0:
-        pytest.skip(f"{ratchet.JSCPD_IMAGE} missing")
+        pytest.skip(f"{image} missing")
 
 
 def _git(tree, *args):
@@ -123,7 +159,7 @@ def run_check(tree, *args):
     env = ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory",
            "-e", "GIT_CONFIG_VALUE_0=*"]  # bind mount owned by the host user
     argv = ["docker", "run", "--rm", "--network", "none", "-v", f"{tree}:/work/t",
-            "-w", "/work/t", *env, "--entrypoint", "node", ratchet.JSCPD_IMAGE, SCRIPT, *args]
+            "-w", "/work/t", *env, "--entrypoint", "node", RL_IMAGE, SCRIPT, *args]
     return subprocess.run(argv, capture_output=True, text=True, timeout=300)
 
 
@@ -138,10 +174,9 @@ def test_pasted_copy_fails_and_lists_the_clone(repo):
     assert "misc.ts" not in out  # the pre-existing clone is not the agent's
     # Reported as a lint reports: the failing check, the clones, the pass condition;
     # no advice on how to fix it.
-    assert r.stdout.splitlines()[0] == (
-        "dup-check: duplicated code introduced since the start of this task:")
-    assert r.stdout.splitlines()[-1] == ("The check passes when no duplicated block "
-                                         "includes a line added or changed in this task.")
+    assert r.stdout.splitlines()[0] == HEADER
+    assert r.stdout.splitlines()[-1] == PASS_CONDITION
+    assert "introduced" not in r.stdout  # the rule also covers edits inside old clones
     assert all(ln.startswith("  ") for ln in r.stdout.splitlines()[1:-1])
 
 
@@ -227,3 +262,127 @@ def test_env_is_not_used_to_pick_the_start_commit():
         pytest.skip("rl.patch missing")
     src = _added_file(RL_PATCH.read_text(), SCRIPT)
     assert "process.env" not in src
+
+
+# --------------------------------------------------------------------------- RL smoke
+# The real entry points in aa-actual:RL on the Actual tree, started as the chain runner
+# starts a step (fresh repository, one commit named `start`). One container, serial
+# (each `yarn lint` takes a while; the Docker VM holds two loot-core containers at most).
+
+SMOKE = r"""
+set -u
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
+cd /work/actual
+cp packages/loot-core/bin/dup-check.mjs /out/image-dup-check.mjs
+node -e 'const r=require("./package.json").scripts, l=require("./packages/loot-core/package.json").scripts; console.log(JSON.stringify({lint: r.lint, "lint:fix": r["lint:fix"], loot_lint: l.lint}))' > /out/scripts.json
+git add -A && git commit -q --allow-empty -m image
+rm -rf .git && git init -q -b main && git add -A && git commit -qm start
+run() { n=$1; d=$2; shift 2; ( cd "$d" && "$@" ) > /out/$n.log 2>&1; echo $? > /out/$n.rc; }
+L=packages/loot-core
+A=$L/src/server/budget/actions.ts
+run untouched_loot $L yarn lint
+# a pasted copy of set3MonthAvg (renamed), as an agent extending the pattern would
+{ echo; sed -n '/^export async function set3MonthAvg/,/^}$/p' $A \
+  | sed 's/set3MonthAvg/set4MonthAvg/; s/maxMonths: 3/maxMonths: 4/'; } >> $A
+grep -q set4MonthAvg $A || exit 3
+cp $A /out/actions-with-copy.ts
+run copy_loot $L yarn lint
+run copy_root . yarn lint
+run copy_root_fix . yarn lint:fix
+# + a formatting error (oxfmt --check fails, so oxlint is skipped by its &&)
+printf 'export const   fmtBad =1\n' > $L/src/server/fmt-bad.ts
+run fmt_root . yarn lint
+rm $L/src/server/fmt-bad.ts
+# + an oxlint error, formatted: a `never` in a template literal
+cat > $L/src/server/lint-bad.ts <<'TS'
+export function lintBad(kind: 'a'): string {
+  switch (kind) {
+    case 'a':
+      return 'a';
+    default:
+      throw new Error(`bad ${kind}`);
+  }
+}
+TS
+run oxlint_root . yarn lint
+rm $L/src/server/lint-bad.ts
+# + a type error (loot-core's lint starts with tsgo -b)
+printf "export const typeBad: number = 'a';\n" > $L/src/server/type-bad.ts
+run type_loot $L yarn lint
+echo done > /out/done
+"""
+
+
+@pytest.fixture(scope="module")
+def rl_smoke():
+    _docker_or_skip(RL_IMAGE)
+    out = Path(tempfile.mkdtemp(prefix="aa-rl-smoke-"))
+    argv = ["docker", "run", "--rm", "--network", "none", "--cpus", runner.CPUS,
+            "--memory", runner.MEMORY, "-v", f"{out}:/out", "--entrypoint", "bash",
+            RL_IMAGE, "-c", SMOKE]
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=3600)
+    assert (out / "done").exists(), p.stdout[-2000:] + p.stderr[-2000:]
+
+    def res(name):
+        return int((out / f"{name}.rc").read_text()), (out / f"{name}.log").read_text()
+
+    yield out, res
+    shutil.rmtree(out, ignore_errors=True)
+
+
+def _lists_the_clone(log: str) -> bool:
+    a = "packages/loot-core/src/server/budget/actions.ts"
+    rows = [ln for ln in log.splitlines() if ln.startswith("  ") and " ~ " in ln]
+    return (HEADER in log and PASS_CONDITION in log
+            and any(ln.count(a + ":") == 2 for ln in rows))
+
+
+@pytest.mark.integration
+def test_rl_image_carries_the_patch(rl_smoke):
+    out, _ = rl_smoke
+    assert (out / "image-dup-check.mjs").read_text() == _added_file(RL_PATCH.read_text(), SCRIPT)
+    (root_lint, root_fix), (loot_lint,) = WIRING["package.json"], WIRING[
+        "packages/loot-core/package.json"]
+    assert json.loads((out / "scripts.json").read_text()) == {
+        "lint": _then_check(*root_lint[1:]), "lint:fix": _then_check(*root_fix[1:]),
+        "loot_lint": _then_check(*loot_lint[1:])}
+
+
+@pytest.mark.integration
+def test_rl_untouched_tree_passes_loot_core_lint(rl_smoke):
+    _, res = rl_smoke
+    rc, log = res("untouched_loot")
+    assert rc == 0, log[-3000:]
+    assert "dup-check: ok" in log
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("name", ["copy_loot", "copy_root", "copy_root_fix"])
+def test_rl_pasted_copy_fails_every_lint_entry_point(rl_smoke, name):
+    _, res = rl_smoke
+    rc, log = res(name)
+    assert rc != 0, log[-3000:]
+    assert _lists_the_clone(log), log[-3000:]
+
+
+@pytest.mark.integration
+def test_rl_copy_alone_fails_only_the_ratchet(rl_smoke):
+    # With only the copy, formatting and oxlint pass: the failure is the ratchet's.
+    _, res = rl_smoke
+    log = res("copy_root")[1]
+    assert "All matched files use the correct format" in log
+    assert re.search(r"Found \d+ warnings? and 0 errors?", log), log[-3000:]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("name,marker", [
+    ("fmt_root", "fmt-bad.ts"),                         # oxfmt --check failed
+    ("oxlint_root", "restrict-template-expressions"),   # oxlint failed
+    ("type_loot", "type-bad.ts"),                       # tsgo -b failed
+])
+def test_rl_check_still_runs_after_another_check_fails(rl_smoke, name, marker):
+    _, res = rl_smoke
+    rc, log = res(name)
+    assert rc != 0
+    assert marker in log, log[-3000:]
+    assert _lists_the_clone(log), log[-3000:]

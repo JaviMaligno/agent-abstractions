@@ -18,8 +18,9 @@ CONDITION_PATCHES = {
     "F": ("lint-script.patch", "study2/f.patch"),
     # Study 3 (docs/specs/2026-10-10-agent-as-designer-design.md): each arm is R plus
     # one lever. RG = the written rule in AGENTS.md (spec §4); RL = the duplication
-    # ratchet in root `yarn lint`/`lint:fix` (spec §5); RC = R itself (its lever is the
-    # T0 step, not an image change).
+    # ratchet in loot-core's `yarn lint` (the one the prompt names) and in the root
+    # `yarn lint`/`lint:fix`, run even when the check before it fails (spec §5); RC = R
+    # itself (its lever is the T0 step, not an image change).
     "RG": ("lint-script.patch", "study2/r.patch", "study3/rg.patch"),
     "RL": ("lint-script.patch", "study2/r.patch", "study3/rl.patch"),
     "RC": ("lint-script.patch", "study2/r.patch"),
