@@ -734,6 +734,13 @@ def _cmd_tables2(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_tables3(args: argparse.Namespace) -> int:
+    from aa.tables3 import build
+    build(args.runs, args.out, f_runs=args.f_runs, labels=args.labels)
+    print(args.out / "tables3.md")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="aa")
     sub = p.add_subparsers(dest="group", required=True)
@@ -929,6 +936,15 @@ def build_parser() -> argparse.ArgumentParser:
     t2.add_argument("--runs", type=Path, default=config.ROOT / "runs2")
     t2.add_argument("--out", type=Path, default=config.ROOT / "out2")
     t2.set_defaults(func=_cmd_tables2)
+
+    t3 = sub.add_parser("tables3", help="study 3: write out/study3/tables3.md and summary3.json")
+    t3.add_argument("--runs", type=Path, default=config.ROOT / "runs3")
+    t3.add_argument("--out", type=Path, default=config.ROOT / "out" / "study3")
+    t3.add_argument("--f-runs", type=Path, default=config.ROOT / "runs2",
+                    help="study-2 runs for the descriptive F column (cond F only)")
+    t3.add_argument("--labels", type=Path, default=None,
+                    help="judge labels JSON (plan Task 7), keyed agent/arm/zone/chain/T<k>")
+    t3.set_defaults(func=_cmd_tables3)
     return p
 
 
