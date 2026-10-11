@@ -41,6 +41,17 @@ for c in cmds:
         subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qam", "agent"], check=True)
     elif op == "RMGIT":
         shutil.rmtree(".git")
+    elif op == "AMEND":         # rewrite the start commit itself (same message)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-q", "-a", "--amend",
+                        "-m", "start"], check=True)
+    elif op == "REINIT":        # a fresh repository whose root is a new "start"
+        shutil.rmtree(".git")
+        subprocess.run(["git", "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "add", "-A"], check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qm", "start"], check=True)
+    elif op == "ORPHAN":        # HEAD on an unrelated history; the old start still exists
+        subprocess.run(["git", "checkout", "-q", "--orphan", "other"], check=True)
+        subprocess.run(["git", "-c", "commit.gpgsign=false", "commit", "-qam", "other"], check=True)
     elif op == "INFRA_ONCE":     # first attempt: crash before doing anything
         marker = rest[0]
         if not os.path.exists(marker):
@@ -195,6 +206,44 @@ def test_agent_commit_is_kept_in_diff(env):
     assert "+// T1" in (cdir / "T1" / "diff.patch").read_text()
     assert tree_of(env["seen"][1]["ctr"])["src/a.ts"] == "export const a = 1;\n// T1\n"
     assert agent_json(cdir / "T2")["carry"]["exact"] is True
+
+
+def _start_record(cdir: Path, step: str) -> dict:
+    r = agent_json(cdir / step)
+    return {k: r.get(k) for k in ("start_commit", "start_commit_after",
+                                  "start_commit_ancestor", "start_commit_rewritten")}
+
+
+def test_start_commit_recorded_before_and_after_the_agent(env):
+    # Agent commits on top of `start` (allowed): the start commit is unchanged.
+    make_chain(env["tasks"], "Z1", ["DO APPEND src/a.ts // T1\nDO COMMIT x",
+                                    "DO APPEND src/b.ts // T2"])
+    assert run(env).status == "ok"
+    cdir = cr.chain_dir("claude", "R", "Z1", 0, env["runs"])
+    for step in ("T1", "T2"):
+        rec = _start_record(cdir, step)
+        assert len(rec["start_commit"]) == 40
+        assert rec == {"start_commit": rec["start_commit"],
+                       "start_commit_after": rec["start_commit"],
+                       "start_commit_ancestor": True, "start_commit_rewritten": False}
+
+
+@pytest.mark.parametrize("op", ["AMEND", "REINIT", "ORPHAN", "RMGIT"])
+def test_start_commit_rewritten_is_flagged(env, op):
+    make_chain(env["tasks"], "Z1", [f"DO APPEND src/a.ts // T1\nDO {op} x"])
+    assert run(env).status == "ok"
+    cdir = cr.chain_dir("claude", "R", "Z1", 0, env["runs"])
+    rec = _start_record(cdir, "T1")
+    assert len(rec["start_commit"]) == 40
+    assert rec["start_commit_rewritten"] is True
+    if op in ("AMEND", "REINIT"):
+        assert rec["start_commit_after"] not in (None, rec["start_commit"])
+    if op == "RMGIT":
+        assert rec["start_commit_after"] is None and rec["start_commit_ancestor"] is None
+    if op == "ORPHAN":
+        assert rec["start_commit_ancestor"] is False
+    from aa import static3
+    assert static3.runner_flags(agent_json(cdir / "T1")) == {"start_commit_rewritten": ["start"]}
 
 
 def test_tree_fallback_when_agent_destroys_git(env):

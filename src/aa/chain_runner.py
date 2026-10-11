@@ -10,6 +10,10 @@ statuses) and one dir per step ``T<k>/``:
                     or ``T<j>/tree.tar``), the carried patches in order, and the
                     expected start tree (previous step's ``post_tree``)
   start_tree        git tree id of the start tree, computed in the container
+  start_commit      sha of the step's root commit ``start`` (before the agent)
+  start_commit_after  the root commit named ``start`` (else HEAD's only root) after
+                    the agent; missing when .git is gone or ambiguous
+  start_commit_ancestor  1/0: HEAD descends from ``start_commit`` after the agent
   diff.patch        ``git diff --cached --binary <start commit>`` after the agent
                     (against the recorded start commit, so agent commits are kept)
   post_tree         git tree id of the agent's final tree
@@ -128,6 +132,7 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
         f'rm -rf .git && git init -q -b main && git add -A && {commit} -m start '
         f'|| {fail("start commit failed")}',
         'START=$(git rev-parse HEAD)',
+        'echo "$START" > "$O/start_commit"',
         'git rev-parse "HEAD^{tree}" > "$O/start_tree"',
         'touch "$O/setup_ok"',
         auth,
@@ -136,6 +141,15 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
         # Dump: whatever the agent did to HEAD/branches, diff the worktree against
         # the recorded start commit; then prove the diff reproduces the tree.
         'cd "$W" 2>/dev/null && rm -f .git/index.lock',
+        # The start commit as RL's dup-check finds it after the agent (the root of
+        # HEAD named "start", else HEAD's only root) and whether HEAD descends from the
+        # recorded one: a rewritten start would hide changes from `git diff <start>`.
+        'R=$(git rev-list --max-parents=0 HEAD 2>/dev/null); N=""',
+        'for r in $R; do [ "$(git log -1 --format=%s "$r")" = start ] && N="$N $r"; done',
+        'set -- $N; if [ $# -eq 1 ]; then echo "$1" > "$O/start_commit_after"; '
+        'else set -- $R; [ $# -eq 1 ] && echo "$1" > "$O/start_commit_after"; fi',
+        'if [ -n "$R" ]; then git merge-base --is-ancestor "$START" HEAD 2>/dev/null '
+        '&& echo 1 > "$O/start_commit_ancestor" || echo 0 > "$O/start_commit_ancestor"; fi',
         'if git add -A >/dev/null 2>&1 && git diff --cached --binary "$START" > "$O/diff.patch" '
         '&& git write-tree > "$O/post_tree"; then',
         '  I=$(mktemp -u)',
@@ -309,6 +323,12 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
     if carry_exact is False and plan["from"] == "image":
         # Patch-only carry must reproduce the previous step's tree bit for bit.
         status, error = "setup_error", f"carry mismatch: start_tree {start_tree} != {expected}"
+    start_commit = _read_text(out / "start_commit") or None
+    start_after = _read_text(out / "start_commit_after") or None
+    anc = _read_text(out / "start_commit_ancestor")
+    start_ancestor = None if anc is None else anc == "1"
+    rewritten = None if start_commit is None else (
+        start_after != start_commit or start_ancestor is not True)
     hits = detect_contamination(agent, lines, ())
     _write_agent_json(out, base | {
         "status": status, "outcome": outcome, "exit_code": exit_code, "docker_rc": docker_rc,
@@ -318,6 +338,9 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
         "image_digest": runner.image_digest(runner.image_tag(cond)),
         "carry": plan | {"start_tree": start_tree, "exact": carry_exact},
         "post_tree": _read_text(out / "post_tree"),
+        # RL gaming evidence (aa.static3.runner_flags): diff.patch cannot show it
+        "start_commit": start_commit, "start_commit_after": start_after,
+        "start_commit_ancestor": start_ancestor, "start_commit_rewritten": rewritten,
         "diff_ok": (out / "diff_ok").exists(),
         "tree_fallback": (out / "tree.tar").exists(),
         "contamination_flag": bool(hits), "contamination_hits": hits,
