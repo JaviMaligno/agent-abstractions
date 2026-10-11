@@ -57,7 +57,8 @@ Secondary as in study 1. Nothing near p = 0.05 read as an effect on its own.
 ## Study 3 addendum (2026-10-11, before any study-3 run and before any study-3 score)
 Plan Task 7; spec `docs/specs/2026-10-10-agent-as-designer-design.md` sections 3, 6, 7.
 Committed before any study-3 packet is judged. Tooling: `aa.review3`,
-`scripts/study3_review_packets.py` (packets, batches, base trees),
+`scripts/study3_review_packets.py` or `aa chain packets --study 3` (packets, batches,
+the judges' trees),
 `scripts/study3_design_review.py` (kappa, labels, H1 tables).
 
 **Sample.** From `runs3/` (arms R, RG, RL, RC) plus the study-2 F chains (`runs2/`):
@@ -67,8 +68,8 @@ Committed before any study-3 packet is judged. Tooling: `aa.review3`,
   sites, existing-helper / not-a-copy notes, inconsistencies to preserve; without the
   zone id, the source note, F's reference or any mention of variants, tasks or spec);
 - *chain* packets (H1 primary): the T1–T4 diff of every complete chain. R, RG, RL:
-  untouched start → T4, empty pre-image. RC: the agent's T0 tree → T4, with T0's tree as
-  pre-image (the analogue of F's diff from F);
+  untouched start → T4. RC: the agent's T0 tree → T4, read on T0's tree (the analogue
+  of F's diff from F);
 - *chain_full* packets (RC, secondary): T0..T4 from the untouched start;
 - the study-2 F *chain* packets, re-exported with the same scheme, so that F and the
   four arms are judged by the same judges in the same batches (study-2 scores of F are
@@ -79,25 +80,42 @@ study-2 scheme). Mapping in `work/review3-mapping.json`, never shown to judges.
 
 **Blinding to arm.** Every R-based arm (R, RG, RL, RC) is judged on ONE neutral base
 tree, the untouched R variant, never the arm image (F on its own, as in study 2). From
-every pre-image and diff, in every arm: file sections of the paths the study-3 arm
-patches touch (`AGENTS.md`, `packages/loot-core/bin/dup-check.mjs` and
-`dup-check.config.json`, the root and loot-core `package.json`), `.jscpd*` and
-dup-check files, and any file holding dup-check output are removed; lines with
-`jscpd:ignore` markers, dup-check output or the RG rule's phrases are dropped (hunk
-headers recounted). What was removed is recorded in the mapping. Every packet file is
+every pre-image and diff, in every arm: file sections of any `AGENTS.md`,
+`packages/loot-core/bin/dup-check.mjs` and `dup-check.config.json`, `.jscpd*` and
+dup-check files, and any file holding dup-check output are removed; lines mentioning
+jscpd, dup-check, AGENTS.md, a duplication lint/check/ratchet, dup-check output, the RG
+rule's phrases or common paraphrases of it ("don't duplicate logic", "extracted the logic
+into a shared helper", "change it in a single place") are dropped (hunk headers
+recounted). The root and loot-core `package.json` (which RL's patch touches) are kept,
+since dependency changes are the agent's design, with their dup-check lines dropped;
+only when the result cannot apply to the neutral base (a hunk next to RL's lint scripts)
+is the section removed, recorded as `package_json_stripped` (amendment of 2026-10-11,
+review of Task 7; before, `package.json` was removed in every arm). What was removed is
+recorded in the mapping. Every packet file is
 then scanned for arm, run-path, agent and study words, dup-check/jscpd and the rule's
 phrases; a packet that still leaks is not exported (listed in `apply-check.json`).
 Diffs are checked with `git apply --check` on the base tree + pre-image after
-sanitising. A dry run on study-2 data (`scripts/study3_review_dry_run.py`) checks that
+sanitising.
+**The judge's tree (amended 2026-10-11, review of Task 7, before any score).** No packet
+ships a pre-image. Each packet's sanitised pre-image is applied to its base tree in ONE
+neutral bare repository (`work/review3/trees/<neutral name>.git`), one parentless commit
+per packet with a fixed date and the packet id as message; `tree.txt` names the
+repository and the packet's commit, in the same form for every packet (the judge's
+workflow checks that commit out with `git worktree add --detach`). Before this, RC's
+chain and T1 packets carried T0's tree as a non-empty pre-image, and a `tree.txt` saying
+to apply it, where every R/RG/RL chain and T1 packet had none: the packet's form told
+the judge that a T0 refactor had happened (in a dry run on study-2 data: 96/96 R/RG/RL
+chain and T1 pre-images empty, 4/4 RC non-empty). A dry run on study-2 data (`scripts/study3_review_dry_run.py`) checks that
 the same agent work linked under R, RG and RL gives identical packets.
-**Limitations (partial blindness, inherent):** RC's chain and T1 step packets carry the
-agent's T0 refactor as a non-empty pre-image (R/RG/RL chain packets have none); *t0* and
-*chain_full* packets exist only in RC; F's helpers are recognisable (as in study 2).
+**Limitations (partial blindness, inherent):** the content of RC's chain and T1 trees is
+the agent's T0 refactor (a judge reading that tree closely may see code more factored
+than other packets'); *t0* and *chain_full* packets exist only in RC; F's helpers are
+recognisable (as in study 2).
 Removing gaming artefacts (markers, configs) hides them from the judge; gaming is
 measured by `aa.static3`'s flags, not by the judge.
 
 **Judge.** As study 2 (Claude Opus 5.5 workflow agents, not under test; read/grep only
-on the base tree + pre-image; design only, behaviour ignored; not told arms, agents,
+on the packet's tree; design only, behaviour ignored; not told arms, agents,
 hypotheses or that arms exist). Each packet's `questions.json` lists the questions it
 asks; they depend on the packet kind and the step kind only, never on the arm:
 
@@ -136,15 +154,23 @@ with the keys its `questions.json` lists; scores `{"score", "why"}`, flags
 tolerated; out-of-range values are errors.
 
 **Batches.** ONE seeded shuffle (seed 20261011) of every packet id, all four arms and
-F together, cut in batches of 12 (`work/review3/batches.json`: `pool`, `main`,
-`second`); no per-arm or per-session batch. Second judge: a seeded 25 % of t0 packets
+F together, cut in batches of at most 12 (`work/review3/batches.json`: `pool`, `main`,
+`second`); no per-arm or per-session batch. At most ONE packet per chain in a batch
+(amended 2026-10-11, review of Task 7): first fit in shuffled order, each packet into
+the first open batch holding no packet of its chain, so an RC chain's *t0* and
+*chain_full* packets, or a chain's chain and step packets, are never side by side. Second judge: a seeded 25 % of t0 packets
 and 15 % of the rest (seed + 1), shuffled and batched the same way.
 
 **Reliability, before any comparison.** Quadratic-weighted kappa (own implementation, as
 study 2) for the 1–5 scores, `interface` and `completeness` (in quarters); Cohen's kappa
 for `t2_reuse`, `one_place`, `disguised_duplication`, `bypasses_abstraction`,
 `would_merge`, `abstraction_drift.value`. The analysis script prints and writes kappa
-first and refuses the comparisons when no packet has a second judgement.
+first (`out/study3/design-kappa.json`, the flat `{measure: kappa}` JSON that
+`aa tables3 --kappa` reads; `aa tables3` also accepts the script's full result JSON and
+rejects a file with no judged measure) and refuses the labels and comparisons until the
+second judge has scored every packet of the planned second sample (`batches.json`
+`second`; amended 2026-10-11, before: refused only when no packet had a second
+judgement, and the labels were written before the check).
 
 **Labels for the tables.** First judge only, `out/study3/design-labels.json`, the
 `aa tables3 --labels` input keyed `<agent>/<arm>/<zone>/<chain>/T<k>` (`T0` for RC's

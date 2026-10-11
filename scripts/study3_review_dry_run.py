@@ -173,7 +173,10 @@ def main(argv: list[str] | None = None) -> int:
     for key, arms in by_src_arm.items():
         if not {"R", "RG", "RL"} <= set(arms):
             continue
-        contents = {arm: sorted((f.name, f.read_text()) for f in (out / "packets" / arms[arm]).iterdir())
+        # tree.txt names each packet's own commit; the tree content is compared by id
+        contents = {arm: (sorted((f.name, f.read_text())
+                                 for f in (out / "packets" / arms[arm]).iterdir()
+                                 if f.name != "tree.txt"), mapping[arms[arm]]["tree_id"])
                     for arm in ("R", "RG", "RL")}
         agent, zone, cidx = key[:3]
         touched = any((agent, arm, zone, cidx) in injected for arm in ("RG", "RL")) and \
@@ -192,16 +195,36 @@ def main(argv: list[str] | None = None) -> int:
         if (m["agent"], m["cond"], m["zone"], m["chain"]) in injected and "sanitised" in m:
             print(f"  sanitised {m['cond']} {m['kind']} {m.get('step') or ''}: "
                   f"{json.dumps(m['sanitised'])}")
-    trees = {m["cond"]: m["tree"] for m in mapping.values()}
-    if len({trees[c] for c in ("R", "RG", "RL", "RC") if c in trees}) != 1:
-        problems.append(f"R-based arms do not share one base tree: {trees}")
-    print(f"base trees: {sorted(set(trees.values()))} (R-based arms: {trees.get('R')})")
+    bases = {m["cond"]: m["base"] for m in mapping.values()}
+    if {bases[c] for c in ("R", "RG", "RL", "RC") if c in bases} != {"R"}:
+        problems.append(f"R-based arms do not share one base tree: {bases}")
+    print(f"base trees: {sorted(set(bases.values()))}; one repository "
+          f"{sorted({m['tree'] for m in mapping.values()})}")
+    # every packet in the same form: no pre-image file, tree.txt = repository + commit
+    import re
+    form = re.compile(r"\Atrees-[0-9a-f]{10}\.git\n[0-9a-f]{40}\n" + re.escape(review3.TREE_HOWTO)
+                      + r"\Z")
+    for pid in mapping:
+        p = out / "packets" / pid
+        if (p / "pre-image.patch").exists() or not form.match((p / "tree.txt").read_text()):
+            problems.append(f"packet form differs: {pid}")
+    pre = Counter((m["cond"], m["kind"], m["pre_image_empty"]) for m in mapping.values()
+                  if m["kind"] == "chain" or m.get("step") == "T1")
+    print(f"pre-image empty (mapping only, folded into the trees): {dict(sorted(pre.items()))}")
     agents_md = git(a.variants / "R", "show", "HEAD:AGENTS.md")
-    if review3.text_leaks(agents_md) or "dup-check" in git(a.variants / "R", "ls-files"):
+    # R's own AGENTS.md names itself ("# AGENTS.md - Guide ..."); what must be absent is
+    # the RG rule and any dup-check file
+    if review3.LEAKS["rg_rule"].search(agents_md) or "dup-check" in git(a.variants / "R",
+                                                                          "ls-files"):
         problems.append("the R base tree carries an arm artefact")
     pool = batches["pool"]
-    if sorted(pool) != sorted(mapping) or [i for b in batches["main"] for i in b] != pool:
+    flat = [i for b in batches["main"] for i in b]
+    if sorted(pool) != sorted(mapping) or sorted(flat) != sorted(pool):
         problems.append("batches do not cover the shuffled pool exactly")
+    for b in batches["main"] + batches["second"]:
+        keys = [review3.chain_key(i, mapping[i]) for i in b]
+        if len(keys) != len(set(keys)):
+            problems.append(f"a batch holds two packets of one chain: {b}")
     mixed = Counter(len({mapping[i]["cond"] for i in b}) for b in batches["main"])
     print(f"batches: {len(batches['main'])} main of {batches['batch_size']}, arms per batch "
           f"{dict(sorted(mixed.items()))}; second judge {sum(map(len, batches['second']))} "

@@ -14,7 +14,7 @@ chain[, step]; salt ``study3``). Per study-3 chain (``runs3/<agent>/<arm>/<zone>
   (``sites.json``, judge-facing: :func:`judge_sites`) for completeness and interface.
 - ``chain`` (H1 primary): the T1..T4 chain diff. R, RG, RL: the untouched start ->
   T4 post (``cumulative.patch``), empty pre-image. RC: the agent's T0 tree -> T4 post,
-  the pre-image being T0's tree (T1's verified pre-image, checked equal to T0's
+  the pre-image (folded into the packet's tree) being T0's tree (T1's verified pre-image, checked equal to T0's
   ``post_tree.patch``); computed by :class:`ChainDiffer` from the two trees.
 - ``chain_full`` (RC, secondary): T0..T4 (``cumulative.patch``), statements of T0..T4.
 - Study-2 F chains (``runs2/<agent>/F/...``): ``chain`` packets, same scheme, judged in
@@ -22,21 +22,31 @@ chain[, step]; salt ``study3``). Per study-3 chain (``runs3/<agent>/<arm>/<zone>
 
 Blind to arm (Review Focus 5 and the rubric addendum): every R-based arm (R, RG, RL,
 RC) uses ONE neutral base tree, the untouched R variant (F its own, as study 2), never
-the arm image; file sections of paths the study-3 arm patches touch (AGENTS.md,
-dup-check script and config, the lint-script package.json files) and ``.jscpd*`` or
-dup-check files are stripped from every pre-image and diff, in every arm; lines carrying
-``jscpd:ignore`` markers, dup-check output or the RG rule's phrases are dropped (hunks
-recounted); file sections holding dup-check output are stripped. What was stripped is
-recorded in the mapping (outside the packets). Every packet file is then scanned
-(:func:`packet_leaks`); a packet with a leak is not exported (``bad``). Diffs are checked
-with ``git apply --check`` on the base tree + pre-image after sanitising.
+the arm image. File sections of AGENTS.md (any), the dup-check script and config,
+``.jscpd*`` and dup-check files are stripped from every pre-image and diff, in every arm;
+the arm patches' ``package.json`` files are kept (dependency changes are design) with
+their dup-check lines redacted, and stripped only when the redacted section does not
+apply to the neutral base (recorded as ``package_json_stripped``). Lines carrying jscpd
+or dup-check, the RG rule's phrases or paraphrases, AGENTS.md, or words naming a
+duplication lint/ratchet are dropped (hunks recounted); file sections holding dup-check
+output are stripped. What was stripped is recorded in the mapping (outside the
+packets). Every packet file is then scanned (:func:`packet_leaks`); a packet with a leak
+is not exported (``bad``). Diffs are checked with ``git apply --check`` on the base tree
++ pre-image after sanitising.
 
-Partial blindness, inherent and documented in the rubric: RC's chain and T1 packets
-carry the agent's T0 refactor as a non-empty pre-image; T0 and ``chain_full`` packets
-exist only in RC; F's helpers are recognisable (study 2).
+Per-packet trees (:class:`PacketTrees`): the sanitised pre-image is applied to the base
+tree inside ONE neutral bare repository, one parentless commit per packet; ``tree.txt``
+names the repository and that commit; no packet ships a pre-image. So RC's chain and T1
+packets no longer differ in form from the other arms' (before: a non-empty pre-image
+where every R/RG/RL T1 and chain packet had an empty one).
+
+Partial blindness that remains, documented in the rubric: the content of RC's start
+tree (the agent's T0 refactor) is in its trees; T0 and ``chain_full`` packets exist only
+in RC; F's helpers are recognisable (study 2).
 
 Batches (:func:`make_batches`): one seeded shuffle of every packet id (all arms + F),
-cut in batches of 12; a second judge on a seeded 25 % of T0 packets and 15 % of the rest.
+cut in batches of at most 12 with at most one packet per chain; a second judge on a
+seeded 25 % of T0 packets and 15 % of the rest.
 """
 from __future__ import annotations
 
@@ -47,13 +57,12 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from aa import chains as chain_tasks
 from aa import config
-from aa.chain_eval import (CHAIN_RESULT, CUMULATIVE, EVAL_DIR, PACKET_PRE_IMAGE, POST_TREE,
+from aa.chain_eval import (CHAIN_RESULT, CUMULATIVE, EVAL_DIR, POST_TREE,
                            PRE_IMAGE, STATEMENT, STEP_PATCH, PreImageChecker, _git, _neutral,
                            _same_patch, chain_dirs, load_chain)
 from aa.evaluate import EVALUATED, _read_text, _write_json
@@ -82,8 +91,9 @@ def base_variant(cond: str) -> str:
     return "F" if cond == "F" else "R"
 
 
-def tree_name(cond: str, salt: str = SALT) -> str:
-    return f"tree-{_neutral(salt, 'tree', base_variant(cond))}"
+def trees_repo_name(salt: str = SALT) -> str:
+    """The one repository holding every packet's tree (:class:`PacketTrees`)."""
+    return f"trees-{_neutral(salt, 'trees')}.git"
 
 
 def questions_for(kind: str, step_kind: str | None = None) -> list[str]:
@@ -106,8 +116,18 @@ def questions_for(kind: str, step_kind: str | None = None) -> list[str]:
 _DIFF_HEAD = re.compile(r"^diff --git a/(.+?) b/(.+)$")
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 RULE_PHRASES = r"do not copy logic|change it in one place|extract it into a shared function"
+# Paraphrases of the RG rule and words naming the RL lint or the agent instructions, as
+# an agent may write them in a code comment (review of plan Task 7, LOW).
+RULE_PARAPHRASES = (
+    r"(?:do not|don't|never|avoid) (?:copy(?:ing)?|duplicat(?:e|ing)) (?:the |any )?"
+    r"(?:logic|code|behaviou?r)"
+    r"|extract(?:ed|ing|s)? (?:it|this|that|the (?:logic|behaviou?r|code)) into "
+    r"(?:a|one) shared (?:function|helper)"
+    r"|(?:change|update)[sd]? (?:it|the rule|a rule|rules) in (?:one|a single) place")
+ARM_WORDS = r"agents\.md|duplication (?:lint|check|ratchet)|\bratchet\b"
 DUP_CHECK_OUTPUT = r"dup-check: duplicated code|the check passes when no duplicated block"
-REDACT_LINE = re.compile(rf"jscpd:ignore|{RULE_PHRASES}|{DUP_CHECK_OUTPUT}", re.I)
+REDACT_LINE = re.compile(rf"jscpd|dup-check|{RULE_PHRASES}|{RULE_PARAPHRASES}|"
+                         rf"{ARM_WORDS}|{DUP_CHECK_OUTPUT}", re.I)
 
 
 def arm_patch_paths(patch_dir: Path = STUDY3_PATCHES) -> frozenset[str]:
@@ -122,9 +142,17 @@ def arm_patch_paths(patch_dir: Path = STUDY3_PATCHES) -> frozenset[str]:
     return frozenset(out)
 
 
-def _arm_path(path: str, arm_paths: frozenset[str]) -> bool:
+def _arm_path(path: str, arm_paths: frozenset[str], strip_package_json: bool = False) -> bool:
+    """A file section stripped whole. The arm patches' ``package.json`` files are not
+    (their dependency changes are the agent's design; only RL's lint-script lines differ,
+    and lines naming dup-check are redacted) unless ``strip_package_json``: the fallback
+    when the redacted section does not apply to the neutral base (a hunk next to RL's
+    lint scripts)."""
     base = path.rsplit("/", 1)[-1]
-    return path in arm_paths or base.startswith(".jscpd") or "dup-check" in base
+    if path in arm_paths and base == "package.json" and not strip_package_json:
+        return False
+    return (path in arm_paths or base.startswith(".jscpd") or "dup-check" in base
+            or base.lower() == "agents.md")
 
 
 def split_sections(text: str) -> list[tuple[tuple[str, str] | None, list[str]]]:
@@ -192,8 +220,8 @@ def _redact_section(lines: list[str]) -> tuple[list[str], int]:
     return out, dropped
 
 
-def sanitise_patch(text: str, arm_paths: frozenset[str] | None = None
-                   ) -> tuple[str, dict[str, Any]]:
+def sanitise_patch(text: str, arm_paths: frozenset[str] | None = None,
+                   strip_package_json: bool = False) -> tuple[str, dict[str, Any]]:
     """The patch without anything that tells the arm (module docstring). Returns the
     sanitised text and what was removed (``stripped_paths``, ``redacted_lines``)."""
     arm_paths = arm_patch_paths() if arm_paths is None else arm_paths
@@ -206,7 +234,8 @@ def sanitise_patch(text: str, arm_paths: frozenset[str] | None = None
             continue
         a, b = paths
         body = "".join(lines)
-        if _arm_path(a, arm_paths) or _arm_path(b, arm_paths) or dup_out.search(body):
+        if _arm_path(a, arm_paths, strip_package_json) \
+                or _arm_path(b, arm_paths, strip_package_json) or dup_out.search(body):
             stripped.append(b if b != "/dev/null" else a)
             continue
         new, n = _redact_section(lines)
@@ -223,8 +252,9 @@ def sanitise_patch(text: str, arm_paths: frozenset[str] | None = None
 LEAKS = {
     "dup_check": re.compile(r"dup-check", re.I),
     "jscpd": re.compile(r"jscpd", re.I),
-    "rg_rule": re.compile(RULE_PHRASES, re.I),
-    "agents_md": re.compile(r"^diff --git a/AGENTS\.md ", re.M),
+    "rg_rule": re.compile(rf"{RULE_PHRASES}|{RULE_PARAPHRASES}", re.I),
+    "agents_md": re.compile(r"agents\.md", re.I),
+    "lint_words": re.compile(r"duplication (?:lint|check|ratchet)|\bratchet\b", re.I),
     "run_path": re.compile(r"\bruns(?:[23]|-hard|-pilot)\b|\bruns[23]-pilot\b"),
     "arm_path": re.compile(r"(?<![\w-])(?:R|RG|RL|RC|F)/Z[1-4]\b"),
     "rf_frozen": re.compile(r"rf-frozen"),
@@ -315,29 +345,85 @@ class ChainDiffer(PreImageChecker):
         return _git(self.variants_root / cond, "diff-tree", "-p", "--binary", a, b).stdout
 
 
-def build_base_trees(out_dir: Path, variants_root: Path | None = None,
-                     conds: Iterable[str] = ("R", "F"), salt: str = SALT) -> list[Path]:
-    """``<out>/trees/<neutral name>``: a fresh single-commit repo of each base variant's
-    working tree (the tree the pre-image checks ran against)."""
-    variants_root = Path(variants_root or config.WORK / "variants")
-    made = []
-    for cond in conds:
-        repo = variants_root / cond
-        dest = Path(out_dir) / "trees" / tree_name(cond, salt)
-        if dest.exists():
-            shutil.rmtree(dest)
-        dest.mkdir(parents=True)
+TREE_DATE = "2026-01-01T00:00:00+0000"
+TREE_HOWTO = ("check out that commit of that repository (git --git-dir <repository> worktree "
+              "add --detach <dir> <commit>) and read the change in diff.patch against it\n")
+
+
+class PacketTrees:
+    """The trees the judges read (review of plan Task 7, HIGH): ONE bare repository
+    ``<out>/trees/<neutral name>`` with, per packet, a parentless commit of the packet's
+    base tree (the untouched R variant for every study-3 arm, F for F) with the packet's
+    sanitised pre-image already applied. Every ``tree.txt`` names the repository and the
+    packet's own commit in the same form, whether the pre-image was empty (R/RG/RL T1 and
+    chain packets) or not (RC's T1 and chain packets, every T2..T4 step), and no packet
+    ships a pre-image, so a packet no longer shows that a T0 refactor preceded it.
+    Commits carry a fixed date and the packet id as message: one commit per packet, and
+    no trace of the export order (which follows the arms)."""
+
+    def __init__(self, out_dir: Path, variants_root: Path, salt: str = SALT):
+        self.name = trees_repo_name(salt)
+        self.repo = Path(out_dir) / "trees" / self.name
+        if self.repo.parent.exists():
+            shutil.rmtree(self.repo.parent)
+        self.repo.parent.mkdir(parents=True)
+        _git(self.repo.parent, "init", "-q", "--bare", self.name)
+        self.variants_root = Path(variants_root)
+        self._base: dict[str, str] = {}
+
+    def _env(self, **extra: str) -> dict[str, str]:
+        return {**os.environ, "GIT_DIR": str(self.repo), **extra}
+
+    def base_tree(self, cond: str) -> str:
+        """The variant's working tree (as the pre-image checks see it) as a tree object of
+        the trees repository, without the variant's history."""
+        if cond not in self._base:
+            variant = self.variants_root / cond
+            with tempfile.TemporaryDirectory() as tmp:
+                wt, vidx, idx = Path(tmp) / "wt", Path(tmp) / "v", Path(tmp) / "i"
+                venv = {**os.environ, "GIT_INDEX_FILE": str(vidx)}
+                _git(variant, "read-tree", "HEAD", env=venv)
+                _git(variant, "add", "-A", env=venv)
+                _git(variant, "checkout-index", "-a", "-f", f"--prefix={wt}/", env=venv)
+                env = self._env(GIT_WORK_TREE=str(wt), GIT_INDEX_FILE=str(idx))
+                _git(wt, "add", "-A", "-f", env=env)
+                self._base[cond] = _git(wt, "write-tree", env=env).stdout.strip()
+        return self._base[cond]
+
+    def commit(self, cond: str, pre_image: str, pid: str) -> tuple[str, str]:
+        """(commit, tree) of the packet's tree; ValueError when the pre-image does not
+        apply."""
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "GIT_INDEX_FILE": str(Path(tmp) / "i")}
-            _git(repo, "read-tree", "HEAD", env=env)
-            _git(repo, "add", "-A", env=env)
-            _git(repo, "checkout-index", "-a", "-f", f"--prefix={dest}/", env=env)
-        for args in (("init", "-q", "-b", "main"), ("add", "-A"),
-                     ("-c", "user.name=review", "-c", "user.email=review@local", "-c",
-                      "commit.gpgsign=false", "commit", "-qm", "tree")):
-            _git(dest, *args)
-        made.append(dest)
-    return made
+            env = self._env(GIT_INDEX_FILE=str(Path(tmp) / "i"))
+            _git(self.repo, "read-tree", self.base_tree(cond), env=env)
+            if pre_image.strip():
+                p = _git(self.repo, "apply", "--cached", "--whitespace=nowarn", "-", env=env,
+                         check=False, input_text=pre_image)
+                if p.returncode:
+                    raise ValueError("pre_image: " + p.stderr.strip()[:300])
+            tree = _git(self.repo, "write-tree", env=env).stdout.strip()
+        cenv = self._env(GIT_AUTHOR_NAME="review", GIT_AUTHOR_EMAIL="review@local",
+                         GIT_COMMITTER_NAME="review", GIT_COMMITTER_EMAIL="review@local",
+                         GIT_AUTHOR_DATE=TREE_DATE, GIT_COMMITTER_DATE=TREE_DATE)
+        commit = _git(self.repo, "-c", "commit.gpgsign=false", "commit-tree", tree, "-m", pid,
+                      env=cenv).stdout.strip()
+        _git(self.repo, "update-ref", f"refs/heads/{pid}", commit, env=cenv)
+        return commit, tree
+
+    def checkout(self, commit: str, dest: Path) -> Path:
+        """What the judge's workflow does with ``tree.txt``: a detached worktree."""
+        _git(self.repo, "worktree", "add", "--detach", str(dest), commit, env=self._env())
+        return Path(dest)
+
+
+def tree_txt(repo_name: str, commit: str) -> str:
+    return f"{repo_name}\n{commit}\n{TREE_HOWTO}"
+
+
+def _has_arm_package_json(text: str, arm_paths: frozenset[str]) -> bool:
+    return any(paths is not None and any(x in arm_paths and x.endswith("package.json")
+                                         for x in paths)
+               for paths, _ in split_sections(text))
 
 
 # --------------------------------------------------------------------------- export
@@ -378,7 +464,9 @@ def export_review_packets3(runs_root: Path, out_dir: Path, mapping_path: Path, *
     chains: dict[str, Any] = {}
     t0s: dict[str, Any] = {}
     with tempfile.TemporaryDirectory() as tmp:
-        chk = checker or ChainDiffer(variants_root or config.WORK / "variants", Path(tmp))
+        variants_root = Path(variants_root or config.WORK / "variants")
+        chk = checker or ChainDiffer(variants_root, Path(tmp))
+        trees = PacketTrees(out_dir, variants_root, salt)
 
         def emit(pid: str, cond: str, statement: str, diff_text: str, pre_image: str,
                  where: dict, problem: str | None = None, sites: dict | None = None) -> None:
@@ -387,25 +475,35 @@ def export_review_packets3(runs_root: Path, out_dir: Path, mapping_path: Path, *
             if problem:
                 report["bad"].append({"id": pid, "reason": problem, **where})
                 return
-            diff_s, d_info = sanitise_patch(diff_text, arm_paths)
-            pre_s, p_info = sanitise_patch(pre_image, arm_paths)
-            if not diff_s.strip():
-                report["bad"].append({"id": pid, "reason": "empty after sanitising", **where})
-                return
             base = base_variant(cond)
-            reason = chk.check(base, pre_s, diff_s)
+
+            def sanitised(strip_pj: bool):
+                d, di = sanitise_patch(diff_text, arm_paths, strip_pj)
+                p, pi = sanitise_patch(pre_image, arm_paths, strip_pj)
+                if not d.strip():
+                    return d, di, p, pi, "empty after sanitising"
+                return d, di, p, pi, chk.check(base, p, d)
+
+            diff_s, d_info, pre_s, p_info, reason = sanitised(False)
+            pj_stripped = False
+            if reason and _has_arm_package_json(diff_text + pre_image, arm_paths):
+                retry = sanitised(True)   # a redacted package.json hunk that cannot apply
+                if not retry[4]:
+                    diff_s, d_info, pre_s, p_info, reason = retry
+                    pj_stripped = True
             if reason:
                 report["bad"].append({"id": pid, "reason": reason, **where})
                 return
-            tree = tree_name(cond, salt)
+            try:
+                commit, tree_id = trees.commit(base, pre_s, pid)
+            except (ValueError, subprocess.CalledProcessError) as e:
+                report["bad"].append({"id": pid, "reason": f"tree: {e}", **where})
+                return
             d = packets / pid
             d.mkdir(parents=True)
             (d / STATEMENT).write_text(statement)
             (d / "diff.patch").write_text(diff_s)
-            (d / PACKET_PRE_IMAGE).write_text(pre_s)
-            (d / "tree.txt").write_text(
-                f"{tree}\n" + (f"apply {PACKET_PRE_IMAGE} to that tree first\n"
-                               if pre_s.strip() else ""))
+            (d / "tree.txt").write_text(tree_txt(trees.name, commit))
             (d / QUESTIONS).write_text(json.dumps(
                 {"questions": questions_for(where["kind"], where.get("step_kind"))}, indent=2)
                 + "\n")
@@ -416,10 +514,13 @@ def export_review_packets3(runs_root: Path, out_dir: Path, mapping_path: Path, *
                 shutil.rmtree(d)
                 report["bad"].append({"id": pid, "reason": f"leak: {leaks}", **where})
                 return
-            sanitised = {k: v for k, v in (("diff", d_info), ("pre_image", p_info))
-                         if v["stripped_paths"] or v["redacted_lines"]}
-            mapping[pid] = {**where, "tree": tree, "base": base,
-                            **({"sanitised": sanitised} if sanitised else {})}
+            sanitised_info = {k: v for k, v in (("diff", d_info), ("pre_image", p_info))
+                              if v["stripped_paths"] or v["redacted_lines"]}
+            if pj_stripped:
+                sanitised_info["package_json_stripped"] = True
+            mapping[pid] = {**where, "tree": trees.name, "commit": commit, "tree_id": tree_id,
+                            "base": base, "pre_image_empty": not pre_s.strip(),
+                            **({"sanitised": sanitised_info} if sanitised_info else {})}
             report["ok"].append(pid)
 
         def chain_of(zone: str):
@@ -517,17 +618,57 @@ def export_review_packets3(runs_root: Path, out_dir: Path, mapping_path: Path, *
     return report
 
 
+def export_and_batch(runs_root: Path, out_dir: Path, mapping_path: Path, *,
+                     f_runs: Path | None, tasks_root: Path | None = None,
+                     tasks3_root: Path | None = None, variants_root: Path | None = None,
+                     seed: int = SEED) -> tuple[dict, dict, dict]:
+    """Packets (:func:`export_review_packets3`) then ``<out>/batches.json``
+    (:func:`make_batches`): what ``scripts/study3_review_packets.py`` and ``aa chain
+    packets --study 3`` run. Returns (report, mapping, batches)."""
+    rep = export_review_packets3(runs_root, out_dir, mapping_path, f_runs=f_runs,
+                                 tasks_root=tasks_root, tasks3_root=tasks3_root,
+                                 variants_root=variants_root)
+    mapping = json.loads(Path(mapping_path).read_text())
+    batches = make_batches(mapping, seed=seed)
+    (Path(out_dir) / "batches.json").write_text(json.dumps(batches, indent=1) + "\n")
+    return rep, mapping, batches
+
+
 # --------------------------------------------------------------------------- batches
 
-def _chunks(xs: list[str], size: int) -> list[list[str]]:
-    return [xs[i:i + size] for i in range(0, len(xs), size)]
+def chain_key(pid: str, m: dict[str, Any]) -> tuple:
+    """The chain a packet comes from (agent, arm, zone, chain); the id itself when the
+    mapping does not say."""
+    keys = ("agent", "cond", "zone", "chain")
+    return tuple(str(m[k]) for k in keys) if all(k in m for k in keys) else (pid,)
+
+
+def _disjoint_batches(order: list[str], mapping: dict[str, dict], size: int) -> list[list[str]]:
+    """``order`` cut in batches of at most ``size`` with at most ONE packet per chain in
+    a batch (review of plan Task 7, HIGH: an RC chain's ``t0`` and ``chain_full`` packets,
+    or its chain and step packets, side by side would link them). First fit in shuffled
+    order: each id goes to the first open batch without a packet of its chain."""
+    batches: list[list[str]] = []
+    seen: list[set[tuple]] = []
+    for pid in order:
+        k = chain_key(pid, mapping[pid])
+        for b, ks in zip(batches, seen):
+            if len(b) < size and k not in ks:
+                b.append(pid)
+                ks.add(k)
+                break
+        else:
+            batches.append([pid])
+            seen.append({k})
+    return batches
 
 
 def make_batches(mapping: dict[str, dict], *, seed: int = SEED, size: int = BATCH_SIZE,
                  shares: dict[str, float] | None = None) -> dict[str, Any]:
     """ONE seeded shuffle of every packet id, all arms and F together (Review Focus 5),
-    cut in batches of ``size``; a second judge on a seeded share of T0 packets (25 %) and
-    of the rest (15 %), shuffled and batched the same way."""
+    cut in batches of at most ``size`` holding at most one packet per chain
+    (:func:`_disjoint_batches`); a second judge on a seeded share of T0 packets (25 %)
+    and of the rest (15 %), shuffled and batched the same way."""
     shares = shares or SECOND_SHARE
     ids = sorted(mapping)
     pool = list(ids)
@@ -539,7 +680,9 @@ def make_batches(mapping: dict[str, dict], *, seed: int = SEED, size: int = BATC
               + rng.sample(rest, round(shares["other"] * len(rest))))
     rng.shuffle(second)
     return {"seed": seed, "batch_size": size, "second_share": shares, "pool": pool,
-            "main": _chunks(pool, size), "second": _chunks(second, size)}
+            "one_packet_per_chain": True,
+            "main": _disjoint_batches(pool, mapping, size),
+            "second": _disjoint_batches(second, mapping, size)}
 
 
 # --------------------------------------------------------------------------- judge outputs
@@ -877,24 +1020,57 @@ def render_h1(rel: dict[str, Any], tables: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+KAPPA_MEASURES = ("t2_reuse", "one_place", "completeness", "interface")
+
+
+def flat_kappa(rel: dict[str, Any]) -> dict[str, float | None]:
+    """The ``aa tables3 --kappa`` JSON: {judged measure: kappa} (:data:`KAPPA_MEASURES`)."""
+    return {q: rel["questions"].get(q, {}).get("kappa") for q in KAPPA_MEASURES}
+
+
+def second_sample(batches_path: Path | None) -> list[str] | None:
+    try:
+        b = json.loads(Path(batches_path).read_text()) if batches_path else None
+    except (OSError, ValueError):
+        return None
+    return None if b is None else [i for x in b.get("second", []) for i in x]
+
+
 def analyse(scores: Path, scores2: Path, mapping_path: Path, *, labels_out: Path | None = None,
-            out_md: Path | None = None, allow_no_kappa: bool = False) -> dict[str, Any]:
-    """Kappa first; then the labels for tables3 and the H1 tables. Without second-judge
-    overlap the comparisons are refused unless ``allow_no_kappa``."""
+            out_md: Path | None = None, kappa_out: Path | None = None,
+            batches: Path | None = None, allow_no_kappa: bool = False) -> dict[str, Any]:
+    """Kappa FIRST (written to ``kappa_out`` as the flat JSON ``aa tables3 --kappa``
+    reads); then, only when the second judge has scored its whole planned sample (the
+    ``second`` batches of ``batches``; without a batch file, at least one packet), the
+    labels for tables3 and the H1 tables. Otherwise nothing but the kappa is written and
+    the comparisons are refused, unless ``allow_no_kappa``."""
     mapping = json.loads(Path(mapping_path).read_text())
     a, b = load_judgements(scores), load_judgements(scores2)
     rel = reliability(a, b, mapping)
-    result: dict[str, Any] = {"reliability": rel}
+    result: dict[str, Any] = {"reliability": rel, "kappa": flat_kappa(rel)}
+    if kappa_out is not None:
+        Path(kappa_out).parent.mkdir(parents=True, exist_ok=True)
+        Path(kappa_out).write_text(json.dumps(result["kappa"], indent=2) + "\n")
+    planned = second_sample(batches)
+    refused = None
+    if planned is not None:
+        missing = sorted(set(planned) - (set(a) & set(b)))
+        rel["second_planned"], rel["second_missing"] = len(planned), len(missing)
+        if missing:
+            refused = (f"second-judge sample incomplete: {len(missing)}/{len(planned)} "
+                       "planned packets lack both judgements; kappa must be complete "
+                       "before comparisons")
+    elif rel["n_packets"] == 0:
+        refused = "no second-judge overlap: kappa must be reported before comparisons"
+    if refused and not allow_no_kappa:
+        result["h1"] = None
+        result["refused"] = refused
+        return result
     if labels_out is not None:
         Path(labels_out).parent.mkdir(parents=True, exist_ok=True)
         Path(labels_out).write_text(json.dumps(labels_from(a, mapping), indent=2) + "\n")
-    if rel["n_packets"] == 0 and not allow_no_kappa:
-        result["h1"] = None
-        result["refused"] = "no second-judge overlap: kappa must be reported before comparisons"
-        return result
     result["h1"] = h1_tables(h1_rows(a, mapping))
     if out_md is not None:
         Path(out_md).parent.mkdir(parents=True, exist_ok=True)
         Path(out_md).write_text(render_h1(rel, result["h1"]))
     return result
-

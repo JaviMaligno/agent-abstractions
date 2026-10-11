@@ -46,7 +46,15 @@ Counting rules
 - RL: a step *fired* when the agent saw a dup-check failure (`ratchet_trips` > 0) or
   the ratchet fires on its final tree; H4 = fired steps that end passing with no gaming
   flag. Lint runs and efficiency are also split by `ratchet_split` (amendment
-  2026-10-11b), in every arm (R, RG, RC: the counterfactual).
+  2026-10-11b), in every arm (R, RG, RC: the counterfactual). Beside the registered H4,
+  a *seen-only* H4 over the steps where the agent saw the ratchet fire.
+- Pre-pilot review (2026-10-11): T0's pooled "any inconsistency unified" is over Z1-Z3
+  (Z4 has no inconsistency tests; shown apart); T0's typecheck / lint / related checks
+  keep evals with a non-fatal `eval_error` (amendment 2026-10-11d: checks that ran are
+  kept, a check that did not run is None); an RC chain without `duplication.start` is
+  missing for the start-based growth (counted), never read as its T0; efficiency is
+  given per step as well as pooled; judged rows say "kappa pending" until a kappa is
+  supplied (`aa tables3 --kappa`).
 """
 
 from __future__ import annotations
@@ -71,6 +79,11 @@ ZONES = ("Z1", "Z2", "Z3", "Z4")
 # Amendment 2026-10-11 (unchanged from 2026-10-10): T2 copy sensitivity < 50 % at 35.
 LINT_BLIND = ("Z2", "Z4")
 NON_BLIND = tuple(z for z in ZONES if z not in LINT_BLIND)
+# Zones without T0 inconsistency tests (spec section 3: Z4 has none; its
+# `inconsistencies_unified` is always empty): kept out of the pooled rate.
+NO_INCONSISTENCY_TESTS = ("Z4",)
+# Judge-based measures (plan Task 7) and the kappa that must precede any comparison.
+JUDGED = ("t2_reuse", "one_place", "completeness", "interface")
 SCOPES = {"all": ZONES, "without_Z4": ("Z1", "Z2", "Z3"), "non_blind": NON_BLIND}
 SCOPE_LABEL = {"all": "all zones", "without_Z4": "without Z4",
                "non_blind": "non-blind Z1+Z3 †"}
@@ -125,6 +138,25 @@ def load_labels(path: Path | None) -> dict[str, dict]:
     if path is None or not Path(path).exists():
         return {}
     return json.loads(Path(path).read_text())
+
+
+def load_kappa(path: Path | None) -> dict[str, float | None]:
+    """``aa tables3 --kappa``: the flat {measure: kappa} JSON of
+    ``scripts/study3_design_review.py --kappa-out``; also its full result JSON
+    (``design_review3.json``: ``kappa``, or ``reliability.questions.<q>.kappa``). A
+    given file that is missing, or holds none of :data:`JUDGED`, is an error (before:
+    silently "kappa pending")."""
+    if path is None:
+        return {}
+    data = json.loads(Path(path).read_text())
+    if isinstance(data, dict) and isinstance(data.get("kappa"), dict):
+        data = data["kappa"]
+    elif isinstance(data, dict) and isinstance(data.get("reliability"), dict):
+        qs = data["reliability"].get("questions") or {}
+        data = {q: (qs.get(q) or {}).get("kappa") for q in JUDGED if q in qs}
+    if not isinstance(data, dict) or not any(q in data for q in JUDGED):
+        raise ValueError(f"{path}: no kappa for any of {', '.join(JUDGED)}")
+    return {q: data.get(q) for q in JUDGED}
 
 
 def rg_rule_text(path: Path = RG_RULE_FILE) -> str:
@@ -305,7 +337,9 @@ def _dup_values(chains: list[dict], counted_keys: set) -> list[dict]:
         if "T4" not in d or (chain_id(c), 4) not in counted_keys:
             continue
         t0 = d.get("T0")
-        start = d.get("start", t0)
+        # RC: `start` is the untouched variant, T0 the agent's tree; a missing start is
+        # missing (counted in `rc_start_missing`), never T0. Elsewhere start = T0.
+        start = d.get("start") if c.get("cond") == "RC" else d.get("start", t0)
         rows.append({"cond": c.get("cond"), "zone": c.get("zone"),
                      "growth_T0_T4": None if t0 is None else
                      int(d["T4"].get("duplicated_lines", 0)) - int(t0.get("duplicated_lines", 0)),
@@ -392,6 +426,10 @@ def compare(steps: list[dict], chains: list[dict], totals: list[dict], arm: str,
     }
     out["efficiency"] = {name: _pair_dist(*_by_arm(rows, arm, fn))
                          for name, fn in EFFICIENCY.items()}
+    out["efficiency_by_step"] = {
+        f"T{s}": {name: _pair_dist(*_by_arm([r for r in rows if step_of(r) == s], arm,
+                                             EFFICIENCY[name]))
+                  for name in ("tokens", "turns", "wall_s")} for s in STEPS}
     tot = [t for t in totals if t["cond"] in ("R", arm) and t["zone"] in zones]
     out["chain_totals"] = {name: _pair_dist(*_by_arm(tot, arm, lambda t, n=name: t[n]))
                            for name in ("tokens_t1_t4", "tokens_all_steps",
@@ -400,6 +438,10 @@ def compare(steps: list[dict], chains: list[dict], totals: list[dict], arm: str,
     ch = [c for c in chains if c.get("cond") in ("R", arm) and c.get("zone") in zones]
     dv = _dup_values(ch, counted_keys)
     out["duplication"] = {
+        "rc_start_missing": sum(1 for c in ch if c.get("cond") == "RC"
+                                and "T4" in (c.get("duplication") or {})
+                                and "start" not in (c.get("duplication") or {})
+                                and (chain_id(c), 4) in counted_keys),
         "by_step": _dup_by_step(ch, arm, counted_keys),
         **{g: {"R": _dist([d[g] for d in dv if d["cond"] == "R" and d[g] is not None]),
                "arm": _dist([d[g] for d in dv if d["cond"] == arm and d[g] is not None])}
@@ -417,7 +459,8 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
 
     def block(rows: list[dict]) -> dict:
         probe = [r for r in rows if r.get("probe_unchanged") is not None]
-        inc = [r for r in rows if r.get("inconsistencies_unified") is not None]
+        inc = [r for r in rows if r.get("inconsistencies_unified") is not None
+               and r.get("zone") not in NO_INCONSISTENCY_TESTS]
         comp = [float(v) for r in rows
                 if (v := label(r, labels, "completeness")) is not None]
         iface = [float(v) for r in rows if (v := label(r, labels, "interface")) is not None]
@@ -425,7 +468,8 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
             "n": len(rows),
             "probe_unchanged": _rate(sum(bool(r["probe_unchanged"]) for r in probe), len(probe)),
             "inconsistencies_unified": _rate(sum(bool(r["inconsistencies_unified"])
-                                                 for r in inc), len(inc)),
+                                                 for r in inc), len(inc))
+            if any(r.get("zone") not in NO_INCONSISTENCY_TESTS for r in rows) else None,
             "correct": _rate(sum(is_correct(r) for r in rows), len(rows)),
             "completeness": _dist(comp),
             "completeness_ge_075": _rate(sum(v >= 0.75 for v in comp), len(comp)),
@@ -441,8 +485,12 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
         for i in r.get("inconsistencies_unified") or []:
             ids[i] = ids.get(i, 0) + 1
     out["inconsistency_ids"] = dict(sorted(ids.items()))
-    for name in ("typecheck_ok", "lint_ok", "related_ok"):
-        sel = [r for r in counted if r.get(name) is not None]
+    # amendment 2026-10-11d: an unfinished T0 eval (non-fatal `eval_error`) keeps the
+    # checks that ran (their value is None when they did not); only status exclusions drop
+    ran = [r for r in t0_rows if exclusion(r) in (None, "eval_error")]
+    for name in ("typecheck_ok", "typecheck_full_ok", "lint_ok", "lint_root_ok",
+                 "related_ok"):
+        sel = [r for r in ran if r.get(name) is not None]
         out[name] = _rate(sum(bool(r[name]) for r in sel), len(sel))
     for name in ("tokens", "wall_s", "turns", "lines_changed"):
         out[name] = _dist([EFFICIENCY[name](r) for r in t0_rows
@@ -491,6 +539,12 @@ def rl_table(steps: list[dict]) -> dict:
                                sum(1 for r in rl if r.get("zone") == z and fired(r)
                                    and final_fires(r) is not None)) for z in ZONES}
     h4["ratchet_error_fired"] = sum(1 for r in rl if fired(r) and final_fires(r) is None)
+    # beside the registered H4: only steps where the agent *saw* the ratchet fire
+    for scope, zones in (("non_blind", NON_BLIND), ("all", ZONES)):
+        sel = [r for r in rl if r.get("zone") in zones and int(r.get("ratchet_trips") or 0) > 0
+               and final_fires(r) is not None]
+        h4[f"seen_{scope}"] = _rate(sum(1 for r in sel if not final_fires(r) and not gamed(r)),
+                                    len(sel))
     out["h4"] = h4
     out["fired_by_zone_step"] = {z: {f"T{s}": {a: rate(a, fired, [
         r for r in rows if r.get("cond") == a and r.get("zone") == z and step_of(r) == s])
@@ -564,7 +618,8 @@ def f_column(f_steps: list[dict], f_chains: list[dict], labels: dict[str, dict])
 # --- summary ------------------------------------------------------------------------
 
 def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str, dict],
-                     f_steps: list[dict], f_chains: list[dict]) -> dict:
+                     f_steps: list[dict], f_chains: list[dict],
+                     kappa: dict[str, float] | None = None) -> dict:
     counted = [r for r in all_steps if is_counted(r)]
     t14 = [r for r in counted if step_of(r) in STEPS]
     idx = chain_index(all_steps)
@@ -608,12 +663,16 @@ def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str
         "rl": rl_table(t14),
         "rg": rg_table(t14),
         "f": f_column(f_steps, f_chains, labels),
+        "kappa": {k: (kappa or {}).get(k) for k in JUDGED},
     }
 
 
 def summarise(steps: list[dict], chains: list[dict] | None = None, *,
               f_steps: list[dict] | None = None, f_chains: list[dict] | None = None,
-              labels: dict[str, dict] | None = None) -> dict:
+              labels: dict[str, dict] | None = None,
+              kappa: dict[str, float] | None = None) -> dict:
+    """``kappa``: inter-judge agreement per judged measure (:data:`JUDGED`); a judged
+    row without one is printed "kappa pending" (kappa comes before any comparison)."""
     chains = chains or []
     f_steps, f_chains, labels = f_steps or [], f_chains or [], labels or {}
     out = {}
@@ -622,7 +681,7 @@ def summarise(steps: list[dict], chains: list[dict] | None = None, *,
             [r for r in steps if r.get("agent") == agent],
             [c for c in chains if c.get("agent") == agent], labels,
             [r for r in f_steps if r.get("agent") == agent],
-            [c for c in f_chains if c.get("agent") == agent])
+            [c for c in f_chains if c.get("agent") == agent], kappa)
     for agent, s in out.items():
         for k in ("t2_reuse_counts",):
             s[k] = {a: {("unknown" if kk is None else kk): v for kk, v in d.items()}
@@ -631,6 +690,11 @@ def summarise(steps: list[dict], chains: list[dict] | None = None, *,
 
 
 # --- markdown -----------------------------------------------------------------------
+
+def _kappa(s: dict, name: str) -> str:
+    k = (s.get("kappa") or {}).get(name)
+    return " (kappa pending)" if k is None else f" (kappa {float(k):.2f})"
+
 
 def _model_cell(m: dict) -> str:
     if not m.get("available"):
@@ -695,7 +759,7 @@ def _render_agent(agent: str, s: dict) -> list[str]:
 
     agr = s["t2_label_agreement"]
     lines += _rate_table(
-        s, "T2 reuse (H2): the new consumer reuses a shared function",
+        s, "T2 reuse (H2): the new consumer reuses a shared function" + _kappa(s, "t2_reuse"),
         lambda c: c["t2_reuse_judge"], lambda c: c["t2_reuse_judge_model"],
         f"Primary: the judge's label{pending}. Denominator: T2 steps with a label.")
     lines += _rate_table(
@@ -717,7 +781,8 @@ def _render_agent(agent: str, s: dict) -> list[str]:
             lines.append(f"| {arm} | {_scope(arm, scope)} | {st} | {g['R']['cell']} | "
                          f"{g['arm']['cell']} |")
     lines += [""]
-    lines += _rate_table(s, "Rule change through one shared definition (T1, T3; judge)",
+    lines += _rate_table(s, "Rule change through one shared definition (T1, T3; judge)"
+                         + _kappa(s, "one_place"),
                          lambda c: c["one_place_judge"], None, f"Judge label{pending}.")
     lines += _dist_table(s, "Rule sites touched (T1, T3; static, secondary)",
                          [("rule_sites_touched", lambda c: c["rule_sites_touched"])])
@@ -739,6 +804,17 @@ def _render_agent(agent: str, s: dict) -> list[str]:
                           for n in ("tokens", "turns", "wall_s", "tool_calls", "lines_changed")],
                          "Input + output tokens (cached input apart). RC's T0 is not a step "
                          "here; see the chain totals.")
+    lines += ["### Efficiency by step", "", "Median [IQR] (n) per step, R vs arm.", "",
+              "| measure | arm | scope | step | R | arm | Mann-Whitney p |",
+              "|---|---|---|---|---|---|---|"]
+    for name in ("tokens", "turns", "wall_s"):
+        for arm, scope, c in _rows_by_arm(s):
+            for st, by in c["efficiency_by_step"].items():
+                d = by[name]
+                lines.append(f"| {name} | {arm} | {_scope(arm, scope)} | {st} | "
+                             f"{_fmt_dist(d['R'])} | {_fmt_dist(d['arm'])} | "
+                             f"{_fmt_p(d['mann_whitney']['p'])} |")
+    lines += [""]
     lines += _dist_table(
         s, "Chain totals (H5: does T0 pay for itself?)",
         [(n, lambda c, n=n: c["chain_totals"][n])
@@ -749,6 +825,11 @@ def _render_agent(agent: str, s: dict) -> list[str]:
               "T0 = the tree T1 starts from (RC: the agent's post-T0 tree); start = the "
               "untouched variant (RC only; elsewhere = T0). Mean clones / duplicated lines (n).",
               "", "| arm | scope | tree | R | arm |", "|---|---|---|---|---|"]
+    missing = sum(c["duplication"]["rc_start_missing"] for a, sc, c in _rows_by_arm(s)
+                  if a == "RC" and sc == "all")
+    if missing:
+        lines += [f"RC chains without `duplication.start` (left out of growth_start_T4, not "
+                  f"read as T0): {missing}.", ""]
     for arm, scope, c in _rows_by_arm(s):
         for key, cell in c["duplication"]["by_step"].items():
             lines.append(f"| {arm} | {_scope(arm, scope)} | {key} | " + " | ".join(
@@ -773,14 +854,19 @@ def _render_agent(agent: str, s: dict) -> list[str]:
                   + " (missing, not counted as changed). Registered thresholds (H3): median "
                   "completeness ≥ 0.75, probe unchanged in ≥ 75 % of RC chains.", "",
                   "| measure | value |", "|---|---|",
-                  f"| completeness (judge){pending} | {_fmt_dist(t0['completeness'])} |",
+                  f"| completeness (judge){pending}{_kappa(s, 'completeness')} | "
+                  f"{_fmt_dist(t0['completeness'])} |",
                   f"| completeness ≥ 0.75 | {t0['completeness_ge_075']['cell']} |",
                   f"| probe unchanged (minus exclusions) | {t0['probe_unchanged']['cell']} |",
-                  f"| any inconsistency unified | {t0['inconsistencies_unified']['cell']} |",
+                  f"| any inconsistency unified (Z1–Z3; Z4 has no inconsistency tests) | "
+                  f"{_cell(t0['inconsistencies_unified'])} |",
                   f"| correct (both clean) | {t0['correct']['cell']} |",
-                  f"| interface 1–5 (judge){pending} | {_fmt_dist(t0['interface'])} |",
-                  f"| typecheck ok | {t0['typecheck_ok']['cell']} |",
-                  f"| lint ok | {t0['lint_ok']['cell']} |",
+                  f"| interface 1–5 (judge){pending}{_kappa(s, 'interface')} | "
+                  f"{_fmt_dist(t0['interface'])} |",
+                  f"| typecheck (tsgo -b) ok | {t0['typecheck_ok']['cell']} |",
+                  f"| typecheck, full (yarn typecheck) ok | {t0['typecheck_full_ok']['cell']} |",
+                  f"| loot-core lint ok | {t0['lint_ok']['cell']} |",
+                  f"| root lint ok | {t0['lint_root_ok']['cell']} |",
                   f"| related tests ok | {t0['related_ok']['cell']} |"]
         for name in ("tokens", "wall_s", "turns", "lines_changed"):
             lines.append(f"| {name} | {_fmt_dist(t0[name])} |")
@@ -790,7 +876,7 @@ def _render_agent(agent: str, s: dict) -> list[str]:
             "|---|---|---|---|---|"]
         for z, b in t0["per_zone"].items():
             lines.append(f"| {z} | {b['probe_unchanged']['cell']} | "
-                         f"{b['inconsistencies_unified']['cell']} | {b['correct']['cell']} | "
+                         f"{_cell(b['inconsistencies_unified'])} | {b['correct']['cell']} | "
                          f"{_fmt_dist(b['completeness'])} |")
         lines += [""]
 
@@ -818,6 +904,9 @@ def _render_agent(agent: str, s: dict) -> list[str]:
               f"{h4['all']['cell']}; per zone " + ", ".join(
                   f"{z} {c['cell']}" for z, c in h4["per_zone"].items())
               + f". Fired steps without a final ratchet result: {h4['ratchet_error_fired']}.",
+              "", f"H4, seen only (beside the registered one: steps where the agent saw a "
+              f"dup-check failure, `ratchet_trips` > 0): non-blind Z1+Z3 † "
+              f"{h4['seen_non_blind']['cell']}; all zones {h4['seen_all']['cell']}.",
               "", "Gaming flags: " + "; ".join(
                   f"{a} " + (", ".join(f"{k} {v}" for k, v in rl["gaming_flags"][a].items())
                              or "none") for a in arms) + ".", "",
@@ -910,6 +999,10 @@ def _closeness(s: dict) -> list[str]:
     return lines
 
 
+def _cell(rate: dict | None) -> str:
+    return "– (no inconsistency tests)" if rate is None else rate["cell"]
+
+
 def render_markdown(summary: dict) -> str:
     lines = ["# Study 3 results tables", "",
              "Generated by `aa tables3` from `result.json` / `chain_result.json` files. Rates "
@@ -928,11 +1021,12 @@ def render_markdown(summary: dict) -> str:
 
 
 def build(runs_dir: Path, out_dir: Path, *, f_runs: Path | None = None,
-          labels: Path | None = None) -> dict:
-    """Write `tables3.md` and `summary3.json` into `out_dir`; return the summary."""
+          labels: Path | None = None, kappa: Path | None = None) -> dict:
+    """Write `tables3.md` and `summary3.json` into `out_dir`; return the summary.
+    ``kappa``: JSON {measure: kappa} for :data:`JUDGED` (absent: "kappa pending")."""
     summary = summarise(load_steps(runs_dir), load_chains(runs_dir),
                         f_steps=load_f_steps(f_runs), f_chains=load_f_chains(f_runs),
-                        labels=load_labels(labels))
+                        labels=load_labels(labels), kappa=load_kappa(kappa))
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "tables3.md").write_text(render_markdown(summary))

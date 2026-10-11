@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,11 @@ from pathlib import Path
 import pytest
 
 from aa import chain_runner as cr
+
+
+def untagged(name: str) -> str:
+    """A container name without its runs-root tag."""
+    return re.sub(r"^(aa\d)-[0-9a-f]{6}-", r"\1-", name)
 from aa import runner
 from aa.chains import ChainError, list_zones, load_chain
 
@@ -324,7 +330,7 @@ def test_chains_are_isolated(env):
     assert "CHAIN-Y" in t2_f["src/a.ts"] and "CHAIN-X" not in t2_f["src/a.ts"]
     dirs = {cr.chain_dir("claude", c, "Z1", i, env["runs"]) for c, i in (("R", 0), ("R", 1), ("F", 0))}
     assert len(dirs) == 3 and all((d / "T2" / "agent.json").exists() for d in dirs)
-    names = [e["name"] for e in env["seen"]]
+    names = [untagged(e["name"]) for e in env["seen"]]
     assert names[0] == "aa2-claude-r-z1-0-t1" and names[2] == "aa2-claude-r-z1-1-t1"
 
 
@@ -528,7 +534,7 @@ def test_rc_t0_limits_and_indices(env):
     assert t1["limits"] == {"wall_s": 60, "turns": 60} and t1["step_index"] == 0
     assert t2["step_index"] == 1 and t0["study"] == t1["study"] == 3
     assert [(e["wall"], e["turns"]) for e in env["seen"]] == [(2400, 90), (60, 60), (60, 60)]
-    assert [e["name"] for e in env["seen"]] == ["aa3-claude-rc-z1-0-t0", "aa3-claude-rc-z1-0-t1",
+    assert [untagged(e["name"]) for e in env["seen"]] == ["aa3-claude-rc-z1-0-t0", "aa3-claude-rc-z1-0-t1",
                                                 "aa3-claude-rc-z1-0-t2"]
     chain = json.loads((cdir / "chain.json").read_text())
     assert chain["steps"] == {"T0": "ok", "T1": "ok", "T2": "ok"}
@@ -599,7 +605,7 @@ def test_study3_chains_isolated_per_agent_arm_zone_chain(env):
         if e["name"].endswith("-t1") and "-rc-z1-" in e["name"]:
             assert tree_of(e["ctr"])["src/a.ts"].count("RC-T0") == 1
     # the R chain never saw RC's T0
-    r_t1 = next(e for e in env["seen"] if e["name"] == "aa3-claude-r-z1-0-t1")
+    r_t1 = next(e for e in env["seen"] if untagged(e["name"]) == "aa3-claude-r-z1-0-t1")
     assert "RC-T0" not in tree_of(r_t1["ctr"])["src/a.ts"]
     assert not env["runs"].exists()  # study 3 never writes into runs2
 
@@ -733,13 +739,35 @@ def test_queue3_rotates_arm_order_by_chain_index():
     arms = list(cr.ARMS)
     assert arms == ["R", "RG", "RL", "RC"]
     for i in range(8):
-        for z in ("Z1", "Z2"):
+        for zi, z in enumerate(("Z1", "Z2")):
             order = [j.cond for j in q if j.chain_idx == i and j.zone == z]
-            assert order == [arms[(i + k) % 4] for k in range(4)]
+            # amendment 2026-10-11e: offset by the zone index too
+            assert order == [arms[(i + k + zi) % 4] for k in range(4)]
     firsts = [q[k].cond for k in range(0, len(q), 4)]
     assert {a: firsts.count(a) for a in arms} == {a: 4 for a in arms}  # each first equally
     assert q[:4] == [cr.ChainJob("claude", a, "Z1", 0) for a in ("R", "RG", "RL", "RC")]
     assert [j.cond for j in q[8:12]] == ["RG", "RL", "RC", "R"]  # chain 1, Z1
+
+
+def test_queue3_pilot_each_arm_first_in_one_zone():
+    """Spec amendment 2026-10-11e: with one chain per cell (the pilot) every zone used to
+    run R, RG, RL, RC in the same order; offsetting by the zone index makes each arm
+    first in exactly one zone."""
+    q = cr.build_chain_queue3("claude", list(cr.ARMS), ["Z1", "Z2", "Z3", "Z4"], [0])
+    firsts = {z: next(j.cond for j in q if j.zone == z) for z in ("Z1", "Z2", "Z3", "Z4")}
+    assert firsts == {"Z1": "R", "Z2": "RG", "Z3": "RL", "Z4": "RC"}
+    # the zone index is the zone's own (Z3 alone still starts at RL), not its list position
+    q3 = cr.build_chain_queue3("claude", list(cr.ARMS), ["Z3"], [0])
+    assert [j.cond for j in q3] == ["RL", "RC", "R", "RG"]
+
+
+def test_queue3_balanced_over_eight_chains_per_zone():
+    q = cr.build_chain_queue3("codex", list(cr.ARMS), ["Z1", "Z2", "Z3", "Z4"], range(8))
+    for z in ("Z1", "Z2", "Z3", "Z4"):
+        for pos in range(4):
+            at = [[j.cond for j in q if j.chain_idx == i and j.zone == z][pos]
+                  for i in range(8)]
+            assert {a: at.count(a) for a in cr.ARMS} == {a: 2 for a in cr.ARMS}, (z, pos)
 
 
 def test_queue3_subset_and_validation():
@@ -889,3 +917,17 @@ def test_gitattributes_change_still_carries_exactly(env):
     assert recs[0]["git_hiding"]["gitattributes_changed"] == [".gitattributes"]
     # the working files are untouched by the renormalization (only the index is)
     assert (env["seen"][1]["ctr"] / "src" / "crlf.txt").read_bytes() == b"one\r\ntwo\r\n"
+
+
+def test_container_names_carry_the_runs_root_tag(tmp_path):
+    a = cr.container_name("claude", "RC", "Z1", 0, "T0", 3, runs_root=tmp_path / "runs3")
+    b = cr.container_name("claude", "RC", "Z1", 0, "T0", 3, runs_root=tmp_path / "runs3-pilot")
+    assert a != b and untagged(a) == untagged(b) == "aa3-claude-rc-z1-0-t0"
+    assert cr.root_tag(tmp_path / "runs3") in a
+
+
+def test_runner_uses_the_runs_root_tag(env):
+    make_chain(env["tasks"], "Z1", ["DO APPEND src/a.ts // T1"])
+    assert run(env, chain=0).status == "ok"
+    assert env["seen"][0]["name"] == cr.container_name(
+        "claude", "R", "Z1", 0, "T1", 2, runs_root=env["runs"])

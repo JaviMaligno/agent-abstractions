@@ -330,6 +330,25 @@ def test_t0_related_compare():
     assert not t0_related_compare(base, None, 1)["ok"]
     assert not t0_related_compare(None, rep(f__a="passed"), 0)["ok"]
     assert not t0_related_compare(base, {"testResults": []}, 0)["ok"]   # ran nothing
+    # a failure (or a test gone) that passes when its file is run again alone: flaky,
+    # not counted; one that fails again still counts
+    flaky = t0_related_compare(base, rep(f__a="failed", f__b="failed"), 1,
+                               retry=rep(f__a="passed", f__b="failed"))
+    assert flaky["ok"] and flaky["flaky"] == ["src/server/x/impl.test.ts::a"]
+    assert flaky["new_failures"] == []
+    again = t0_related_compare(base, rep(f__a="failed", f__b="failed"), 1,
+                               retry=rep(f__a="failed", f__b="failed"))
+    assert not again["ok"] and again["new_failures"] == ["src/server/x/impl.test.ts::a"]
+    assert again["flaky"] == []
+
+
+def test_related_retry_line_runs_only_after_a_failure():
+    import subprocess as sp
+
+    from aa.chains import t0_related_retry_line
+    line = t0_related_retry_line()
+    assert line.startswith("if [ -s /out/related_rc ]") and "related_retry.json" in line
+    assert sp.run(["bash", "-n", "-c", line]).returncode == 0
 
 
 def test_t0_reference_verdict():

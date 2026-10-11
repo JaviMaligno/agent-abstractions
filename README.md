@@ -59,11 +59,13 @@ an image change.
 uv run aa image build-study3        # R, RG, RL, RC rebuilt together, verified;
                                     # image ids + checks -> out/study3/images.json
 uv run aa chain run --agent claude --study 3 --pilot --chains 1   # -> runs3-pilot/
-uv run aa chain run --agent claude --study 3 --workers 3          # -> runs3/
+uv run aa chain run --agent claude --study 3                      # -> runs3/ (2 chains at once)
 uv run aa chain run-one --agent haiku --cond RC --zone Z3 --step T0
+uv run aa chain evaluate --all --study 3 --pilot                  # runs3-pilot/; T0 evals run alone
+uv run aa chain packets --study 3                                # blind packets, trees, batches -> work/review3
 ```
 
-Study 3 chains interleave the arms per agent (chain `i`, arm order
-`ARMS[(i + k) % 4]`); an RC chain runs T0 (40 min / 90 turns) and carries its tree into
+Study 3 chains interleave the arms per agent (chain `i`, zone `z`, arm order
+`ARMS[(i + k + z) % 4]`, spec amendment 2026-10-11e); an RC chain runs T0 (40 min / 90 turns) and carries its tree into
 T1. `--runs` is resolved to an absolute path; study-2 invocations (`--conds R,F`, the
 default) still write to `runs2/` exactly as before.

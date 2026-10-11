@@ -174,5 +174,17 @@ from its T0 tree; T0..T4 secondary; T0 packets with `sites.json`), `work/review3
 - [ ] Pilot: 1 chain per zone × arm × agent → `runs3-pilot/` (≈204 steps). Checks per spec
   §9; read traces of every 0 %/100 % cell; `docs/study3-pilot-report.md`.
 - [ ] Estimate (time + quota) → Javier's go.
-- [ ] Full run (agents sequential, interleaved arms, `--workers 3`), evaluate, `aa tables3`,
+- [ ] Full run (agents sequential, interleaved arms, `--workers 2`), evaluate, `aa tables3`,
   design review, `docs/results-study3.md`.
+
+> **Note 2026-10-11 (pre-pilot review):** the full run uses `--workers 2` (was
+> `--workers 3`), now the study-3 default of `aa chain run`: the 6 GB Docker VM holds two
+> loot-core containers at most. `aa chain evaluate --study 3` (or `--pilot`) reads
+> runs3/ (runs3-pilot/) and runs each RC T0 evaluation alone. Arm order is
+> `ARMS[(i + k + z) % 4]` (spec amendment 2026-10-11e).
+
+> **Note 2026-10-11 (review of the pre-pilot fixes and Task 7):** design-review packets
+> carry no pre-image (one neutral repository, one commit per packet, named in
+> `tree.txt`); a batch holds at most one packet per chain; `aa chain packets --study 3`
+> runs the study-3 exporter; T0 related tests retry failing files once (spec amendment
+> 2026-10-11f).

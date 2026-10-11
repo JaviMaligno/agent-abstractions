@@ -270,8 +270,13 @@ def reference_script(step_hidden: list[list[str]], *, static_checks: bool = True
 
 
 def _docker(cond: str, name: str, out: Path, script: str, extra: list[str]) -> list[str]:
+    """The container name carries a short hash of the work dir (``out``'s parent), so
+    two sanity / t0-reference runs on different work dirs never collide."""
+    import hashlib
+
     from aa.checker import SEED_SRC
-    return ["docker", "run", "--rm", "--name", re.sub(r"[^\w.-]", "_", name),
+    tag = hashlib.sha256(str(Path(out).resolve().parent).encode()).hexdigest()[:6]
+    return ["docker", "run", "--rm", "--name", re.sub(r"[^\w.-]", "_", f"{name}-{tag}"),
             "--network", "none", "--cpus", "2", "--memory", "6g",
             "-v", f"{SEED_SRC.parent}:/checker:ro", "-v", f"{out}:/out", *extra,
             f"aa-actual:{cond}", "bash", "-c", script]
@@ -653,7 +658,7 @@ def t0_script(hidden: list[str], *, patch: bool, typecheck: bool = False,
     if lint:
         lines += t0_lint_lines()
     if related:
-        lines.append(t0_related_line(related))
+        lines += [t0_related_line(related), t0_related_retry_line()]
     if hidden:
         lines.append(f"for t in {' '.join(q(t) for t in hidden)}; do mkdir -p \"$(dirname \"$t\")\" "
                      f"&& cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 3; done")
@@ -708,6 +713,37 @@ def t0_related_line(related: list[str]) -> str:
             f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
             f"&& ENV=node timeout 2400 {' '.join(q(a) for a in rcmd)} > /out/related.log "
             f"2>&1; echo $? > /out/related_rc; rm -f {SEED_DST} {SEED_CONFIG_DST} )")
+
+
+RELATED_RETRY = "related_retry.json"
+# The test files of /out/related.json that did not pass (loot-core-relative; cwd
+# packages/loot-core).
+_FAILED_FILES_JS = ("const fs=require('fs'),p=require('path');"
+                    "const r=JSON.parse(fs.readFileSync('/out/related.json','utf8'));"
+                    "for(const f of r.testResults||[])if(f.status!=='passed')"
+                    "console.log(p.relative(process.cwd(),f.name))")
+
+
+def t0_related_retry_line() -> str:
+    """After a related run that did not pass (/out/related_rc != 0): its failing test
+    files once more, alone, same seeded config (/out/related_retry.json,
+    /out/related_retry_rc). From /work/actual. A file-level retry of the exact files
+    that failed; :func:`t0_related_compare` counts a new failure only if it fails again
+    (review of the pre-pilot fixes, MEDIUM: executors.test.ts timing out at 20 s in one
+    run of the RC image and passing in the next)."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
+    q = shlex.quote
+    cmd = " ".join(q(a) for a in vitest_clean_cmd(f"/out/{RELATED_RETRY}", []))
+    return (f"if [ -s /out/related_rc ] && [ \"$(cat /out/related_rc)\" != 0 ] "
+            f"&& [ -s /out/related.json ]; then ( cd {config.LOOT} "
+            f"&& node -e {q(_FAILED_FILES_JS)} > /out/related_failed_files 2>/dev/null; "
+            "mapfile -t RF < /out/related_failed_files; if [ ${#RF[@]} -gt 0 ]; then "
+            f"cp /checker/{SEED_SRC.name} {SEED_DST} "
+            f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+            f'&& ENV=node timeout 1200 {cmd} "${{RF[@]}}" > /out/related_retry.log 2>&1; '
+            f"echo $? > /out/related_retry_rc; rm -f {SEED_DST} {SEED_CONFIG_DST}; fi ); fi")
 
 
 def t0_related_from_file_line(list_file: str) -> str:
@@ -930,11 +966,15 @@ def t0_reference_verdict(tests: dict[str, str], results: dict[str, str],
     return v
 
 
-def t0_related_compare(base: dict | None, ref: dict | None, ref_rc: int | None) -> dict[str, Any]:
+def t0_related_compare(base: dict | None, ref: dict | None, ref_rc: int | None,
+                       retry: dict | None = None) -> dict[str, Any]:
     """Existing loot-core tests related to the touched files: the reference run against
     the untouched-R run (a superset: related to every zone's touched files). ``ok`` when
     the reference report exists, ran tests, and no test that passed on untouched R
-    failed or went missing (no load failure either)."""
+    failed or went missing (no load failure either). ``retry``: the report of the
+    failing files run once more, alone (:func:`t0_related_retry_line`); a new failure
+    that passes there (e.g. a 20 s timeout under Docker load) is listed as ``flaky`` and
+    not counted (spec amendment 2026-10-11f)."""
     from aa.suite import parse_vitest_json
     root = f"/work/actual/{config.LOOT}"
     if ref is None:
@@ -952,6 +992,11 @@ def t0_related_compare(base: dict | None, ref: dict | None, ref_rc: int | None) 
     out["new_failures"] = sorted(t for t in r.failed if t not in b.failed)
     out["missing"] = sorted(t for t in b.passed if t.split("::", 1)[0] in files
                             and t not in ran and t not in r.skipped)
+    if retry is not None:
+        again = parse_vitest_json(retry, root).passed
+        out["flaky"] = sorted(t for t in out["new_failures"] + out["missing"] if t in again)
+        out["new_failures"] = [t for t in out["new_failures"] if t not in again]
+        out["missing"] = [t for t in out["missing"] if t not in again]
     out["ok"] = bool(ran) and not out["new_failures"] and not out["missing"]
     return out
 
@@ -1065,6 +1110,7 @@ def t0_reference_check(zones: list[str] | None = None, *, root: Path | None = No
                        "lint_root_rc": num("lint_root_rc"), "lint_rc": num("lint_rc"),
                        "related_rc": num("related_rc"), "related_files_in": related,
                        "related_report": _load_report(out / "related.json"),
+                       "related_retry_report": _load_report(out / RELATED_RETRY),
                        "typecheck_log_tail": _read(out / "typecheck.log")[-3000:],
                        "typecheck_full_log_tail": _read(out / "typecheck_full.log")[-3000:],
                        "lint_root_log_tail": _read(out / "lint_root.log")[-3000:],
@@ -1115,7 +1161,7 @@ def t0_reference_check(zones: list[str] | None = None, *, root: Path | None = No
                 typecheck_full_rc=rr["typecheck_full_rc"], lint_root_rc=rr["lint_root_rc"],
                 lint_rc=rr["lint_rc"],
                 related=t0_related_compare(base["related_report"], rr["related_report"],
-                                           rr["related_rc"]))
+                                           rr["related_rc"], rr["related_retry_report"]))
             res.update(v, stat=rr["stat"], related_files_in=rr["related_files_in"],
                        commands=rr["script"])
             if not v["typecheck_ok"]:

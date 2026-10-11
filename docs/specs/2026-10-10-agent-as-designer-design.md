@@ -508,3 +508,100 @@ agent tree; flags from both merged), so a `tree.tar` fallback step whose `diff.p
 missed a change is still flagged. Without `start.json` or a carry record, RC's T1 is an
 evaluation setup error rather than an image start (it starts from T0's tree; the runner
 always writes the plan, so this was latent).
+
+## Amendment 2026-10-11e: arm rotation offset by zone, pre-pilot table and concurrency fixes (§§2, 7, 9), before any pilot
+
+Registered with the pre-pilot fixes of the final review of plan Tasks 1-6, before any
+study-3 agent run (no pilot, no `runs3/`, no `runs3-pilot/`); no study-3 outcome was seen.
+
+**Arm order (§2).** The scheduler rotated the arms by chain index only
+(`ARMS[(i + k) % 4]`), so with one chain per cell (the pilot, §9) every zone ran R, RG,
+RL, RC in the same order: R always first, RC always last within each (chain, zone). Now
+the rotation is also offset by the zone's own index (`Z<n>` → n − 1; a subset of zones
+keeps each zone's offset): chain `i`, zone `z` runs `ARMS[(i + k + z) % 4]`, k = 0..3. In
+the pilot each arm runs first in exactly one zone (Z1 R, Z2 RG, Z3 RL, Z4 RC); over the
+8 chains of the full run every arm still takes every position twice in every zone
+(`aa.chain_runner.build_chain_queue3`, tests in `tests/test_chain_runner.py`).
+
+**Tables (§7, plan Task 6), descriptive refinements, no hypothesis changed.**
+- T0's pooled "any inconsistency unified" is over Z1–Z3; Z4 has no inconsistency tests
+  (its value is always empty) and is shown apart, not pooled as a pass.
+- T0's typecheck (both), lint (loot-core and root) and related-tests rates keep the
+  checks that ran in an evaluation with a non-fatal `eval_error`, as amendment 2026-10-11d
+  states; H3's probe and inconsistency rates still treat such steps as missing.
+- An RC chain without `duplication.start` is missing for the start-based duplication
+  growth (and counted), never read as its T0 tree.
+- Efficiency is reported per step (T1..T4) as well as pooled over T1–T4.
+- Beside the registered H4 (steps where the ratchet fired: seen by the agent or on the
+  final tree), a seen-only H4 (`ratchet_trips` > 0), descriptive.
+- Every judge-based row (T2 reuse, one shared definition, completeness, interface) says
+  "kappa pending" until the inter-judge kappa is supplied (`aa tables3 --kappa`): kappa
+  comes before any comparison (§8).
+
+**Concurrency (no effect on measures).** `aa chain run` defaults to 2 chains in parallel
+in study 3 (3 in study 2, unchanged); `aa chain evaluate` admits an RC T0 evaluation
+(its untouched-R reference run and its container) exclusively, never beside another
+evaluator container, since two T0-sized containers exhaust the 6 GB Docker VM.
+`aa chain evaluate` / `packets` take the runs dir from `--study` (runs3/, `--pilot`
+runs3-pilot/) when `--runs` is not given, and evaluator container names carry a short
+hash of the runs root, so runs3, runs3-pilot and test trees never collide.
+
+## Amendment 2026-10-11f: design-review blinding, related-test retry, CLI guards (§§3, 7, 9), before any pilot
+
+Registered with the fixes of an independent review of the pre-pilot fixes and plan Task 7,
+before any study-3 agent run (no pilot, no `runs3/`, no `runs3-pilot/`) and before any
+study-3 packet is judged; no study-3 outcome was seen.
+
+**Design-review packets (§7; rubric study-3 addendum, amended the same day).**
+- *Per-packet trees (review, HIGH).* RC's chain packet (H1 primary) and RC's T1 step
+  packet carried T0's tree as a non-empty pre-image, with a `tree.txt` saying to apply
+  it, where every R/RG/RL chain and T1 packet had an empty one (dry run on study-2 data:
+  96/96 empty vs 4/4 RC non-empty): the packet's form marked it as RC. Now no packet ships
+  a pre-image: `aa.review3.PacketTrees` applies each packet's sanitised pre-image to its
+  base tree in one neutral bare repository, one parentless commit per packet (fixed date,
+  packet id as message), and every `tree.txt` names that repository and the packet's
+  commit in the same form. The T0 refactor's *content* in RC's trees remains (inherent).
+- *Batches (review, HIGH).* An RC chain's `t0` and `chain_full` packets could land in
+  the same batch. Now a batch holds at most one packet per chain (agent, arm, zone,
+  chain): first fit in the seeded shuffled order.
+- *Sanitising (review, LOW).* Lines naming AGENTS.md, a duplication lint/check/ratchet,
+  jscpd or dup-check, and common paraphrases of the RG rule are redacted, and the leak
+  scan flags them; any `AGENTS.md` section is stripped. `package.json` is no longer
+  stripped in every arm (it hid legitimate dependency changes): its dup-check lines are
+  redacted, and the section is stripped only when the redacted section cannot apply to
+  the neutral base (`package_json_stripped` in the mapping).
+- *Kappa first (review, LOW).* `scripts/study3_design_review.py` writes the flat kappa
+  JSON `aa tables3 --kappa` reads (`out/study3/design-kappa.json`) and writes the labels
+  and H1 tables only once the second judge has scored the whole planned second sample
+  (`batches.json`); `aa tables3 --kappa` rejects a file with no judged measure (it
+  silently printed "kappa pending").
+- `aa chain packets --study 3` runs the study-3 exporter (`aa.review3`) into
+  `work/review3`; it ran study 2's exporter into study 3's paths, overwriting the blinded
+  mapping.
+
+**T0 related tests: one retry of failing files (§3 checks, review MEDIUM).** In one run
+of `tests/test_chain_eval3_docker.py` the RC image's T0 evaluation timed out three tests of
+`src/server/aql/schema/executors.test.ts` at 20 s, which counted as new related-test
+failures (`related_ok = false`) for seeds that do not touch that code. Re-run with no
+other container: both seeds pass (2 passed). In the reference re-run below (one
+container, host CPU busy with other test processes) the same tests timed out at 20 s in
+untouched R (3) and in Z1's reference (2), and passed when the file ran again alone (5/5).
+The timeouts are load, not the tree. Now, when the related run does not pass, its failing test files run once more,
+alone, same seeded config (`aa.chains.t0_related_retry_line`, `/out/related_retry.json`);
+a new failure (or missing test) that passes in the retry is reported as `flaky` and not
+counted; one that fails again still counts. Same rule in `aa chain t0-reference` and in
+the study-3 T0 evaluation. Typecheck, lint, probe and inconsistency tests are unchanged.
+
+**T0 references re-checked on the current R image (review MEDIUM).** The pre-pilot
+rebuild left `tasks3/Z*/T0/reference_check.json` recording image `a2f09e9`; `aa chain
+t0-reference` re-run in place on `aa-actual:R` = `f9bfc01`: Z1-Z4 all `ok` (typecheck,
+lint, inconsistency tests, related tests with no new failure, probe minus exclusions
+unchanged, leak audit clean); Z1's related run went through the retry (`flaky: []`: the
+two timed-out tests were also untouched-R failures, so not new). Known limit: a test
+that times out in the cached untouched-R run is a base failure and cannot count as new
+in that run (sensitivity, not a false failure).
+
+**Guards (review, LOW).** `--pilot` without `--study` is an error (it read
+runs2-pilot/). Agent-run container names (`aa3-<tag>-…`) and t0-sanity / t0-reference
+container names carry a short hash of their runs root / work dir, as the evaluator's
+already did.

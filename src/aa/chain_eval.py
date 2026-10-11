@@ -82,8 +82,10 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -447,6 +449,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     ]
     if t0:  # existing tests related to the touched sources, before any hidden test is in place
         lines.append(f"( cd /work/actual && {chain_tasks.t0_related_from_file_line('/out/related_files')} )")
+        lines.append(f"( cd /work/actual && {chain_tasks.t0_related_retry_line()} )")
     if hidden_tests:  # hidden tests of steps 1..k: whatever is at those paths goes, the staged copy wins
         lines.append(
             f"( cd /work/actual && for t in {' '.join(q(t) for t in hidden_tests)}; do "
@@ -466,11 +469,19 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     return "\n".join(lines) + "\n"
 
 
+def runs_root_tag(step_dir: Path) -> str:
+    """Short hash of a step dir's runs root (``<root>/<agent>/<cond>/<zone>/<chain>/<step>``),
+    so evaluator containers of runs3, runs3-pilot and a pytest tree never share a name."""
+    root = Path(step_dir).resolve().parents[4]
+    return hashlib.sha256(str(root).encode()).hexdigest()[:6]
+
+
 def chain_eval_docker_argv(cond: str, step_dir: Path, out_dir: Path, script: str,
                            checker_dir: Path = SEED_SRC.parent,
                            extra: Iterable[str] = ()) -> list[str]:
-    """``extra``: more ``docker run`` options (T0: the probe mount)."""
-    name = "aa-eval2-" + "-".join(step_dir.parts[-5:])
+    """``extra``: more ``docker run`` options (T0: the probe mount). The container name
+    carries the runs root's tag (:func:`runs_root_tag`) and the step's path."""
+    name = f"aa-eval2-{runs_root_tag(step_dir)}-" + "-".join(Path(step_dir).parts[-5:])
     return ["docker", "run", "--rm", "--name", re.sub(r"[^\w.-]", "_", name),
             "--network", "none", "--cpus", "2", "--memory", "6g",
             "-v", f"{step_dir.parent}:/chain:ro", "-v", f"{checker_dir}:/checker:ro",
@@ -854,6 +865,52 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
     return result
 
 
+class ContainerGate:
+    """Shared / exclusive admission of evaluator containers (writer-preferring). T1-T4
+    containers enter shared (``aa chain evaluate --workers`` of them at once); RC's T0
+    evaluation (its untouched-R reference run and its container, both as heavy as
+    ``aa chain t0-reference``, which runs out of memory two at a time in the 6 GB Docker
+    VM) enters exclusive: it waits for running containers and none starts beside it."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._shared = 0
+        self._writer = False
+        self._waiting = 0
+
+    @contextmanager
+    def shared(self):
+        with self._cond:
+            while self._writer or self._waiting:
+                self._cond.wait()
+            self._shared += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._shared -= 1
+                self._cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        with self._cond:
+            self._waiting += 1
+            while self._writer or self._shared:
+                self._cond.wait()
+            self._waiting -= 1
+            self._writer = True
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._writer = False
+                self._cond.notify_all()
+
+
+# One gate per process: every evaluation of this process (evaluate_all's workers)
+GATE = ContainerGate()
+
+
 def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
                   execute: Executor = docker_execute,
                   checker_dir: Path = SEED_SRC.parent, t0_root: Path | None = None,
@@ -873,9 +930,10 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
     if status == "infra":
         return None
     if _step_id(meta["step"]) == chain_tasks.T0_ID:
-        return ce3.evaluate_t0_step(step_dir, tasks_root=tasks_root, execute=execute,
-                                    checker_dir=checker_dir, t0_root=t0_root,
-                                    reference=t0_reference, tests=tests)
+        with GATE.exclusive():  # T0 runs alone (reference + its container)
+            return ce3.evaluate_t0_step(step_dir, tasks_root=tasks_root, execute=execute,
+                                        checker_dir=checker_dir, t0_root=t0_root,
+                                        reference=t0_reference, tests=tests)
     study3 = ce3.is_study3(meta)
     transcript = _read_text(step_dir / "transcript.jsonl").splitlines()
     diff_text = _read_text(step_dir / "diff.patch")
@@ -916,7 +974,8 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
             eval_dir = None
         else:
             try:
-                execute(argv, HOST_TIMEOUT_S)
+                with GATE.shared():
+                    execute(argv, HOST_TIMEOUT_S)
             except subprocess.TimeoutExpired:
                 eval_error = "eval_timeout"
             except Exception:  # docker missing / daemon down -> `container` below

@@ -1,16 +1,16 @@
 """Study 3 design review, step 1 (plan Task 7): blind packets for every study-3 arm plus
-the study-2 F chain packets, ONE seeded shuffled batch file over all of them, and the
-neutral base trees. No judge runs here (rubric: docs/design-review-rubric.md, study-3
+the study-2 F chain packets, ONE seeded shuffled batch file over all of them (at most one
+packet per chain in a batch), and the judges' trees (one neutral repository, one commit
+per packet). No judge runs here (rubric: docs/design-review-rubric.md, study-3
 addendum).
 
   uv run python scripts/study3_review_packets.py [--runs runs3] [--f-runs runs2]
-      [--out work/review3] [--mapping work/review3-mapping.json] [--trees]
+      [--out work/review3] [--mapping work/review3-mapping.json]
 
-Writes <out>/packets/<id>/, <out>/apply-check.json, <out>/batches.json and, with
---trees, <out>/trees/<neutral name>/; the mapping (packet id -> agent/arm/zone/chain/
+Writes <out>/packets/<id>/, <out>/apply-check.json, <out>/batches.json and
+<out>/trees/<neutral name>/ (bare); the mapping (packet id -> agent/arm/zone/chain/
 step) goes outside <out> and is never shown to judges."""
 import argparse
-import json
 import sys
 from collections import Counter
 from pathlib import Path
@@ -30,16 +30,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tasks", type=Path, default=TASKS2)
     ap.add_argument("--tasks3", type=Path, default=TASKS3)
     ap.add_argument("--seed", type=int, default=review3.SEED)
-    ap.add_argument("--trees", action="store_true", help="also build the neutral base trees")
     a = ap.parse_args(argv)
-    rep = review3.export_review_packets3(a.runs.resolve(), a.out, a.mapping,
-                                         f_runs=a.f_runs.resolve(), tasks_root=a.tasks,
-                                         tasks3_root=a.tasks3, variants_root=a.variants)
-    mapping = json.loads(a.mapping.read_text())
-    batches = review3.make_batches(mapping, seed=a.seed)
-    (a.out / "batches.json").write_text(json.dumps(batches, indent=1) + "\n")
-    if a.trees:
-        review3.build_base_trees(a.out, a.variants)
+    rep, mapping, batches = review3.export_and_batch(
+        a.runs.resolve(), a.out, a.mapping, f_runs=a.f_runs.resolve(), tasks_root=a.tasks,
+        tasks3_root=a.tasks3, variants_root=a.variants, seed=a.seed)
     kinds = Counter((m["cond"], m["kind"]) for m in mapping.values())
     for (cond, kind), n in sorted(kinds.items()):
         print(f"{cond}\t{kind}\t{n}")

@@ -1105,7 +1105,8 @@ def t0_outcome(eval_dir: Path, t0: chain_tasks.T0Task, reference: dict[str, Any]
     related = None
     if (eval_dir / "related_files").exists() and _read_text(eval_dir / "related_files").strip():
         related = chain_tasks.t0_related_compare(reference.get("suite"),
-                                                 _load(eval_dir / "related.json"), rc["related"])
+                                                 _load(eval_dir / "related.json"), rc["related"],
+                                                 _load(eval_dir / chain_tasks.RELATED_RETRY))
     return {
         "probe_changed_cases": kept, "probe_changed_raw": raw,
         "probe_unchanged": not kept,

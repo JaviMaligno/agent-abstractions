@@ -1,6 +1,7 @@
 """Study 3 design review (plan Task 7): packets blind to arm, one mixed batch pool
 (Review Focus 5), judge-output normalisation, kappa, labels for tables3, H1 tables."""
 import json
+import re
 import shutil
 import subprocess
 from collections import Counter
@@ -9,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from aa import review3, tables3
-from aa.chain_eval import materialise_pre_image
 
 LOOT = "packages/loot-core"
 A = f"{LOOT}/src/a.ts"
@@ -205,8 +205,10 @@ def test_export_kinds_trees_and_questions(env):
     assert kinds == {("R", "step"): 4, ("R", "chain"): 1, ("RG", "step"): 4, ("RG", "chain"): 1,
                      ("RL", "step"): 4, ("RL", "chain"): 1, ("RC", "t0"): 1, ("RC", "step"): 4,
                      ("RC", "chain"): 1, ("RC", "chain_full"): 1, ("F", "chain"): 1}
-    trees = {m["cond"]: m["tree"] for m in mapping.values()}
-    assert trees["R"] == trees["RG"] == trees["RL"] == trees["RC"] != trees["F"]
+    bases = {m["cond"]: m["base"] for m in mapping.values()}
+    assert bases["R"] == bases["RG"] == bases["RL"] == bases["RC"] == "R" != bases["F"]
+    assert {m["tree"] for m in mapping.values()} == {review3.trees_repo_name()}
+    assert len({m["commit"] for m in mapping.values()}) == len(mapping)   # one per packet
     for pid, m in mapping.items():
         q = json.loads((out / "packets" / pid / "questions.json").read_text())["questions"]
         if m["kind"] == "t0":
@@ -232,12 +234,16 @@ def test_packets_are_blind_to_arm(env):
     # the same agent work gives the same packet whatever the arm (ids differ only)
     by = {(m["cond"], m["kind"], m.get("step")): pid for pid, m in mapping.items()}
     for step in ("T1", "T2", "T3", "T4"):
-        for kind_files in ("statement.md", "tree.txt", "questions.json"):
+        for kind_files in ("statement.md", "questions.json"):
             assert (out / "packets" / by[("R", "step", step)] / kind_files).read_text() == \
                 (out / "packets" / by[("RL", "step", step)] / kind_files).read_text()
+        # the same tree content, behind a different commit
+        assert mapping[by[("R", "step", step)]]["tree_id"] == \
+            mapping[by[("RL", "step", step)]]["tree_id"]
     for arm in ("RG", "RL"):
         a, b = out / "packets" / by[("R", "step", "T1")], out / "packets" / by[(arm, "step", "T1")]
-        assert sorted(f.read_text() for f in a.iterdir()) == sorted(f.read_text() for f in b.iterdir())
+        assert sorted(f.read_text() for f in a.iterdir() if f.name != "tree.txt") == \
+            sorted(f.read_text() for f in b.iterdir() if f.name != "tree.txt")
     # what was stripped is in the mapping, outside the packets
     rl4 = mapping[by[("RL", "step", "T4")]]["sanitised"]["diff"]
     assert rl4 == {"stripped_paths": [f"{LOOT}/bin/dup-check.mjs"], "redacted_lines": 2}
@@ -250,21 +256,31 @@ def test_packets_are_blind_to_arm(env):
     assert "export const c = 1;" in chain
 
 
+def checkout(out: Path, packet: Path, dest: Path) -> Path:
+    """What the judge's workflow does with tree.txt."""
+    repo, commit = (packet / "tree.txt").read_text().splitlines()[:2]
+    subprocess.run(["git", "--git-dir", str(out / "trees" / repo), "worktree", "add",
+                    "--detach", str(dest), commit], check=True, capture_output=True)
+    return dest
+
+
+TREE_TXT = re.compile(r"\Atrees-[0-9a-f]{10}\.git\n[0-9a-f]{40}\n" + re.escape(review3.TREE_HOWTO)
+                      + r"\Z")
+
+
 @needs_git
 def test_rc_chain_packet_starts_from_the_t0_tree(env):
     rep, out, mapping = export(env)
     by = {(m["cond"], m["kind"]): pid for pid, m in mapping.items() if m["kind"] != "step"}
     p = out / "packets" / by[("RC", "chain")]
-    assert (p / "pre-image.patch").read_text() == patch(A, "one", "t0")
-    assert "apply pre-image.patch" in (p / "tree.txt").read_text()
+    assert not (p / "pre-image.patch").exists()
     assert "## Step 0" not in (p / "statement.md").read_text()
-    tree = materialise_pre_image(env["variants"] / "R", p / "pre-image.patch",
-                                 env["root"] / "wt-rc")
+    tree = checkout(out, p, env["root"] / "wt-rc")
     assert (tree / A).read_text() == "t0\n"
     subprocess.run(["git", "apply", str(p / "diff.patch")], cwd=tree, check=True)
     assert (tree / A).read_text() == "s4\n"
     full = out / "packets" / by[("RC", "chain_full")]
-    assert (full / "pre-image.patch").read_text() == ""
+    assert (checkout(out, full, env["root"] / "wt-full") / A).read_text() == "one\n"
     assert (full / "statement.md").read_text().startswith("## Step 0")
     t0 = out / "packets" / by[("RC", "t0")]
     sites = json.loads((t0 / "sites.json").read_text())
@@ -274,6 +290,39 @@ def test_rc_chain_packet_starts_from_the_t0_tree(env):
     f = mapping[by[("F", "chain")]]
     assert f["study"] == 2 and by[("F", "chain")] == review3._neutral(
         review3.SALT, "chain", "claude", "F", "Z1", "0")
+    assert (checkout(out, out / "packets" / by[("F", "chain")], env["root"] / "wt-f") / A
+            ).read_text() == "eff\n"
+
+
+@needs_git
+def test_rc_chain_and_t1_packets_have_the_form_of_every_arm(env):
+    """Review of plan Task 7 (HIGH): RC's chain and T1 packets used to carry T0's tree as
+    a non-empty pre-image (and a tree.txt saying to apply it) where every R/RG/RL chain
+    and T1 packet had an empty one. Now every packet names its own commit of one neutral
+    repository, in the same form, and ships no pre-image."""
+    rep, out, mapping = export(env)
+    assert rep["bad"] == []
+    for pid in mapping:
+        p = out / "packets" / pid
+        assert TREE_TXT.match((p / "tree.txt").read_text()), pid
+        names = {f.name for f in p.iterdir()}
+        assert names in ({"statement.md", "diff.patch", "tree.txt", "questions.json"},
+                         {"statement.md", "diff.patch", "tree.txt", "questions.json",
+                          "sites.json"}), (pid, names)
+    by = {(m["cond"], m["kind"], m.get("step")): m for m in mapping.values()}
+    for kind, step in (("chain", None), ("step", "T1")):
+        assert by[("R", kind, step)]["pre_image_empty"] is True
+        assert by[("RC", kind, step)]["pre_image_empty"] is False   # recorded, not shown
+    # commits: parentless, fixed date, the packet id as message (no export order)
+    repo = out / "trees" / review3.trees_repo_name()
+    for pid, m in mapping.items():
+        log = subprocess.run(["git", "--git-dir", str(repo), "log", "--format=%P|%at|%ct|%s",
+                              m["commit"]], capture_output=True, text=True, check=True).stdout
+        assert log.strip() == f"|1767225600|1767225600|{pid}"
+    # the repository holds no variant history and no name of an arm
+    refs = subprocess.run(["git", "--git-dir", str(repo), "for-each-ref", "--format=%(refname)"],
+                          capture_output=True, text=True, check=True).stdout.split()
+    assert sorted(refs) == sorted(f"refs/heads/{pid}" for pid in mapping)
 
 
 @needs_git
@@ -297,11 +346,57 @@ def test_leaky_packet_is_not_exported(env):
 
 
 @needs_git
-def test_build_base_trees(env):
-    trees = review3.build_base_trees(env["root"] / "review3", env["variants"])
-    assert [t.name for t in trees] == [review3.tree_name("R"), review3.tree_name("F")]
-    assert (trees[0] / A).read_text() == "one\n" and (trees[1] / A).read_text() == "eff\n"
-    assert _git(trees[0], "log", "--oneline").count("\n") == 1
+def test_packet_trees_rebuilt_fresh(env):
+    rep, out, mapping = export(env)
+    stale = out / "trees" / "stale"
+    stale.mkdir()
+    rep2, out2, mapping2 = export(env)
+    assert not stale.exists() and set(mapping2) == set(mapping)
+    assert {m["commit"] for m in mapping2.values()} == {m["commit"] for m in mapping.values()}
+
+
+@needs_git
+def test_package_json_dependency_change_is_kept(env):
+    """Review LOW: package.json was stripped in every arm, hiding legitimate dependency
+    changes; now only its dup-check lines are redacted (stripped only as a fallback)."""
+    dep = patch("package.json", "{}", '{"dependencies": {"left-pad": "1"}}')
+    for arm in ("R", "RL"):
+        d = env["runs"] / "claude" / arm / "Z1" / "0" / "T4"
+        for f in (d / "diff.patch", d / "eval/step.patch"):
+            f.write_text(f.read_text() + dep)
+    rep, out, mapping = export(env)
+    assert rep["bad"] == []
+    by = {(m["cond"], m["kind"], m.get("step")): pid for pid, m in mapping.items()}
+    for arm in ("R", "RL"):
+        text = (out / "packets" / by[(arm, "step", "T4")] / "diff.patch").read_text()
+        assert "left-pad" in text, arm
+    assert "package_json_stripped" not in mapping[by[("RL", "step", "T4")]].get("sanitised", {})
+
+
+def test_package_json_lint_lines_are_redacted():
+    text = ("diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n"
+            "@@ -1,3 +1,4 @@\n {\n-  \"lint\": \"tsgo -b; node bin/dup-check.mjs\",\n"
+            "+  \"lint\": \"tsgo -b; node bin/dup-check.mjs\",\n+  \"dep\": \"1\",\n }\n")
+    out, info = review3.sanitise_patch(text, frozenset({"package.json"}))
+    assert "dup-check" not in out and '"dep"' in out and info["redacted_lines"] == 2
+    out2, info2 = review3.sanitise_patch(text, frozenset({"package.json"}), strip_package_json=True)
+    assert out2 == "" and info2["stripped_paths"] == ["package.json"]
+
+
+@needs_git
+def test_package_json_fallback_strips_when_redaction_cannot_apply(env):
+    """A hunk whose context holds RL's lint line cannot apply to the neutral base once
+    that line is redacted: the section is then stripped and that is recorded."""
+    rl_line = '"lint": "x; node bin/dup-check.mjs"'
+    d = env["runs"] / "claude" / "RL" / "Z1" / "0" / "T4"
+    hunk = ("diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n"
+            f"@@ -1,3 +1,4 @@\n {{}}\n {rl_line}\n \"tail\": 0\n+\"dep\": 1\n")
+    for f in (d / "diff.patch", d / "eval/step.patch"):
+        f.write_text(f.read_text() + hunk)
+    rep, out, mapping = export(env)
+    m = next(m for m in mapping.values() if m["cond"] == "RL" and m.get("step") == "T4")
+    assert m["sanitised"]["package_json_stripped"] is True
+    assert "package.json" in m["sanitised"]["diff"]["stripped_paths"]
 
 
 # --- batches (Review Focus 5) ----------------------------------------------------------------
@@ -312,16 +407,19 @@ def synthetic_mapping(n_chains=8) -> dict[str, dict]:
         for cond in ("R", "RG", "RL", "RC", "F"):
             for z in ("Z1", "Z2", "Z3", "Z4"):
                 for c in range(n_chains):
+                    where = {"agent": agent, "cond": cond, "zone": z, "chain": str(c)}
                     m[review3._neutral("t", "chain", agent, cond, z, c)] = {
-                        "kind": "chain", "cond": cond}
+                        "kind": "chain", **where}
                     if cond == "F":
                         continue
                     for k in range(1, 5):
                         m[review3._neutral("t", "step", agent, cond, z, c, k)] = {
-                            "kind": "step", "cond": cond}
+                            "kind": "step", "step": f"T{k}", **where}
                     if cond == "RC":
                         m[review3._neutral("t", "t0", agent, cond, z, c)] = {
-                            "kind": "t0", "cond": cond}
+                            "kind": "t0", **where}
+                        m[review3._neutral("t", "chain_full", agent, cond, z, c)] = {
+                            "kind": "chain_full", **where}
     return m
 
 
@@ -329,8 +427,13 @@ def test_every_batch_draws_from_one_shuffled_pool():
     m = synthetic_mapping()
     b = review3.make_batches(m, seed=7)
     assert sorted(b["pool"]) == sorted(m)                    # all arms + F, once each
-    assert [i for batch in b["main"] for i in batch] == b["pool"]
-    assert all(len(x) == 12 for x in b["main"][:-1]) and 0 < len(b["main"][-1]) <= 12
+    flat = [i for batch in b["main"] for i in batch]
+    assert sorted(flat) == sorted(b["pool"]) and len(flat) == len(set(flat))
+    assert all(len(x) <= 12 for x in b["main"])
+    assert len(b["main"]) <= -(-len(m) // 12) + 2            # first fit wastes ~nothing
+    # batches keep the shuffled order: each batch's ids appear in pool order
+    pos = {i: k for k, i in enumerate(b["pool"])}
+    assert all([pos[i] for i in x] == sorted(pos[i] for i in x) for x in b["main"])
     assert {m[i]["cond"] for i in b["pool"]} == {"R", "RG", "RL", "RC", "F"}
     # mixed: no batch file per arm, and batches hold several arms
     mixed = [len({m[i]["cond"] for i in x}) for x in b["main"]]
@@ -338,6 +441,20 @@ def test_every_batch_draws_from_one_shuffled_pool():
     assert b["pool"] != sorted(m, key=lambda i: m[i]["cond"])
     assert review3.make_batches(m, seed=7) == b              # seeded
     assert review3.make_batches(m, seed=8)["pool"] != b["pool"]
+
+
+@pytest.mark.parametrize("seed", [7, 20261011])
+def test_no_batch_holds_two_packets_of_one_chain(seed):
+    """Review of plan Task 7 (HIGH): an RC chain's t0 and chain_full packets (or its
+    chain and step packets) in one batch would link them for the judge."""
+    m = synthetic_mapping()
+    b = review3.make_batches(m, seed=seed)
+    for x in b["main"] + b["second"]:
+        keys = [review3.chain_key(i, m[i]) for i in x]
+        assert len(keys) == len(set(keys)), x
+    # the unconstrained cut would have put some together (the constraint is doing work)
+    cut = [b["pool"][i:i + 12] for i in range(0, len(b["pool"]), 12)]
+    assert any(len({review3.chain_key(i, m[i]) for i in x}) < len(x) for x in cut)
 
 
 def test_second_judge_shares():
@@ -436,15 +553,67 @@ def test_analyse_refuses_comparisons_without_kappa(tmp_path):
                 (s1 / f"{pid}.json").write_text(json.dumps(j))
     mp = tmp_path / "m.json"
     mp.write_text(json.dumps(mapping))
-    res = review3.analyse(s1, s2, mp, labels_out=tmp_path / "labels.json")
+    res = review3.analyse(s1, s2, mp, labels_out=tmp_path / "labels.json",
+                          kappa_out=tmp_path / "kappa.json")
     assert res["h1"] is None and "kappa" in res["refused"]
-    assert (tmp_path / "labels.json").exists()
+    # review LOW: nothing but the kappa is written before the kappa check passes
+    assert not (tmp_path / "labels.json").exists()
+    assert json.loads((tmp_path / "kappa.json").read_text()) == dict.fromkeys(
+        review3.KAPPA_MEASURES)
     for pid in ("p0", "p20"):
         shutil.copy(s1 / f"{pid}.json", s2 / f"{pid}.json")
+    # the planned second sample (batches.json) must be complete, not just non-empty
+    batches = tmp_path / "batches.json"
+    batches.write_text(json.dumps({"second": [["p0", "p20"], ["p40"]]}))
+    res = review3.analyse(s1, s2, mp, labels_out=tmp_path / "labels.json", batches=batches)
+    assert res["h1"] is None and "1/3" in res["refused"]
+    assert not (tmp_path / "labels.json").exists()
+    shutil.copy(s1 / "p40.json", s2 / "p40.json")
+    res = review3.analyse(s1, s2, mp, out_md=tmp_path / "h1.md", batches=batches,
+                          labels_out=tmp_path / "labels.json")
+    assert (tmp_path / "labels.json").exists()
+    assert res["reliability"]["second_missing"] == 0
     res = review3.analyse(s1, s2, mp, out_md=tmp_path / "h1.md")
-    assert res["reliability"]["n_packets"] == 2
+    assert res["reliability"]["n_packets"] == 3
     c = res["h1"]["claude"]["RC"]["R"]["all"]["maintainability"]
     assert (c["mean_arm"], c["mean_ref"], c["zones_higher"]) == (5, 3, 4)
     assert "non_blind" in res["h1"]["claude"]["RL"]["R"]
     md = (tmp_path / "h1.md").read_text()
     assert md.index("Reliability") < md.index("## claude")
+
+
+def test_flat_kappa_reaches_tables3(tmp_path):
+    rel = {"questions": {"t2_reuse": {"kappa": 0.7}, "one_place": {"kappa": None},
+                         "maintainability": {"kappa": 0.5}}}
+    flat = review3.flat_kappa(rel)
+    assert flat == {"t2_reuse": 0.7, "one_place": None, "completeness": None, "interface": None}
+    f = tmp_path / "k.json"
+    f.write_text(json.dumps(flat))
+    assert tables3.load_kappa(f)["t2_reuse"] == 0.7
+    full = tmp_path / "design_review3.json"         # the script's full result JSON
+    full.write_text(json.dumps({"reliability": rel, "h1": {}}))
+    assert tables3.load_kappa(full)["t2_reuse"] == 0.7
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"maintainability": 0.5}))
+    with pytest.raises(ValueError):
+        tables3.load_kappa(bad)
+    with pytest.raises(OSError):
+        tables3.load_kappa(tmp_path / "missing.json")
+    assert tables3.load_kappa(None) == {}
+
+
+def test_leak_scan_catches_paraphrases_and_lint_words():
+    for text in ("// see AGENTS.md", "// agents.md says so", "// keep the duplication lint happy",
+                 "// the ratchet fires here", "// Don't duplicate logic here",
+                 "// extracted the logic into a shared helper", "// change it in a single place"):
+        assert review3.text_leaks(text), text
+        out, info = review3.sanitise_patch(patch(A, None, text + "\nconst k = 1;"), frozenset())
+        assert info["redacted_lines"] == 1 and review3.text_leaks(out) == [], text
+    # real code words stay
+    for text in ("ratchetIncreasePct?: number;", "| 'ratcheting'", "const shared = 1;"):
+        assert review3.text_leaks(text) == [], text
+
+
+def test_any_agents_md_section_is_stripped():
+    out, info = review3.sanitise_patch(patch("packages/x/AGENTS.md", None, "rules"), frozenset())
+    assert out == "" and info["stripped_paths"] == ["packages/x/AGENTS.md"]

@@ -492,8 +492,9 @@ def _cmd_chain_run(args: argparse.Namespace) -> int:
     if sel is None:
         return 2
     study, conds, zones = sel
+    workers = args.workers if args.workers is not None else cr.STUDY_WORKERS[study]
     results = cr.run_all_chains(args.agent, conds, zones, cr.parse_indices(args.chains),
-                                workers=args.workers, runs_root=_chain_runs(args, study),
+                                workers=workers, runs_root=_chain_runs(args, study),
                                 tasks_root=args.tasks.resolve(), study=study,
                                 t0_root=args.t0_tasks.resolve())
     for job, status in sorted(results.items(), key=lambda kv: str(kv[0])):
@@ -514,13 +515,27 @@ def _cmd_chain_run_one(args: argparse.Namespace) -> int:
 
 # --- study 2: chain evaluator (plan Task 4) ---------------------------------------
 
+def _eval_runs(args: argparse.Namespace) -> Path:
+    """`aa chain evaluate` / `packets`: --runs, else the --study's runs dir (pilot with
+    --pilot); study 2 when neither is given. Always absolute."""
+    from aa import chain_runner as cr
+    if args.runs is not None:
+        return Path(args.runs).resolve()
+    if args.pilot and args.study is None:
+        print("--pilot needs --study (2: runs2-pilot/, 3: runs3-pilot/)", file=sys.stderr)
+        raise SystemExit(2)
+    study = args.study or 2
+    return Path(cr.RUNS_PILOT[study] if args.pilot else cr.STUDY_RUNS[study]).resolve()
+
+
 def _cmd_chain_evaluate(args: argparse.Namespace) -> int:
     from aa import chain_eval
     if args.all == bool(args.step_dirs):
         print("give STEP_DIR... or --all (not both)", file=sys.stderr)
         return 2
     if args.all:
-        results = chain_eval.evaluate_all(args.runs, tasks_root=args.tasks, force=args.force,
+        results = chain_eval.evaluate_all(_eval_runs(args), tasks_root=args.tasks,
+                                          force=args.force,
                                           workers=args.workers, t0_root=args.tasks3)
         print(f"evaluated {len(results)} chain(s)")
         return 0
@@ -540,12 +555,34 @@ def _cmd_chain_evaluate(args: argparse.Namespace) -> int:
 
 
 def _cmd_chain_packets(args: argparse.Namespace) -> int:
+    if args.study == 3:
+        return _chain_packets3(args)
     from aa.chain_eval import export_review_packets
-    rep = export_review_packets(args.runs, args.out, args.mapping, tasks_root=args.tasks,
+    out = args.out or config.WORK / "review2"
+    mapping = args.mapping or config.WORK / "review2-mapping.json"
+    args.out = out
+    rep = export_review_packets(_eval_runs(args), out, mapping, tasks_root=args.tasks,
                                 variants_root=args.variants)
     print(f"{len(rep['ok'])} packet(s) in {args.out / 'packets'}; "
           f"{len(rep['bad'])} failed the pre-image check (apply-check.json)")
-    return 1 if rep["bad"] else 0
+    return 0 if not rep["bad"] else 1
+
+
+def _chain_packets3(args: argparse.Namespace) -> int:
+    """Study 3: the study-3 exporter (aa.review3: blind to arm, one neutral repository of
+    per-packet trees, the study-2 F chains, batches), never study 2's, into
+    work/review3 and work/review3-mapping.json by default."""
+    from aa import review3
+    from aa.chains import TASKS3
+    out = args.out or review3.REVIEW3
+    mapping = args.mapping or review3.MAPPING3
+    tasks3 = getattr(args, "tasks3", None) or TASKS3
+    rep, _, batches = review3.export_and_batch(
+        _eval_runs(args), out, mapping, f_runs=Path(args.f_runs).resolve(),
+        tasks_root=args.tasks, tasks3_root=tasks3, variants_root=args.variants)
+    print(f"{len(rep['ok'])} packet(s) in {out / 'packets'}; {len(rep['bad'])} not "
+          f"exported (apply-check.json); {len(batches['main'])} main batch(es)")
+    return 0 if not rep["bad"] else 1
 
 
 def _cmd_chain_check_statements(args: argparse.Namespace) -> int:
@@ -627,7 +664,7 @@ def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersA
 
 
 def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
-    from aa.chain_eval import RUNS2, TASKS2
+    from aa.chain_eval import TASKS2
     from aa.chains import TASKS3
     chs = _chain_subcommands(sub)
     ce = chs.add_parser("evaluate", help="evaluate chain steps (result.json) and chains "
@@ -637,17 +674,30 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     ce.add_argument("--force", action="store_true")
     ce.add_argument("--workers", type=int, default=2,
                     help="chains in parallel (one loot-core container each; the Docker VM "
-                    "holds two at most)")
+                    "holds two at most); an RC T0 evaluation always runs alone "
+                    "(chain_eval.GATE)")
     ce.add_argument("--tasks3", type=Path, default=TASKS3,
                     help="study 3: T0 tasks, copy sites and probe exclusions")
     ce.set_defaults(func=_cmd_chain_evaluate)
     cpk = chs.add_parser("packets", help="blind design-review packets, pre-images verified")
-    cpk.add_argument("--out", type=Path, default=config.WORK / "review2")
-    cpk.add_argument("--mapping", type=Path, default=config.WORK / "review2-mapping.json")
+    cpk.add_argument("--out", type=Path, default=None,
+                     help="default work/review2 (study 3: work/review3)")
+    cpk.add_argument("--mapping", type=Path, default=None,
+                     help="default work/review2-mapping.json (study 3: review3-mapping.json)")
     cpk.add_argument("--variants", type=Path, default=config.WORK / "variants")
+    cpk.add_argument("--f-runs", type=Path, default=config.ROOT / "runs2",
+                     help="study 3: the study-2 F chains re-judged in the same batches")
+    cpk.add_argument("--tasks3", type=Path, default=TASKS3,
+                     help="study 3: T0 statements and copy sites")
     cpk.set_defaults(func=_cmd_chain_packets)
     for c in (ce, cpk):
-        c.add_argument("--runs", type=Path, default=RUNS2)
+        c.add_argument("--study", type=int, choices=(2, 3), default=None,
+                       help="runs dir of the study when --runs is not given (default 2: "
+                       "runs2/; 3: runs3/)")
+        c.add_argument("--pilot", action="store_true",
+                       help="the study's pilot runs dir (runs2-pilot/, runs3-pilot/)")
+        c.add_argument("--runs", type=Path, default=None,
+                       help="explicit runs dir (overrides --study/--pilot); made absolute")
         c.add_argument("--tasks", type=Path, default=TASKS2)
     cs = chs.add_parser("sanity", help="untouched trees fail every consumer test alone; "
                         "references pass cumulatively; no hidden content in references")
@@ -736,7 +786,7 @@ def _cmd_tables2(args: argparse.Namespace) -> int:
 
 def _cmd_tables3(args: argparse.Namespace) -> int:
     from aa.tables3 import build
-    build(args.runs, args.out, f_runs=args.f_runs, labels=args.labels)
+    build(args.runs, args.out, f_runs=args.f_runs, labels=args.labels, kappa=args.kappa)
     print(args.out / "tables3.md")
     return 0
 
@@ -890,7 +940,8 @@ def build_parser() -> argparse.ArgumentParser:
     cr_.add_argument("--zones", default="all", help="comma list or 'all' (tasks2/*/chain.json)")
     cr_.add_argument("--chains", default=str(CHAINS),
                      help="count ('8' = 0..7) or indices ('0,2-3')")
-    cr_.add_argument("--workers", type=int, default=config.CONCURRENCY)
+    cr_.add_argument("--workers", type=int, default=None,
+                     help="chains in parallel; default study 2: 3, study 3: 2 (Docker VM)")
     cr_.set_defaults(func=_cmd_chain_run)
     c1 = chp.add_parser("run-one", help="one chain (resumable), or one step with --step")
     c1.add_argument("--agent", required=True, choices=config.AGENTS)
@@ -944,6 +995,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="study-2 runs for the descriptive F column (cond F only)")
     t3.add_argument("--labels", type=Path, default=None,
                     help="judge labels JSON (plan Task 7), keyed agent/arm/zone/chain/T<k>")
+    t3.add_argument("--kappa", type=Path, default=None,
+                    help="JSON {t2_reuse|one_place|completeness|interface: kappa}; judged "
+                    "rows without one are printed 'kappa pending'")
     t3.set_defaults(func=_cmd_tables3)
     return p
 

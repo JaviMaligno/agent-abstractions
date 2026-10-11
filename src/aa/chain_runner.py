@@ -60,6 +60,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import tarfile
@@ -79,10 +80,15 @@ RUNS2 = config.ROOT / os.environ.get("AA_RUNS2_DIR", "runs2")
 RUNS3 = config.ROOT / os.environ.get("AA_RUNS3_DIR", "runs3")
 RUNS_PILOT = {2: config.ROOT / "runs2-pilot", 3: config.ROOT / "runs3-pilot"}
 CONDITIONS2: tuple[str, ...] = tuple(getattr(config, "CONDITIONS2", ("R", "F")))
-# Study 3 arms, in the order the scheduler rotates (ARMS[(i + k) % 4]).
+# Study 3 arms, in the order the scheduler rotates (ARMS[(i + k + z) % 4], amendment
+# 2026-10-11e).
 ARMS: tuple[str, ...] = tuple(config.CONDITIONS3)
 STUDY_CONDITIONS = {2: CONDITIONS2, 3: ARMS}
 STUDY_RUNS = {2: RUNS2, 3: RUNS3}
+# `aa chain run` default chains in parallel: study 3 has T0 (40 min, a full
+# consolidation) and the RL lint in the agent's loop; the 6 GB Docker VM holds two
+# loot-core containers at most (pre-pilot review, 2026-10-11).
+STUDY_WORKERS = {2: config.CONCURRENCY, 3: 2}
 CHAINS = 8
 SCHEDULE_SEED = 20261008
 # Steps whose tree the next step starts from (a broken or timed-out step is carried).
@@ -106,8 +112,18 @@ def chain_dir(agent: str, cond: str, zone: str, chain_idx: int,
 
 
 def container_name(agent: str, cond: str, zone: str, chain_idx: int, step_id: str,
-                   study: int = 2) -> str:
-    return f"aa{study}-{agent}-{cond}-{zone}-{chain_idx}-{step_id}".lower()
+                   study: int = 2, runs_root: Path | None = None) -> str:
+    """``aa<study>-[<runs-root tag>-]<agent>-<cond>-<zone>-<chain>-<step>``: the tag (a
+    short hash of the runs root, as the evaluator's names) keeps runs3, runs3-pilot and
+    test trees from colliding on one Docker host."""
+    tag = f"{root_tag(runs_root)}-" if runs_root is not None else ""
+    return f"aa{study}-{tag}{agent}-{cond}-{zone}-{chain_idx}-{step_id}".lower()
+
+
+def root_tag(root: Path) -> str:
+    """Short hash of a directory (a runs root, a sanity work dir)."""
+    import hashlib
+    return hashlib.sha256(str(Path(root).resolve()).encode()).hexdigest()[:6]
 
 
 def study_of(conds: Iterable[str], study: int | None = None) -> int:
@@ -441,7 +457,8 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
     plan = start_plan(cdir, chain.step_ids, k)
     (out / "start.json").write_text(json.dumps(plan, indent=2) + "\n")
     prompt = runner.render_prompt(step.statement())
-    name = container_name(agent, cond, chain.zone, chain_idx, step.id, study)
+    name = container_name(agent, cond, chain.zone, chain_idx, step.id, study,
+                          runs_root=Path(cdir).resolve().parents[3])
     with tempfile.TemporaryDirectory(prefix="aa2-step-") as tmp:
         tmp = Path(tmp)
         prompt_file = tmp / "prompt.txt"
@@ -609,18 +626,29 @@ def build_chain_queue(agent: str, conds: Iterable[str], zones: Iterable[str],
 
 def build_chain_queue3(agent: str, conds: Iterable[str], zones: Iterable[str],
                        chains: Iterable[int]) -> list[ChainJob]:
-    """Study 3 (spec section 2, plan Task 4): per agent, jobs ordered by chain index; for
-    chain ``i`` and each zone, the arms in the rotated order ``ARMS[(i + k) % n]`` (k =
-    0..n-1, ARMS restricted to ``conds`` in canonical order), so each arm is first,
-    second, ... equally often and time trends hit every arm alike."""
+    """Study 3 (spec section 2, plan Task 4, amendment 2026-10-11e): per agent, jobs
+    ordered by chain index; for chain ``i`` and zone ``z`` (its own index,
+    :func:`zone_index`: Z1 -> 0), the arms in the rotated order ``ARMS[(i + k + z) % n]``
+    (k = 0..n-1, ARMS restricted to ``conds`` in canonical order). Over 8 chains each arm
+    is first, second, ... equally often in every zone; with one chain per cell (the
+    pilot) each arm is first in one zone instead of R always first."""
     conds = set(conds)
     bad = sorted(conds - set(ARMS))
     if bad:
         raise ValueError(f"not study-3 arms: {bad}")
     arms = [a for a in ARMS if a in conds]
     zones, n = list(zones), len(arms)
-    return [ChainJob(agent, arms[(i + k) % n], z, i)
+    return [ChainJob(agent, arms[(i + k + zone_index(z, zones)) % n], z, i)
             for i in sorted(set(chains)) for z in zones for k in range(n)]
+
+
+def zone_index(zone: str, zones: Iterable[str] = ()) -> int:
+    """The zone's own index (``Z<n>`` -> n - 1), so a subset of zones keeps each zone's
+    rotation; another name falls back to its position in the sorted ``zones``."""
+    m = re.fullmatch(r"Z(\d+)", zone)
+    if m:
+        return int(m.group(1)) - 1
+    return sorted(zones).index(zone) if zone in zones else 0
 
 
 def _default_status_of(runs_root: Path | None, tasks_root: Path | None,

@@ -91,6 +91,7 @@ def _t0(zone, chain):
          "step_id": "T0", "kind": "t0", "study": 3, "status": "ok", "eval_error": None,
          "correct": True, "probe_changed_cases": [], "probe_unchanged": True,
          "inconsistencies_unified": [], "typecheck_ok": True, "lint_ok": True,
+         "typecheck_full_ok": True, "lint_root_ok": True,
          "related_ok": True, "diff": {"added": 200, "removed": 300},
          "tokens": {"input": 9000, "output": 1000, "cached_input": 50000},
          "turns": 80, "tool_calls": 120, "wall_s": 1000, "lint_runs": 2,
@@ -100,8 +101,11 @@ def _t0(zone, chain):
     if (zone, chain) == ("Z3", 1):
         r.update(correct=False, probe_unchanged=False, probe_changed_cases=["c12", "c13"])
     if (zone, chain) == ("Z2", 1):
+        # unfinished eval (amendment 2026-10-11d): typecheck / lint ran and are kept;
+        # the root lint did not run
         r.update(eval_error="container", correct=False, probe_unchanged=None,
-                 probe_changed_cases=None, inconsistencies_unified=None)
+                 probe_changed_cases=None, inconsistencies_unified=None, lint_root_ok=None,
+                 typecheck_full_ok=False)
     return r
 
 
@@ -339,7 +343,9 @@ def test_t0_table(summary):
     t0 = summary["t0"]
     assert t0["n"] == 8
     assert (t0["probe_unchanged"]["k"], t0["probe_unchanged"]["n"]) == (6, 7)
-    assert (t0["inconsistencies_unified"]["k"], t0["inconsistencies_unified"]["n"]) == (1, 7)
+    # pooled over Z1-Z3 only (Z4 has no inconsistency tests): Z1 2, Z2 1 counted, Z3 2
+    assert (t0["inconsistencies_unified"]["k"], t0["inconsistencies_unified"]["n"]) == (1, 5)
+    assert t0["per_zone"]["Z4"]["inconsistencies_unified"] is None
     assert t0["inconsistency_ids"] == {"setZero_hidden": 1}
     assert (t0["correct"]["k"], t0["correct"]["n"]) == (5, 7)
     assert t0["excluded"] == {"eval_error": 1}
@@ -400,3 +406,102 @@ def test_cli_without_labels_or_f(runs3, tmp_path):
                  "--f-runs", str(tmp_path / "missing")]) == 0
     md = (out / "tables3.md").read_text()
     assert "judge labels pending" in md
+
+
+# --- pre-pilot review fixes (2026-10-11) ---------------------------------------------
+
+def test_t0_checks_keep_unfinished_evals(summary):
+    """Amendment 2026-10-11d: checks that ran in an unfinished T0 eval are kept."""
+    t0 = summary["t0"]
+    assert (t0["typecheck_ok"]["k"], t0["typecheck_ok"]["n"]) == (8, 8)
+    assert (t0["typecheck_full_ok"]["k"], t0["typecheck_full_ok"]["n"]) == (7, 8)
+    assert (t0["lint_root_ok"]["k"], t0["lint_root_ok"]["n"]) == (7, 7)   # None: not run
+    assert t0["lint_ok"]["n"] == 8 and t0["related_ok"]["n"] == 8
+    md = tables3.render_markdown({"claude": summary})
+    assert "| typecheck, full (yarn typecheck) ok |" in md and "| root lint ok |" in md
+    assert "| Z4 | " in md and "no inconsistency tests" in md
+
+
+def test_t0_checks_drop_fatal_exclusions():
+    rows = [{"cond": "RC", "zone": "Z1", "chain": 0, "step": 0, "status": s,
+             "eval_error": None, "typecheck_ok": True}
+            for s in ("ok", "setup_error", "harness_error", "infra")]
+    t0 = tables3.t0_table(rows, {})
+    assert (t0["typecheck_ok"]["k"], t0["typecheck_ok"]["n"]) == (1, 1)
+
+
+def test_rc_chain_without_duplication_start_is_missing_not_t0():
+    chains = [{"agent": "claude", "cond": "RC", "zone": "Z1", "chain": 0,
+               "duplication": {"T0": {"duplicated_lines": 20}, "T4": {"duplicated_lines": 25}}},
+              {"agent": "claude", "cond": "R", "zone": "Z1", "chain": 0,
+               "duplication": {"T0": {"duplicated_lines": 50}, "T4": {"duplicated_lines": 80}}}]
+    keys = {(tables3.chain_id(c), 4) for c in chains}
+    dv = tables3._dup_values(chains, keys)
+    rc = next(d for d in dv if d["cond"] == "RC")
+    assert rc["growth_start_T4"] is None and rc["growth_T0_T4"] == 5
+    assert next(d for d in dv if d["cond"] == "R")["growth_start_T4"] == 30   # R: start = T0
+    steps = [{"agent": "claude", "cond": a, "zone": "Z1", "chain": 0, "step": 4,
+              "status": "ok", "eval_error": None} for a in ("R", "RC")]
+    c = tables3.compare(steps, chains, [], "RC", ("Z1",), {}, {})
+    assert c["duplication"]["rc_start_missing"] == 1
+    assert c["duplication"]["growth_start_T4"]["arm"]["n"] == 0
+
+
+def test_efficiency_by_step(summary):
+    e = summary["comparisons"]["RL"]["all"]["efficiency_by_step"]
+    assert set(e) == {"T1", "T2", "T3", "T4"}
+    assert e["T2"]["tokens"]["arm"]["median"] == 1500 and e["T2"]["tokens"]["arm"]["n"] == 8
+    assert e["T1"]["tokens"]["R"]["median"] == 1000
+    md = tables3.render_markdown({"claude": summary})
+    assert "### Efficiency by step" in md
+
+
+def test_h4_seen_only_beside_registered():
+    def rl(zone, trips, fires, flags=None):
+        return {"cond": "RL", "zone": zone, "chain": 0, "step": 2, "ratchet_trips": trips,
+                "ratchet_final": {"fires": fires}, "gaming_flags": flags or {}}
+    rows = [rl("Z1", 1, False), rl("Z1", 0, True), rl("Z3", 2, False, {"x": ["a"]}),
+            rl("Z3", 0, False)]
+    h4 = tables3.rl_table(rows)["h4"]
+    # registered: fired = seen or on the final tree -> 3 steps, 1 passes ungamed
+    assert (h4["non_blind"]["k"], h4["non_blind"]["n"]) == (1, 3)
+    # seen only: the two tripped steps
+    assert (h4["seen_non_blind"]["k"], h4["seen_non_blind"]["n"]) == (1, 2)
+    assert (h4["seen_all"]["k"], h4["seen_all"]["n"]) == (1, 2)
+
+
+def test_rl_and_rg_tables_exclude_t0():
+    base = {"agent": "claude", "zone": "Z1", "chain": 0, "status": "ok", "eval_error": None,
+            "lint_runs": 1, "ratchet_trips": 0, "ratchet_final": {"fires": False},
+            "gaming_flags": {}, "rule_cited": False}
+    rows = [base | {"cond": "RC", "step": k} for k in (1, 2, 3, 4)]
+    t0 = base | {"cond": "RC", "step": 0, "lint_runs": 9, "ratchet_trips": 3,
+                 "ratchet_final": {"fires": True}, "gaming_flags": {"x": ["a"]},
+                 "rule_cited": True}
+    rl, rl0 = tables3.rl_table(rows), tables3.rl_table(rows + [t0])
+    assert rl0 == rl
+    assert rl0["fired"]["RC"]["n"] == 4 and rl0["lint_runs"]["RC"]["median"] == 1
+    rg, rg0 = tables3.rg_table(rows), tables3.rg_table(rows + [t0])
+    assert rg0 == rg and rg0["rule_cited"]["RC"]["k"] == 0
+
+
+def test_kappa_pending_until_supplied(runs3, labels):
+    steps, chains = tables3.load_steps(runs3), tables3.load_chains(runs3)
+    lab = tables3.load_labels(labels)
+    md = tables3.render_markdown(tables3.summarise(steps, chains, labels=lab))
+    assert md.count("kappa pending") >= 4      # T2 reuse, one place, completeness, interface
+    md = tables3.render_markdown(tables3.summarise(
+        steps, chains, labels=lab,
+        kappa={"t2_reuse": 0.72, "one_place": 0.6, "completeness": 0.81, "interface": 0.55}))
+    assert "kappa pending" not in md
+    assert "kappa 0.72" in md and "kappa 0.81" in md
+
+
+def test_cli_tables3_kappa(runs3, labels, tmp_path):
+    kp = tmp_path / "kappa.json"
+    kp.write_text(json.dumps({"t2_reuse": 0.7}))
+    out = tmp_path / "o"
+    assert main(["tables3", "--runs", str(runs3), "--out", str(out), "--labels", str(labels),
+                 "--f-runs", str(tmp_path / "none"), "--kappa", str(kp)]) == 0
+    md = (out / "tables3.md").read_text()
+    assert "kappa 0.70" in md and "kappa pending" in md       # the others still pending
