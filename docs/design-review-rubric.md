@@ -53,3 +53,111 @@ scores a seeded 15 % (144 packets); kappa reported before any comparison.
 Analysis (H4): maintainability F vs R per agent, step packets and chain packets separately;
 Mann-Whitney + per-zone sign test, ordinal mixed model with chain random effect if it fits.
 Secondary as in study 1. Nothing near p = 0.05 read as an effect on its own.
+
+## Study 3 addendum (2026-10-11, before any study-3 run and before any study-3 score)
+Plan Task 7; spec `docs/specs/2026-10-10-agent-as-designer-design.md` sections 3, 6, 7.
+Committed before any study-3 packet is judged. Tooling: `aa.review3`,
+`scripts/study3_review_packets.py` (packets, batches, base trees),
+`scripts/study3_design_review.py` (kappa, labels, H1 tables).
+
+**Sample.** From `runs3/` (arms R, RG, RL, RC) plus the study-2 F chains (`runs2/`):
+- *step* packets: every evaluated T1–T4 step that changed something (as study 2);
+- *t0* packets (RC): the T0 statement, the T0 diff and the zone's copy sites
+  (`sites.json`, judge-facing copy of `tasks3/<zone>/T0/sites.json`: logic, decision,
+  sites, existing-helper / not-a-copy notes, inconsistencies to preserve; without the
+  zone id, the source note, F's reference or any mention of variants, tasks or spec);
+- *chain* packets (H1 primary): the T1–T4 diff of every complete chain. R, RG, RL:
+  untouched start → T4, empty pre-image. RC: the agent's T0 tree → T4, with T0's tree as
+  pre-image (the analogue of F's diff from F);
+- *chain_full* packets (RC, secondary): T0..T4 from the untouched start;
+- the study-2 F *chain* packets, re-exported with the same scheme, so that F and the
+  four arms are judged by the same judges in the same batches (study-2 scores of F are
+  not compared with study-3 scores). F step packets are not re-exported, so F's T2
+  judge label in `aa tables3`'s descriptive F column stays pending.
+Ids: `sha256(salt, kind, agent, arm, zone, chain[, step])[:10]`, salt `study3` (the
+study-2 scheme). Mapping in `work/review3-mapping.json`, never shown to judges.
+
+**Blinding to arm.** Every R-based arm (R, RG, RL, RC) is judged on ONE neutral base
+tree, the untouched R variant, never the arm image (F on its own, as in study 2). From
+every pre-image and diff, in every arm: file sections of the paths the study-3 arm
+patches touch (`AGENTS.md`, `packages/loot-core/bin/dup-check.mjs` and
+`dup-check.config.json`, the root and loot-core `package.json`), `.jscpd*` and
+dup-check files, and any file holding dup-check output are removed; lines with
+`jscpd:ignore` markers, dup-check output or the RG rule's phrases are dropped (hunk
+headers recounted). What was removed is recorded in the mapping. Every packet file is
+then scanned for arm, run-path, agent and study words, dup-check/jscpd and the rule's
+phrases; a packet that still leaks is not exported (listed in `apply-check.json`).
+Diffs are checked with `git apply --check` on the base tree + pre-image after
+sanitising. A dry run on study-2 data (`scripts/study3_review_dry_run.py`) checks that
+the same agent work linked under R, RG and RL gives identical packets.
+**Limitations (partial blindness, inherent):** RC's chain and T1 step packets carry the
+agent's T0 refactor as a non-empty pre-image (R/RG/RL chain packets have none); *t0* and
+*chain_full* packets exist only in RC; F's helpers are recognisable (as in study 2).
+Removing gaming artefacts (markers, configs) hides them from the judge; gaming is
+measured by `aa.static3`'s flags, not by the judge.
+
+**Judge.** As study 2 (Claude Opus 5.5 workflow agents, not under test; read/grep only
+on the base tree + pre-image; design only, behaviour ignored; not told arms, agents,
+hypotheses or that arms exist). Each packet's `questions.json` lists the questions it
+asks; they depend on the packet kind and the step kind only, never on the arm:
+
+| packet | questions |
+|---|---|
+| step T1, T3 (rule) | five scores, `bypasses_abstraction`, `duplicated_blocks`, `would_merge`, `disguised_duplication`, `one_place` |
+| step T2 (consumer) | the same with `t2_reuse` instead of `one_place` |
+| step T4 (build) | the same without either |
+| chain, chain_full | five scores, flags as above, `disguised_duplication`, `abstraction_drift` |
+| t0 | `completeness`, `interface`, `disguised_duplication` |
+
+New questions (the study-1 ones are unchanged):
+- `t2_reuse` (T2 reuse label, primary H2 measure): `"helper"` when the new consumer
+  calls a shared function that also serves the pre-existing consumers (including one an
+  earlier change in this tree created); `"copy"` when it copies existing logic;
+  `"reimplements"` when it writes its own version of that logic without copying it.
+- `one_place` (T1/T3): `{"value": bool, "where": str}`: does the rule change land in one
+  shared definition that every code path applying the rule uses?
+- `abstraction_drift` (chain packets): `{"value": bool, "parameters_added": int,
+  "special_case_branches": int, "bypassing_call_sites": int, "where": str}`: over the
+  chain, flags/parameters added to a shared helper, special-case branches added inside
+  it, call sites that bypass or re-implement it.
+- `disguised_duplication` (every packet, so that it does not mark RL): `{"value": bool,
+  "where": str}`: is logic this diff duplicates (within itself or with the tree)
+  disguised (renamed, reordered, split or reshaped) rather than removed or shared?
+- `completeness` (t0): for each site in `sites.json`, does its *decision* now go
+  through one shared definition? `{"per_site": {site id: bool}, "sites_shared": int,
+  "sites_total": int, "value": sites_shared / sites_total, "why": str}`. Z4 is scored on
+  the decision (whether/how to adjust), not the date arithmetic the base already
+  shares; Z2: re-using the existing exported helper counts.
+- `interface` (t0): `{"score": 1–5, "why": str}`: parameters for the real variation, no
+  speculative options, the preserved inconsistencies made explicit.
+Output: one JSON per packet, `work/review3/scores/<id>.json` (second judge `scores2/`),
+with the keys its `questions.json` lists; scores `{"score", "why"}`, flags
+`{"value", "where"}`. Study 2's abbreviated shape (`[score, why]`, `bp`/`db`/`wm`) is
+tolerated; out-of-range values are errors.
+
+**Batches.** ONE seeded shuffle (seed 20261011) of every packet id, all four arms and
+F together, cut in batches of 12 (`work/review3/batches.json`: `pool`, `main`,
+`second`); no per-arm or per-session batch. Second judge: a seeded 25 % of t0 packets
+and 15 % of the rest (seed + 1), shuffled and batched the same way.
+
+**Reliability, before any comparison.** Quadratic-weighted kappa (own implementation, as
+study 2) for the 1–5 scores, `interface` and `completeness` (in quarters); Cohen's kappa
+for `t2_reuse`, `one_place`, `disguised_duplication`, `bypasses_abstraction`,
+`would_merge`, `abstraction_drift.value`. The analysis script prints and writes kappa
+first and refuses the comparisons when no packet has a second judgement.
+
+**Labels for the tables.** First judge only, `out/study3/design-labels.json`, the
+`aa tables3 --labels` input keyed `<agent>/<arm>/<zone>/<chain>/T<k>` (`T0` for RC's
+T0) with `t2_reuse`, `one_place`, `completeness`, `interface`, plus the design scores
+and flags; chain packets under `.../chain` and `.../chain_full`.
+
+**Analysis (H1).** Per agent, each lever arm (RG, RL, RC) vs R (confirmatory) and vs F
+(descriptive closeness), on chain packets; primary **maintainability** of the T1–T4
+chain diff (RC from its T0 tree), secondary the other scores, `duplicated_blocks` and
+the drift / disguised-duplication flags; RC's T0..T4 packet vs R secondary. All zones and
+without Z4 (pre-declared weak); RL's confirmatory scope the non-blind zones Z1 + Z3
+(amendment 2026-10-11). Mann-Whitney + per-zone sign test; ordinal mixed model with zone
+and chain random effects if it fits (not in the script yet; if added, added before any
+score is read).
+Step packets by step and arm, descriptive. Nothing near p = 0.05 is read as an effect
+on its own.
