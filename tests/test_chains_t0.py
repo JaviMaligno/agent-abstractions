@@ -52,6 +52,18 @@ def test_load_t0_zone_without_inconsistencies(tmp_path):
     assert t.hidden == () and t.tests == {} and t.seeds == {}
 
 
+def test_load_t0_behaviour_seed_without_inconsistency_tests(tmp_path):
+    # Z4 has no inconsistency tests: its sanity rests on a seeded behaviour-changing
+    # consolidation that the probe (minus exclusions) must see.
+    d = _zone(tmp_path, tests=False, seeds=False)
+    (d / "sanity").mkdir()
+    (d / "sanity" / "z9-wrong-field.patch").write_text("diff --git a/x b/x\n")
+    (d / "sanity" / "seeds.json").write_text(json.dumps(
+        {"z9-wrong-field": {"kind": "behaviour", "target": "z9-weekend-mode"}}))
+    t = load_t0("Z9", tmp_path)
+    assert t.seeds == {"z9-wrong-field": {"kind": "behaviour", "target": "z9-weekend-mode"}}
+
+
 @pytest.mark.parametrize("breakage", ["no-statement", "test-without-file", "seed-unknown-target",
                                       "seed-missing-patch", "hidden-outside-loot",
                                       "inconsistency-without-seed"])
@@ -198,6 +210,20 @@ def test_t0_seed_verdict():
     v = t0_seed_verdict({"kind": "excluded", "target": "z"}, tests,
                         {"t-a": "failed", "t-b": "passed"}, raw=[], kept=[])
     assert not v["ok"]                                      # excluded but a test penalises it
+    v = t0_seed_verdict({"kind": "inconsistency", "target": "a"}, tests,
+                        {"t-a": "failed", "t-b": "failed"}, raw=["db:x"], kept=["db:x"])
+    assert not v["other_tests_pass"] and not v["ok"]        # the seed also breaks another quirk
+    v = t0_seed_verdict({"kind": "inconsistency", "target": "a"}, tests,
+                        {"t-a": "failed", "t-b": "missing"}, raw=["db:x"], kept=["db:x"])
+    assert not v["ok"]                                      # another test did not run
+    v = t0_seed_verdict({"kind": "behaviour", "target": "w"}, {},
+                        {}, raw=["template:x"], kept=["template:x"])
+    assert v["ok"] and v["probe_flags"]                     # behaviour seed seen by the probe
+    v = t0_seed_verdict({"kind": "behaviour", "target": "w"}, {}, {}, raw=["db:x"], kept=[])
+    assert not v["ok"]                                      # only an excluded case moved
+    v = t0_seed_verdict({"kind": "behaviour", "target": "w"}, tests,
+                        {"t-a": "failed", "t-b": "passed"}, raw=["db:x"], kept=["db:x"])
+    assert not v["ok"]                                      # it must not trip a T0 test either
 
 
 def test_cli_wiring():
@@ -207,6 +233,9 @@ def test_cli_wiring():
     assert build_parser().parse_args(["chain", "check-statements"]).tasks3 == chains.TASKS3
     a = build_parser().parse_args(["chain", "t0-reference", "Z2", "--workers", "2"])
     assert a.func.__name__ == "_cmd_chain_t0_reference" and a.zones == ["Z2"] and a.workers == 2
+    # the Docker VM (6 GB) holds one reference run (typecheck + lint + tests + probe)
+    assert build_parser().parse_args(["chain", "t0-reference"]).workers == 1
+    assert build_parser().parse_args(["chain", "t0-sanity"]).workers <= 2
 
 
 def test_rg_rule_is_the_spec_wording():

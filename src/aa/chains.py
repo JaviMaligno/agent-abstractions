@@ -444,7 +444,11 @@ T0_ID = "T0"
 T0_LIMITS = {"minutes": 40, "turns": 90}
 PROBE_EXCLUSIONS_FILE = "probe-exclusions.json"
 T0_SANITY_FILE = "sanity.json"
-_SEED_KINDS = ("inconsistency", "excluded")
+# inconsistency: breaks one listed inconsistency (its test fails, the others pass, the
+# probe minus exclusions sees it); excluded: changes only an excluded probe case;
+# behaviour: a behaviour-changing consolidation with no inconsistency test (Z4), seen
+# by the probe minus exclusions and by no T0 test.
+_SEED_KINDS = ("inconsistency", "excluded", "behaviour")
 
 
 class T0Error(ValueError):
@@ -585,8 +589,10 @@ def load_probe_exclusions(root: Path | None = None) -> list[dict[str, Any]]:
 # every zone in one seeded vitest run (/out/tests.json), then the study-2 probe in
 # another (/out/probe/{db,template}.json, /out/probe/report.json). Verdicts (spec
 # section 3): every inconsistency test passes on untouched R and F; an "inconsistency"
-# seed fails its target test and the probe minus exclusions flags it; an "excluded" seed
-# is invisible to the probe minus exclusions and fails no T0 test.
+# seed fails its target test, passes the others, and the probe minus exclusions flags
+# it; an "excluded" seed is invisible to the probe minus exclusions and fails no T0
+# test; a "behaviour" seed (a consolidation that changes behaviour where no
+# inconsistency test exists, Z4) is flagged by the probe minus exclusions.
 
 T0_SANITY_TIMEOUT_S = 3600
 
@@ -677,7 +683,11 @@ def t0_seed_verdict(seed: dict[str, str], tests: dict[str, str], results: dict[s
         v["target_fails"] = bool(target) and all(results.get(n) == "failed" for n in target)
         v["other_tests_pass"] = all(results.get(n) == "passed" for n in others)
         v["probe_flags"] = bool(kept)
-        v["ok"] = v["target_fails"] and v["probe_flags"]
+        v["ok"] = v["target_fails"] and v["other_tests_pass"] and v["probe_flags"]
+    elif seed["kind"] == "behaviour":
+        v["tests_pass"] = all(results.get(n) == "passed" for n in tests)
+        v["probe_flags"] = bool(kept)
+        v["ok"] = v["tests_pass"] and v["probe_flags"]
     else:
         v["tests_pass"] = all(results.get(n) == "passed" for n in tests)
         v["probe_flags"] = bool(kept)
@@ -693,7 +703,7 @@ def _image_id(cond: str) -> str | None:
 
 
 def t0_sanity(zones: list[str] | None = None, *, root: Path | None = None,
-              work: Path | None = None, workers: int = 3, runner: Any = None,
+              work: Path | None = None, workers: int = 2, runner: Any = None,
               write: bool = True) -> dict[str, Any]:
     """Run the T0 sanity checks in Docker for ``zones`` (default: all) and write each
     zone's ``tasks3/<zone>/T0/sanity.json``; returns {zone: verdicts}."""
@@ -901,7 +911,7 @@ def t0_reference_leaks(zone: str, root: Path | None = None,
 
 
 def t0_reference_check(zones: list[str] | None = None, *, root: Path | None = None,
-                       work: Path | None = None, workers: int = 3, runner: Any = None,
+                       work: Path | None = None, workers: int = 1, runner: Any = None,
                        variant: Path | None = None, write: bool = True) -> dict[str, Any]:
     """Check each zone's blind T0 reference in Docker (aa-actual:R) against an untouched
     R run of the same batch; write ``<zone>/T0/reference_check.json``; {zone: verdict}."""

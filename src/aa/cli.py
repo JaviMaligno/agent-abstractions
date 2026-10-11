@@ -623,14 +623,15 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     ct0.add_argument("zones", nargs="*")
     ct0.add_argument("--tasks3", type=Path, default=TASKS3)
     ct0.add_argument("--work", type=Path, default=config.WORK / "sanity3")
-    ct0.add_argument("--workers", type=int, default=3)
+    ct0.add_argument("--workers", type=int, default=2)  # Docker VM: <= 2 loot-core containers
     ct0.set_defaults(func=_cmd_chain_t0_sanity)
     ctr = chs.add_parser("t0-reference", help="study 3: check the blind T0 reference "
                          "patches (typecheck, lint, tests, probe, leak audit) in Docker")
     ctr.add_argument("zones", nargs="*")
     ctr.add_argument("--tasks3", type=Path, default=TASKS3)
     ctr.add_argument("--work", type=Path, default=config.WORK / "reference3")
-    ctr.add_argument("--workers", type=int, default=5)
+    # one container: the Docker VM (6 GB) runs out of memory with two reference runs
+    ctr.add_argument("--workers", type=int, default=1)
     ctr.set_defaults(func=_cmd_chain_t0_reference)
 
 
