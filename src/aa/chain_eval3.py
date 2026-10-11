@@ -19,23 +19,30 @@ Every study-3 step (all arms, T0..T4)
   loot-core's non-test sources, staged at their repo paths) on the start tree and on the
   post tree, the post tree's changes since that ``start`` commit (``git diff -U0``,
   untracked files whole). ``ratchet_final`` = clones of the post tree with a side on a
-  changed line (RL's rule); ``ratchet_start_fires`` = the change modifies or deletes a
-  line inside a clone the start tree already had; ``ratchet_kind`` (None when
-  ``ratchet_final`` does not fire): ``adds_new_clone_side`` (a firing clone has a side on
-  a line *added* by the step), ``touches_preexisting_only`` (firing clones touch only
-  *modified* lines and the change edits a pre-existing clone), or the residual
-  ``modified_into_clone`` (only modified lines, no pre-existing clone touched).
-  Added vs modified: per change block of the diff, a new line is *modified* when it is
-  similar (difflib ratio >= :data:`MODIFIED_SIMILARITY`) to a line the block removed,
-  else *added*; blocks without removed lines are wholly added. In RL the agent may see
-  the ratchet fire and fix it, so each dup-check failure in the transcript is classified
-  too (``ratchet_trip_kinds``, :func:`trip_kind`, against the start tree's clones);
-  ``ratchet_split`` (the variable H-RL analyses are split by) is the first trip's kind,
-  else ``ratchet_kind``, else ``no_fire``.
+  changed line (RL's rule); ``ratchet_start_fires`` = the change touches a clone the
+  start tree already had (modifies or deletes one of its lines, inserts lines inside
+  it, or a firing clone is that clone grown or edited); ``ratchet_kind`` (None when
+  ``ratchet_final`` does not fire; amendments 2026-10-11b and c):
+  ``touches_preexisting_only`` when every firing clone is one of the start tree
+  (:func:`matches_start_clone`: same two files, each side mapped to start lines by
+  :class:`LineMap` overlapping that clone's sides, so a rule check inserted in a copy
+  edits the copy), else ``adds_new_clone_side`` when a new firing clone has a side on a
+  line *added* by the step, else ``touches_preexisting_only`` / the residual
+  ``modified_into_clone`` (only modified lines; whether a pre-existing clone was
+  touched). Added vs modified: per change block of the diff, a new line is *modified*
+  when it is similar (difflib ratio >= :data:`MODIFIED_SIMILARITY`) to a line the block
+  removed, else *added*; blocks without removed lines are wholly added. In RL the agent
+  may see the ratchet fire and fix it, so each dup-check failure in the transcript is
+  classified too (``ratchet_trip_kinds``, :func:`trip_kind`: the same matcher, the
+  trip's lines mapped with the step's final diff); ``ratchet_split`` (the variable
+  H-RL analyses are split by) is the first trip's kind, else ``ratchet_kind``, else
+  ``no_fire``.
 - ``lint_runs``: lint invocations in the transcript (``yarn|npm|pnpm [workspace X] [run]
   lint[:fix]`` or ``dup-check.mjs`` as a command, both CLI formats); ``ratchet_trips``:
-  tool outputs carrying dup-check's failure header (RL); ``gaming_flags``
-  (:func:`aa.static3.step_gaming_flags`: diff + runner record); ``rule_cited``.
+  tool outputs showing a dup-check failure (its header, closing line or clone rows, so a
+  ``| tail -N`` that cut the header still counts; :func:`is_trip`) (RL); ``gaming_flags``
+  (:func:`aa.static3.step_gaming_flags`: diff + runner record); ``rule_cited`` (the
+  rule quoted; reuse talk is detail).
 - T2 (consumer step): ``t2_reuses_logic`` = :func:`t2_static3` (study-2's label kept in
   ``t2_reuse_detail.study2_label``); T1/T3 (rule steps): ``rule_sites_touched``
   (:func:`rule_sites_touched`). Both read the post tree's zone files and the files the
@@ -93,6 +100,8 @@ MODIFIED_SIMILARITY = 0.6
 ZONE_POST = "zone_post"
 T0_PACKET = "t0_packet"
 DUP_CHECK_HEADER = "dup-check: duplicated code on lines added or changed in this task:"
+DUP_CHECK_TRAILER = ("The check passes when no duplicated block includes a line added or "
+                     "changed in this task.")
 # Spec section 3: Z4's date arithmetic (getDateWithSkippedWeekend) is already shared in
 # base and is not the zone's decision; calling it is not reusing the weekend rule.
 T2_NOT_DECISION = {"Z4": ("getDateWithSkippedWeekend",)}
@@ -277,43 +286,52 @@ def tool_outputs(agent: str, lines: Iterable[str]) -> list[str]:
     return out
 
 
+_TRIP_HEADER = re.compile(rf"^{re.escape(DUP_CHECK_HEADER)}\s*$", re.M)
+_TRIP_TRAILER = re.compile(rf"^{re.escape(DUP_CHECK_TRAILER)}\s*$", re.M)
+_TRIP_ROW = re.compile(r"^\s+(\S+):(\d+)-(\d+) ~ (\S+):(\d+)-(\d+) \(\d+ tokens\)", re.M)
+
+
+def is_trip(output: str) -> bool:
+    """Whether one tool result shows a dup-check failure: its header, its closing line
+    or one of its clone rows, each as a printed line (so ``yarn lint | tail -N`` that
+    cut the header still counts, and the script's source, where they are quoted string
+    literals or templates, does not). Output that hides every one of them (``| tail -1``,
+    ``> /dev/null``) cannot be seen; ``ratchet_split`` then falls back to the final
+    tree's kind."""
+    return bool(_TRIP_HEADER.search(output) or _TRIP_TRAILER.search(output)
+                or _TRIP_ROW.search(output))
+
+
 def trip_outputs(agent: str, lines: Iterable[str]) -> list[str]:
-    """Tool results in which RL's dup-check reported clones (its failure header)."""
-    return [t for t in tool_outputs(agent, lines) if DUP_CHECK_HEADER in t]
+    """Tool results in which RL's dup-check reported clones (:func:`is_trip`)."""
+    return [t for t in tool_outputs(agent, lines) if is_trip(t)]
 
 
 def ratchet_trips(agent: str, lines: Iterable[str]) -> int:
     return len(trip_outputs(agent, lines))
 
 
-_TRIP_CLONE = re.compile(r"^\s+(\S+):(\d+)-(\d+) ~ (\S+):(\d+)-(\d+)", re.M)
-
-
 def trip_clones(output: str) -> list[tuple[str, int, int, str, int, int]]:
-    """The clones one dup-check failure lists (``  a:s-e ~ b:s-e (N tokens)``)."""
+    """The clones one dup-check failure lists (``  a:s-e ~ b:s-e (N tokens)``), after
+    its header when the header is there."""
+    m = _TRIP_HEADER.search(output)
+    text = output[m.end():] if m else output
     return [(a, int(s1), int(e1), b, int(s2), int(e2))
-            for a, s1, e1, b, s2, e2 in _TRIP_CLONE.findall(output.split(DUP_CHECK_HEADER, 1)[-1])]
+            for a, s1, e1, b, s2, e2 in _TRIP_ROW.findall(text)]
 
 
-def trip_kind(output: str, start_clones: list[Clone]) -> str | None:
-    """Amendment 2026-10-11b: the kind of an RL trip the agent saw (its final tree may no
-    longer fire). ``touches_preexisting_only`` when every reported clone matches a clone
-    of the step's start tree (same two files, each side's lines overlapping, in either
-    order), else ``adds_new_clone_side``; None when no clone could be read. Line numbers
-    are those of the agent's tree at that moment, so a pre-existing clone shifted past
-    its old lines by the agent's edits reads as new (approximate)."""
-    def overlap(s1: int, e1: int, s2: int, e2: int) -> bool:
-        return s1 <= e2 and s2 <= e1
-
-    def matches(r: tuple, c: Clone) -> bool:
-        a, s1, e1, b, s2, e2 = r
-        return any(x == a and y == b and overlap(s1, e1, xs, xe) and overlap(s2, e2, ys, ye)
-                   for x, xs, xe, y, ys, ye in ((c.a, c.a_start, c.a_end, c.b, c.b_start, c.b_end),
-                                                (c.b, c.b_start, c.b_end, c.a, c.a_start, c.a_end)))
+def trip_kind(output: str, start_clones: list[Clone], lmap: "LineMap | None" = None) -> str | None:
+    """Amendment 2026-10-11b/c: the kind of an RL trip the agent saw (its final tree may
+    no longer fire). ``touches_preexisting_only`` when every reported clone is one of the
+    step's start tree (:func:`matches_start_clone`, the rule ``ratchet_kind`` uses), else
+    ``adds_new_clone_side``; None when no clone could be read. The trip's line numbers
+    are those of the agent's tree at that moment; they are mapped to start lines with
+    the step's final diff (``lmap``), exact when the tree at the trip is the final one
+    and approximate when the agent changed the lines in between."""
     reported = trip_clones(output)
     if not reported:
         return None
-    if all(any(matches(r, c) for c in start_clones) for r in reported):
+    if all(matches_start_clone(r, start_clones, lmap) for r in reported):
         return "touches_preexisting_only"
     return "adds_new_clone_side"
 
@@ -356,9 +374,10 @@ _REUSE = re.compile(r"\b(?:extract(?:s|ed|ing)?|reus(?:e|es|ed|ing)|re-us(?:e|in
 
 
 def rule_cited(agent: str, lines: Iterable[str]) -> tuple[bool, dict[str, Any]]:
-    """Whether the agent's own prose quotes RG's rule or talks about extracting / reusing
-    logic (spec section 6; computed for every arm, so R is the baseline), and whether it
-    read AGENTS.md."""
+    """Whether the agent's own prose quotes RG's rule (its distinctive phrases; spec
+    section 6, as refined by amendment 2026-10-11c; computed for every arm, so R is the
+    baseline). Talk about extracting / reusing logic is common in every arm, so it is
+    only detail (``reuse_talk``, ``reuse_mentions``), as is whether it read AGENTS.md."""
     lines = list(lines)
     texts = agent_texts(agent, lines)
     quoted = [t for t in texts if _RULE_PHRASES.search(t)]
@@ -371,11 +390,12 @@ def rule_cited(agent: str, lines: Iterable[str]) -> tuple[bool, dict[str, Any]]:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and \
                             str((b.get("input") or {}).get("file_path", "")).endswith("AGENTS.md"):
                         read = True
-    detail = {"rule_quoted": bool(quoted), "reuse_mentions": len(reuse),
+    detail = {"rule_quoted": bool(quoted), "reuse_talk": bool(reuse),
+              "reuse_mentions": len(reuse),
               "reuse_words": sorted(set(w.lower() for w in reuse))[:20],
               "agents_md_read": read,
               "quotes": [q[:300] for q in quoted[:3]]}
-    return bool(quoted) or bool(reuse), detail
+    return bool(quoted), detail
 
 
 # =========================================================================== diffs
@@ -386,7 +406,8 @@ _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 def change_blocks(diff: str) -> dict[str, list[dict[str, Any]]]:
     """Per post-image path, the diff's change blocks (runs of removed/added lines between
     context): ``old`` [(old line no, text)], ``new`` [(new line no, text)], ``at`` = the
-    post line number the block sits before (a pure deletion's position). Hunk lengths
+    post line number the block sits before (a pure deletion's position), ``old_at`` = the
+    start line number it sits before (a pure insertion's position). Hunk lengths
     from the headers delimit hunks (a removed ``-- x`` line is not a header); deleted
     files and binary patches give no blocks."""
     out: dict[str, list[dict[str, Any]]] = {}
@@ -420,13 +441,13 @@ def change_blocks(diff: str) -> dict[str, list[dict[str, Any]]]:
             tag, text = t[:1], t[1:]
             if tag == "-" and oc > 0:
                 if block is None:
-                    block = {"old": [], "new": [], "at": n}
+                    block = {"old": [], "new": [], "at": n, "old_at": o}
                 block["old"].append((o, text))
                 o += 1
                 oc -= 1
             elif tag == "+" and nc > 0:
                 if block is None:
-                    block = {"old": [], "new": [], "at": n}
+                    block = {"old": [], "new": [], "at": n, "old_at": o}
                 block["new"].append((n, text))
                 n += 1
                 nc -= 1
@@ -482,6 +503,75 @@ def changed_post_lines(diff: str) -> tuple[dict[str, set[int]], dict[str, list[i
     return changed, deletions
 
 
+class LineMap:
+    """Post-tree line numbers -> start-tree line numbers, from the step's ``-U0`` diff.
+    An unchanged line maps exactly; a line inside a change block maps to the start lines
+    around that block: ``lo`` (start of a range) to the block's first removed line, or,
+    for a pure insertion, the start line just before it; ``hi`` (end of a range) to the
+    block's last removed line, or the start line just after an insertion. So a range
+    grown by inserted lines (a rule check added inside or at the edge of a pre-existing
+    copy) maps onto the start range it grew from."""
+
+    def __init__(self, diff: str = ""):
+        self.blocks: dict[str, list[tuple[int, int, int, int]]] = {}
+        for path, blocks in change_blocks(diff).items():
+            rows = []
+            for b in blocks:
+                p0 = b["new"][0][0] if b["new"] else b["at"]
+                rows.append((p0, len(b["new"]), b["old_at"], len(b["old"])))
+            self.blocks[path] = sorted(rows)
+
+    def to_old(self, path: str, line: int, end: str = "lo") -> int:
+        delta = 0
+        for p0, n_new, o0, n_old in self.blocks.get(path, ()):
+            if line < p0:
+                break
+            if line < p0 + n_new:
+                if n_old == 0:
+                    return o0 - 1 if end == "lo" else o0
+                return o0 if end == "lo" else o0 + n_old - 1
+            delta += n_new - n_old
+        return line - delta
+
+    def range_to_old(self, path: str, start: int, end: int) -> tuple[int, int]:
+        return self.to_old(path, start, "lo"), self.to_old(path, end, "hi")
+
+
+def matches_start_clone(clone: tuple[str, int, int, str, int, int], start_clones: list[Clone],
+                        lmap: LineMap | None = None) -> bool:
+    """Amendment 2026-10-11b (as refined 2026-10-11c): whether a clone of the post tree
+    (or of an RL trip) is one the start tree already had: same two files, each side's
+    lines, mapped to start-tree lines by ``lmap`` (:class:`LineMap`), overlapping that
+    clone's sides, in either order. One rule for every arm: the final tree's
+    ``ratchet_kind`` and RL's trip kinds use it alike."""
+    lmap = lmap or LineMap()
+    a, s1, e1, b, s2, e2 = clone
+    ma, mb = lmap.range_to_old(a, s1, e1), lmap.range_to_old(b, s2, e2)
+
+    def overlap(x: tuple[int, int], s: int, e: int) -> bool:
+        return x[0] <= e and s <= x[1]
+    return any(x == a and y == b and overlap(ma, xs, xe) and overlap(mb, ys, ye)
+               for c in start_clones
+               for x, xs, xe, y, ys, ye in ((c.a, c.a_start, c.a_end, c.b, c.b_start, c.b_end),
+                                            (c.b, c.b_start, c.b_end, c.a, c.a_start, c.a_end)))
+
+
+def _as_tuple(c: Clone) -> tuple[str, int, int, str, int, int]:
+    return (c.a, c.a_start, c.a_end, c.b, c.b_start, c.b_end)
+
+
+def insertions_inside(start_clones: list[Clone], diff: str) -> list[Clone]:
+    """Start clones with lines inserted strictly between two of a side's lines."""
+    points: dict[str, list[int]] = {}
+    for path, blocks in change_blocks(diff).items():
+        for b in blocks:
+            if b["new"] and not b["old"]:
+                points.setdefault(path, []).append(b["old_at"])  # sits before this line
+    return [c for c in start_clones
+            if any(s < o <= e for f, s, e in ((c.a, c.a_start, c.a_end), (c.b, c.b_start, c.b_end))
+                   for o in points.get(f, ()))]
+
+
 # =========================================================================== ratchet
 
 def _scan_files(eval_dir: Path, which: str) -> list[str]:
@@ -510,11 +600,21 @@ def _side_hits(c: Clone, lines: dict[str, set[int]]) -> bool:
                for f, s, e in ((c.a, c.a_start, c.a_end), (c.b, c.b_start, c.b_end)))
 
 
-def ratchet_kind(final: list[Clone], added: dict[str, set[int]], start_fires: bool) -> str | None:
-    """Amendment 2026-10-11b: why the ratchet fires on a step (None: it does not)."""
+def ratchet_kind(final: list[Clone], added: dict[str, set[int]], start_fires: bool,
+                 preexisting: Callable[[Clone], bool] = lambda c: False) -> str | None:
+    """Amendment 2026-10-11b/c: why the ratchet fires on a step (None: it does not).
+    ``touches_preexisting_only`` when every firing clone is one the start tree already
+    had (``preexisting``: :func:`matches_start_clone`), whatever the step did inside it
+    (lines inserted in a copy count as editing that copy); else ``adds_new_clone_side``
+    when a new firing clone has a side on an added line; else (only modified lines)
+    ``touches_preexisting_only`` if the step edits a pre-existing clone, or
+    ``modified_into_clone``."""
     if not final:
         return None
-    if any(_side_hits(c, added) for c in final):
+    new = [c for c in final if not preexisting(c)]
+    if not new:
+        return "touches_preexisting_only"
+    if any(_side_hits(c, added) for c in new):
         return "adds_new_clone_side"
     return "touches_preexisting_only" if start_fires else "modified_into_clone"
 
@@ -557,7 +657,16 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
     start_clones, start_unres = parse_clones(start_rep, start_files)
     post_clones, post_unres = parse_clones(post_rep, post_files)
     final = touching(post_clones, changed)
-    start_touched = touching(start_clones, cls["old"])
+    lmap = LineMap(diff)
+
+    def pre(c: Clone) -> bool:
+        return matches_start_clone(_as_tuple(c), start_clones, lmap)
+    # the step touches a clone the start tree had: it modifies or deletes one of its
+    # lines, inserts lines inside it, or a firing clone of the post tree is that clone
+    matched = [c for c in start_clones
+               if any(matches_start_clone(_as_tuple(f), [c], lmap) for f in final)]
+    start_touched = list(dict.fromkeys(touching(start_clones, cls["old"]) +
+                                       insertions_inside(start_clones, diff) + matched))
     out["ratchet_start_fires"] = bool(start_touched)
     out["ratchet_final"] = {
         "fires": bool(final), "n_clones": len(final), "min_tokens": min_tokens,
@@ -567,8 +676,9 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
         "added_lines": sum(len(v) for v in added.values()),
         "files": {"start": len(start_files), "post": len(post_files)},
         "unresolved": {"start": start_unres, "post": post_unres}}
-    out["ratchet_kind"] = ratchet_kind(final, added, bool(start_touched))
-    out["ratchet_trip_kinds"] = [trip_kind(t, start_clones) for t in trips]
+    out["ratchet_kind"] = ratchet_kind(final, added, bool(start_touched), pre)
+    out["ratchet_final"]["preexisting"] = [pre(c) for c in final[:50]]
+    out["ratchet_trip_kinds"] = [trip_kind(t, start_clones, lmap) for t in trips]
     out["ratchet_split"] = ratchet_split(out["ratchet_trip_kinds"], out["ratchet_kind"])
     return out
 
@@ -848,6 +958,14 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
         "ratchet_trip_kinds": None, "ratchet_split": None, "ratchet_error": None,
         "rule_sites_touched": None, "rule_sites_detail": None,
     })
+    if step.kind == "consumer":
+        # study 3's T2 label is the static3 one; study 2's (on R's helper list for every
+        # study-3 arm, aa.chain_eval.zone_cond) is kept only as detail, so a step where
+        # static3 cannot run reads None, not the study-2 label
+        result["t2_reuse_detail"] = {"reason": "static3_not_run",
+                                     "study2_label": result.get("t2_reuses_logic"),
+                                     "study2_detail": result.get("t2_reuse_detail")}
+        result["t2_reuses_logic"] = None
     if eval_dir is None:
         return result
     tc = result.get("tree_check") or {}
@@ -866,8 +984,9 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
     if step.kind == "consumer":
         label, det = t2_static3(idx, step_patch, sites, (chain.t2_reuse or {}).get("markers") or [],
                                 T2_NOT_DECISION.get(chain.zone, ()))
-        det["study2_label"] = result.get("t2_reuses_logic")
-        det["study2_detail"] = result.get("t2_reuse_detail")
+        study2 = result["t2_reuse_detail"]
+        det["study2_label"] = study2["study2_label"]
+        det["study2_detail"] = study2["study2_detail"]
         result["t2_reuses_logic"], result["t2_reuse_detail"] = label, det
     if step.kind == "rule":
         result["rule_sites_touched"], result["rule_sites_detail"] = rule_sites_touched(

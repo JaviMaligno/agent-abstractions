@@ -992,6 +992,9 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
                                               "carried_defects", "eval_error")}
                   for sid, r in results.items()},
         "duplication": dup,
+        # duplication.T0 is the tree T1 starts from: the untouched variant, or in an RC
+        # chain the agent's post-T0 tree (the untouched start is then duplication.start)
+        "duplication_T0_tree": "agent_t0_post" if has_t0 else "untouched_variant",
         "duplication_delta": ({k: dup[last.id][k] - dup["T0"][k] for k in dup["T0"]}
                               if "T0" in dup and last.id in dup else None),
         "cumulative_diff": None,
@@ -1063,10 +1066,25 @@ def evaluate_chain(chain_dir: Path, *, tasks_root: Path | None = None, force: bo
             log(f"{d}: evaluator crashed: {type(exc).__name__}: {exc}")
             continue
         if r is not None:
-            log(f"{d}: status={r['status']} correct={r['correct']} "
-                f"consumers={r['consumers_passed']}/{r['consumers_total']} "
-                f"carried={r['carried_defects']} eval_error={r['eval_error']}")
+            log(step_log_line(d, r))
     return summarise_chain(chain_dir, chain)
+
+
+def step_log_line(d: Path, r: dict) -> str:
+    """One progress line per evaluated step. Reads only keys every result may lack (an
+    RC chain's T0 result has no consumers or carried defects but the probe and the
+    inconsistency tests), so logging never stops a chain."""
+    parts = [f"status={r.get('status')}", f"correct={r.get('correct')}"]
+    if "consumers_total" in r:
+        parts.append(f"consumers={r.get('consumers_passed')}/{r.get('consumers_total')}")
+    if "carried_defects" in r:
+        parts.append(f"carried={r.get('carried_defects')}")
+    if "probe_changed_cases" in r:
+        parts.append(f"probe_changed={len(r.get('probe_changed_cases') or [])}")
+    if "inconsistencies_unified" in r:
+        parts.append(f"unified={r.get('inconsistencies_unified')}")
+    parts.append(f"eval_error={r.get('eval_error')}")
+    return f"{d}: " + " ".join(parts)
 
 
 def evaluate_all(root: Path | None = None, *, force: bool = False, workers: int = 2,

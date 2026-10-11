@@ -416,3 +416,51 @@ registered) is unchanged**; the split is reported beside it, descriptively, and
 - `rule_cited` (all arms, so R is the baseline): the agent's own prose (Claude Code
   text/thinking, Codex messages/reasoning) quotes the RG rule or talks about extracting or
   reusing logic; `gaming_flags` = `aa.static3.step_gaming_flags` (diff + runner record).
+
+## Amendment 2026-10-11c: one pre-existing-clone rule for every arm, trips past `tail`, `rule_cited` (§§5, 6), before any pilot
+
+Registered with the review fixes of plan Task 5, before any study-3 agent run (no pilot,
+no `runs3/`); no study-3 outcome was seen. Refines 2026-10-11b; the primary RL comparison
+is still unchanged.
+
+**The split was not the same rule in RL and in R/RG/RC (review, HIGH).** As registered,
+`ratchet_kind` called a firing clone new as soon as one side lay on an *added* line, so a
+rule check *inserted* inside copies the start tree already had (the T1 edit of Z1 and
+Z3, the T3 edit of Z4) read `adds_new_clone_side` with `ratchet_start_fires = false`,
+while RL's trip classification, which matches the clones against the start tree's,
+called the same edit `touches_preexisting_only`. Now both use one matcher
+(`aa.chain_eval3.matches_start_clone`): a firing clone (final tree or RL trip) is
+pre-existing when it joins the same two files as a start-tree clone and each side,
+mapped to start-tree lines through the step's `-U0` diff (inserted lines map to the
+start lines around the insertion, so a copy grown by a rule check maps onto the copy),
+overlaps that clone's side. `ratchet_kind`: `touches_preexisting_only` when every firing
+clone is pre-existing; else `adds_new_clone_side` when a new firing clone has a side on
+an added line; else, as before, `touches_preexisting_only` if the step edits a
+pre-existing clone or `modified_into_clone`. `ratchet_start_fires` also counts lines
+inserted inside a start-tree clone and firing clones that are a start-tree clone. A
+trip's line numbers are mapped with the step's final diff (exact when the tree at the
+trip is the final one). On real runs2 R steps (claude, chain 0: Z1 T1, Z3 T1, Z4 T3;
+fixtures in `tests/fixtures/study3/ratchet_real/`), R's counterfactual and an RL trip
+listing the same clones now both read `touches_preexisting_only`, with
+`ratchet_start_fires = true` (before: R read `adds_new_clone_side`, Z1 and Z3 with
+`ratchet_start_fires = false`). A copy pasted beside a pre-existing pair still reads
+`adds_new_clone_side`.
+
+**Trips past `tail` (review, LOW).** A tool result counts as a dup-check failure when it
+prints dup-check's header, its closing line or one of its clone rows as a line, so
+`yarn lint | tail -N` that cut the header still counts (clones read from the rows that
+remain); the script's own source (quoted literals) does not. Output that hides all of
+them cannot be seen; `ratchet_split` then falls back to `ratchet_kind`, as registered.
+
+**`rule_cited` (review, LOW).** `rule_cited` is now the rule *quoted* (the RG rule's
+distinctive phrases in the agent's own prose). Talk about extracting or reusing logic is
+common in every arm and is kept as detail (`rule_cited_detail.reuse_talk`,
+`reuse_mentions`), so R's baseline of `rule_cited` is not inflated by ordinary words.
+
+**Bookkeeping.** In study 3 the T2 `t2_reuses_logic` is the static3 label only: when
+static3 cannot run (step not evaluated, zone files or `sites.json` missing) it is None
+(`t2_reuse_detail.reason = static3_not_run`), and study 2's label (computed on R's
+helper list for RG/RL/RC) stays detail. `chain_result.json` says which tree
+`duplication.T0` is (`duplication_T0_tree`: `untouched_variant`, or `agent_t0_post` in
+an RC chain, whose untouched start is `duplication.start`). The chain evaluator's
+progress line no longer reads keys a T0 result lacks (it aborted RC chains).

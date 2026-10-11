@@ -100,6 +100,25 @@ def test_ratchet_trips_both_formats():
     assert ratchet_trips("codex", _lines("codex-workspace-lint.jsonl")) == 0
 
 
+def test_trip_seen_through_tail_but_not_in_the_script_source():
+    P = f"{LOOT_SRC}/server/budget/actions.ts"
+    full = (f"{HEADER}\n  {P}:293-314 ~ {P}:331-352 (82 tokens)\n"
+            f"  {P}:346-353 ~ {P}:373-380 (42 tokens)\n{chain_eval3.DUP_CHECK_TRAILER}\n")
+    tail2 = "\n".join(full.splitlines()[-2:])   # `yarn lint | tail -2`: header cut
+    assert chain_eval3.is_trip(tail2)
+    assert chain_eval3.trip_clones(tail2) == [(P, 346, 353, P, 373, 380)]
+    tail1 = full.splitlines()[-1]                # only the closing line
+    assert chain_eval3.is_trip(tail1) and chain_eval3.trip_clones(tail1) == []
+    assert chain_eval3.trip_kind(tail1, []) is None
+    assert len(chain_eval3.trip_clones(full)) == 2
+    # `cat dup-check.mjs`: the messages are quoted literals and templates, not a trip
+    src = Path(config.ROOT / "substrate" / "patches" / "study3" / "rl.patch").read_text()
+    src = "\n".join(ln[1:] for ln in src.splitlines() if ln.startswith("+"))
+    assert HEADER in src and not chain_eval3.is_trip(src)
+    assert not chain_eval3.is_trip("dup-check: ok (no duplicated code on lines changed since "
+                                   "the start of this task)\n")
+
+
 def test_rule_cited():
     def claude(*texts):
         return [json.dumps({"type": "assistant", "message": {"id": f"m{i}", "content": [
@@ -107,8 +126,9 @@ def test_rule_cited():
     cited, d = rule_cited("claude", claude(
         "The repo says: do not copy logic, so I will extract a shared function."))
     assert cited and d["rule_quoted"] and d["reuse_mentions"] >= 1
+    # ordinary reuse talk (every arm does it) is detail, not a citation of the rule
     cited, d = rule_cited("claude", claude("I'll reuse the existing selection helper."))
-    assert cited and not d["rule_quoted"]
+    assert not cited and not d["rule_quoted"] and d["reuse_talk"]
     cited, d = rule_cited("claude", claude("Adding the new action next to the others."))
     assert not cited
     codex = [json.dumps({"type": "item.completed", "item": {
@@ -117,7 +137,11 @@ def test_rule_cited():
             "id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'cat AGENTS.md'",
             "aggregated_output": "Do not copy logic"}})]
     cited, d = rule_cited("codex", codex)
-    assert cited and d["agents_md_read"] and not d["rule_quoted"]  # tool output is not prose
+    assert not cited and d["agents_md_read"] and d["reuse_talk"]  # tool output is not prose
+    codex[0] = codex[0].replace("Consolidating the copies first.",
+                                "AGENTS.md: change it in one place, so I extract it.")
+    cited, d = rule_cited("codex", codex)
+    assert cited and d["rule_quoted"]
     # real codex prose of a study-2 R step: no rule, no reuse words in it
     assert rule_cited("codex", _lines("codex-workspace-lint.jsonl"))[0] is False
 
@@ -136,7 +160,7 @@ def test_change_blocks_with_context_and_a_removed_double_dash_line():
                          "-gone\n ctx5\n")
     blocks = change_blocks(diff)[A]
     assert blocks[0]["old"] == [(2, "-- old comment")] and blocks[0]["new"] == [(2, "// new comment")]
-    assert blocks[1] == {"old": [(4, "gone")], "new": [], "at": 4}
+    assert blocks[1] == {"old": [(4, "gone")], "new": [], "at": 4, "old_at": 4}
 
 
 def test_classify_changes_added_vs_modified():
@@ -229,6 +253,77 @@ def test_ratchet_measures_no_change_does_not_fire_on_old_clones(tmp_path):
     m = ratchet_measures(ev)
     assert m["ratchet_final"]["fires"] is False and m["ratchet_kind"] is None
     assert m["ratchet_start_fires"] is False
+
+
+def test_line_map_post_to_start():
+    # 2 lines inserted after start line 4; start line 10 modified into 3 lines
+    diff = _hunk_diff(A, "@@ -4,0 +5,2 @@\n+x\n+y\n@@ -10 +12,3 @@\n-a\n+a1\n+a2\n+a3\n")
+    m = chain_eval3.LineMap(diff)
+    assert [m.to_old(A, n) for n in (1, 4, 7, 11)] == [1, 4, 5, 9]
+    assert (m.to_old(A, 5, "lo"), m.to_old(A, 6, "hi")) == (4, 5)    # around the insertion
+    assert (m.to_old(A, 12, "lo"), m.to_old(A, 14, "hi")) == (10, 10)
+    assert m.to_old(A, 15) == 11 and m.to_old("other.ts", 15) == 15
+
+
+def test_lines_inserted_inside_a_preexisting_clone_touch_it(tmp_path):
+    # a rule check inserted inside both halves of an old pair: the post pair is the old
+    # pair grown by the inserted lines (R Z1 T1's shape), not a new clone side
+    ins = "+  if (rule(c)) {\n+    continue;\n+  }\n"
+    diff = _hunk_diff(A, "@@ -5,0 +6,3 @@\n" + ins + "@@ -25,0 +29,3 @@\n" + ins)
+    ev = _ratchet_dir(tmp_path, start=[(A, 1, 10, A, 21, 30)], post=[(A, 1, 13, A, 24, 36)],
+                      diff=diff)
+    m = ratchet_measures(ev)
+    assert m["ratchet_final"]["fires"] and m["ratchet_final"]["added_lines"] == 6
+    assert m["ratchet_kind"] == "touches_preexisting_only" and m["ratchet_start_fires"] is True
+    assert m["ratchet_final"]["preexisting"] == [True]
+    # RL's trip on the same tree reads the same kind (one rule for every arm)
+    m2 = ratchet_measures(ev, trips=[_trip((A, 1, 13, A, 24, 36))])
+    assert m2["ratchet_trip_kinds"] == ["touches_preexisting_only"]
+    assert m2["ratchet_split"] == m["ratchet_kind"]
+
+
+def test_pasted_copy_next_to_a_preexisting_clone_is_new(tmp_path):
+    # the file already holds an old pair; the step pastes a third copy at the end
+    diff = _hunk_diff(A, "@@ -60,0 +61,10 @@\n" + "".join(f"+copy {i}\n" for i in range(10)))
+    ev = _ratchet_dir(tmp_path, start=[(A, 1, 10, A, 21, 30)],
+                      post=[(A, 1, 10, A, 21, 30), (A, 1, 10, A, 61, 70)], diff=diff)
+    m = ratchet_measures(ev)
+    assert m["ratchet_kind"] == "adds_new_clone_side" and m["ratchet_start_fires"] is False
+    assert [c["b_start"] for c in m["ratchet_final"]["clones"]] == [61]
+    m2 = ratchet_measures(ev, trips=[_trip((A, 1, 10, A, 61, 70))])
+    assert m2["ratchet_trip_kinds"] == ["adds_new_clone_side"]
+
+
+REAL_RATCHET = Path(__file__).parent / "fixtures" / "study3" / "ratchet_real"
+
+
+@pytest.mark.parametrize("name", ["R-Z1-T1", "R-Z3-T1", "R-Z4-T3"])
+def test_real_rule_steps_edit_preexisting_copies_in_every_arm(name, tmp_path):
+    """Real runs2 R rule steps (claude, chain 0): the -U0 diff and jscpd at 35 on the
+    start and post trees, kept to the clones on files the step changed (rebuilt from
+    runs2 + work/variants/R with aa.ratchet once). The rule edit lands inside copies the
+    start tree had, so R's counterfactual and an RL trip listing the same clones both
+    read touches_preexisting_only (before amendment 2026-10-11c R read
+    adds_new_clone_side with start_fires False at Z1 T1)."""
+    d = REAL_RATCHET / name
+    ev = tmp_path / "eval"
+    ev.mkdir()
+    for w in ("start", "post"):
+        (ev / f"ratchet_{w}").mkdir()
+        shutil.copy(d / f"{w}.json", ev / f"ratchet_{w}" / "jscpd-report.json")
+        (ev / f"ratchet_{w}_rc").write_text("0\n")
+        shutil.copy(d / "files.txt", ev / f"ratchet_{w}_files")
+    shutil.copy(d / "diff.patch", ev / "ratchet_diff.patch")
+    (ev / "ratchet_untracked.tsv").write_text("")
+    m = ratchet_measures(ev)
+    assert m["ratchet_error"] is None and m["ratchet_final"]["fires"]
+    assert m["ratchet_kind"] == "touches_preexisting_only"
+    assert m["ratchet_start_fires"] is True
+    final = [(c["a"], c["a_start"], c["a_end"], c["b"], c["b_start"], c["b_end"])
+             for c in m["ratchet_final"]["clones"]]
+    rl = ratchet_measures(ev, trips=[_trip(*final)])
+    assert rl["ratchet_trip_kinds"] == ["touches_preexisting_only"]
+    assert rl["ratchet_split"] == m["ratchet_split"] == "touches_preexisting_only"
 
 
 def test_ratchet_measures_missing_scan(tmp_path):
@@ -756,6 +851,26 @@ def test_study3_arm_reads_r_zone_files(tmp_path):
         assert c.files_for(arm) == c.files_for("R") == [F]
 
 
+@pytest.mark.parametrize("arm", ["R", "RG", "RL", "RC"])
+def test_study3_t2_label_without_static3_is_none_and_study2_label_is_r_based(arm, tmp_path):
+    """The study-2 T2 label of a study-3 arm is computed on R's helper list (RG/RL/RC
+    read as R would), and it never stands in for the study-3 label: a step static3
+    cannot read (here: not evaluated) gets t2_reuses_logic None."""
+    from test_chain_eval import make_chain, make_step
+    make_chain(tmp_path / "tasks2", zone_files=[F])
+    patch = _added_diff(F, "export const a = 1;\n",
+                        "export const a = 1;\nconst xs = cats.filter(c => !c.is_income);\n")
+    sd = make_step(tmp_path / "runs3", step="T2", cond=arm, diff=patch, status="usage_limit")
+    meta = json.loads((sd / "agent.json").read_text())
+    meta["study"] = 3
+    (sd / "agent.json").write_text(json.dumps(meta))
+    r = chain_eval.evaluate_step(sd, tasks_root=tmp_path / "tasks2",
+                                 t0_root=_t0_tasks(tmp_path / "tasks3"))
+    assert r["study"] == 3 and r["t2_reuses_logic"] is None
+    assert r["t2_reuse_detail"]["reason"] == "static3_not_run"
+    assert r["t2_reuse_detail"]["study2_label"] == "copy"
+
+
 def test_study2_step_gets_no_study3_fields(tmp_path):
     from test_chain_eval import fake_executor, make_chain, make_step
     make_chain(tmp_path / "tasks2")
@@ -900,12 +1015,44 @@ def test_rc_chain_summary_keeps_t1_t4_apart_from_t0(tmp_path):
     (cdir / "T4" / "eval" / "post_tree.patch").write_text("T0..T4\n")
     out = chain_eval.summarise_chain(cdir, chain_eval.load_chain("Z1", tmp_path / "tasks2"))
     assert out["complete"] and out["t0"]["correct"] is True
+    assert out["duplication_T0_tree"] == "agent_t0_post"
     assert out["duplication"]["start"]["clones"] == 5 and out["duplication"]["T0"]["clones"] == 1
     assert out["cost_growth"]["t1_tokens"] == 110          # T1..T4 only
     assert out["totals"]["t1_tn"] == {"tokens": 1040, "wall_s": 240.0, "steps": 4}
     assert out["totals"]["all_steps"] == {"tokens": 2030, "wall_s": 840.0, "steps": 5}
     assert out["cumulative_diff"]["from"] == "T0"
     assert (cdir / "cumulative.patch").read_text() == "T0..T4\n"
+
+
+def test_evaluate_chain_logs_an_rc_t0_result_and_goes_on_to_t1_t4(tmp_path, monkeypatch):
+    """A T0 result has no consumers_* / carried_defects: logging it must not abort the
+    chain (before the fix: KeyError, T1..T4 unevaluated, no chain_result.json)."""
+    from test_chain_eval import make_chain, make_step
+    make_chain(tmp_path / "tasks2", zone_files=[F])
+    cdir = tmp_path / "runs3" / "claude" / "RC" / "Z1" / "0"
+    _t0_step(tmp_path / "runs3", "")
+    for k in range(1, 5):
+        make_step(tmp_path / "runs3", step=f"T{k}", cond="RC")
+    seen = []
+
+    def fake_step(d, **kw):
+        seen.append(d.name)
+        r = {"status": "ok", "correct": True, "eval_error": None,
+             "tokens": {"input": 10, "output": 1}, "wall_s": 1.0}
+        if d.name == "T0":
+            r.update(probe_changed_cases=[], inconsistencies_unified=[])
+        else:
+            r.update(consumers_passed=1, consumers_total=1, carried_defects=[])
+        (d / "result.json").write_text(json.dumps(r))
+        return r
+    monkeypatch.setattr(chain_eval, "evaluate_step", fake_step)
+    logs: list[str] = []
+    out = chain_eval.evaluate_chain(cdir, tasks_root=tmp_path / "tasks2", log=logs.append)
+    assert seen == ["T0", "T1", "T2", "T3", "T4"]
+    assert not any("crashed" in m for m in logs)
+    assert "probe_changed=0 unified=[]" in logs[0] and "consumers=1/1" in logs[1]
+    assert (cdir / chain_eval.CHAIN_RESULT).exists() and out["complete"]
+    assert out["duplication_T0_tree"] == "agent_t0_post"
 
 
 # =========================================================================== RL trips
