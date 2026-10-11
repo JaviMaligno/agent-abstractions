@@ -1,7 +1,8 @@
-"""Study 2: run an agent over a chain of dependent steps, carrying its tree.
+"""Studies 2 and 3: run an agent over a chain of dependent steps, carrying its tree.
 
-Layout: ``runs2/<agent>/<cond>/<zone>/<chain>/`` with ``chain.json`` (per-step
-statuses) and one dir per step ``T<k>/``:
+Layout: ``runs2/<agent>/<cond>/<zone>/<chain>/`` (study 3: ``runs3/``, pilot
+``runs3-pilot/``) with ``chain.json`` (per-step statuses) and one dir per step
+``T<k>/``:
 
   transcript.jsonl  raw agent stdout
   stderr.log        agent stderr
@@ -20,8 +21,12 @@ statuses) and one dir per step ``T<k>/``:
   diff_ok           diff.patch re-applied on the start tree reproduces post_tree
   tree.tar          only when diff_ok is missing: the tree as the agent left it
                     (no .git, no node_modules); the next step starts from it
+  cli_version       ``claude --version`` / ``codex --version`` in the container
+  index_flags, stash_present, gitattributes_changed, info_attributes, ...
+                    git state that hides changes from the dump (see ``git_hiding``)
   agent.json        status, usage, wall, carry record, ... (as study 1, plus
-                    zone/chain/step)
+                    zone/chain/step, the step's limits, the model and CLI version
+                    reported by the run, ``git_hiding``)
 
 Carrying (plan Task 3): step 1 starts from the untouched variant image; step k starts
 from the image + the verified diffs of steps 1..k-1 applied in order with
@@ -37,6 +42,13 @@ prompt mounted, blocked hosts, no web, isolated agent config, same effort. The
 carried patches arrive on stdin as a tar and are deleted before the agent starts,
 and the start tree is committed into a fresh repository (no history): the code is
 the only carrier between steps. Hidden tests are never mounted.
+
+Study 3 (spec 2026-10-10, plan Task 4): arms R, RG, RL, RC, each on its own image.
+An RC chain runs T0 (``tasks3/<zone>/T0/statement.md``, 40 min / 90 turns) before
+T1..T4; T0 is carried exactly like any other step (T1's start tree = image + T0's
+verified diff, or T0's tree.tar) and is stored as step ``T0`` with ``step_index``
+None, so T1..T4 keep the study-2 indices 0..3 and nothing of T1..T4 counts T0. The
+scheduler interleaves arms per agent (:func:`build_chain_queue3`).
 
 A step that leaves broken code is still ``ok``/``timeout`` and the chain goes on
 from its tree (carried defects are an outcome). ``infra`` stops the chain at that
@@ -61,10 +73,16 @@ from pathlib import Path
 
 from aa import config, runner
 from aa.agents import detect_contamination, parse_stream
-from aa.chains import Chain, load_chain
+from aa.chains import Chain, T0_ID, load_arm_chain
 
 RUNS2 = config.ROOT / os.environ.get("AA_RUNS2_DIR", "runs2")
+RUNS3 = config.ROOT / os.environ.get("AA_RUNS3_DIR", "runs3")
+RUNS_PILOT = {2: config.ROOT / "runs2-pilot", 3: config.ROOT / "runs3-pilot"}
 CONDITIONS2: tuple[str, ...] = tuple(getattr(config, "CONDITIONS2", ("R", "F")))
+# Study 3 arms, in the order the scheduler rotates (ARMS[(i + k) % 4]).
+ARMS: tuple[str, ...] = tuple(config.CONDITIONS3)
+STUDY_CONDITIONS = {2: CONDITIONS2, 3: ARMS}
+STUDY_RUNS = {2: RUNS2, 3: RUNS3}
 CHAINS = 8
 SCHEDULE_SEED = 20261008
 # Steps whose tree the next step starts from (a broken or timed-out step is carried).
@@ -87,8 +105,25 @@ def chain_dir(agent: str, cond: str, zone: str, chain_idx: int,
     return (runs_root or RUNS2) / agent / cond / zone / str(chain_idx)
 
 
-def container_name(agent: str, cond: str, zone: str, chain_idx: int, step_id: str) -> str:
-    return f"aa2-{agent}-{cond}-{zone}-{chain_idx}-{step_id}".lower()
+def container_name(agent: str, cond: str, zone: str, chain_idx: int, step_id: str,
+                   study: int = 2) -> str:
+    return f"aa{study}-{agent}-{cond}-{zone}-{chain_idx}-{step_id}".lower()
+
+
+def study_of(conds: Iterable[str], study: int | None = None) -> int:
+    """The study a set of conditions belongs to: ``study`` if given (validated), else 3
+    when any study-3-only arm (RG, RL, RC) is present, else 2. ValueError when a
+    condition is not in the study (e.g. F in study 3, A anywhere)."""
+    conds = list(conds)
+    if study is None:
+        study = 3 if any(c in ARMS and c not in CONDITIONS2 for c in conds) else 2
+    if study not in STUDY_CONDITIONS:
+        raise ValueError(f"unknown study {study!r}")
+    bad = [c for c in conds if c not in STUDY_CONDITIONS[study]]
+    if bad:
+        raise ValueError(f"condition(s) {bad} not in study {study} "
+                         f"({', '.join(STUDY_CONDITIONS[study])})")
+    return study
 
 
 # --------------------------------------------------------------------------- container
@@ -101,17 +136,50 @@ def _auth_setup(agent: str) -> str:
     raise ValueError(f"unknown agent {agent!r}")
 
 
+def version_command(agent: str) -> str:
+    """The CLI's own version report, run in the container before the agent."""
+    return f"{config.engine(agent)} --version"
+
+
+# Git state after the agent that can keep a change out of `git add -A` / `git diff`
+# (re-review of plan Tasks 1-3): attribute and exclude sources outside the tree, index
+# entries marked assume-unchanged (lowercase tag in `git ls-files -v`) or skip-worktree
+# (S), and a stash. Written to /out as files; read by read_git_hiding.
+GIT_HIDING_SCRIPT = [
+    'if [ -d .git ]; then',
+    '  git ls-files -v 2>/dev/null | grep -E "^([a-z]|S) " > "$O/index_flags"',
+    '  if git rev-parse -q --verify refs/stash >/dev/null 2>&1; then echo 1; else echo 0; fi '
+    '> "$O/stash_present"',
+    '  : > "$O/attributes_sources"; : > "$O/excludes_sources"',
+    '  [ -s .git/info/attributes ] && echo info/attributes >> "$O/attributes_sources"',
+    '  [ -n "$(git config --get core.attributesFile 2>/dev/null)" ] '
+    '&& echo core.attributesFile >> "$O/attributes_sources"',
+    '  [ -s "$HOME/.config/git/attributes" ] && echo "~/.config/git/attributes" '
+    '>> "$O/attributes_sources"',
+    '  [ "$(git hash-object .git/info/exclude 2>/dev/null)" = "$EX0" ] '
+    '|| echo info/exclude >> "$O/excludes_sources"',
+    '  [ -n "$(git config --get core.excludesFile 2>/dev/null)" ] '
+    '&& echo core.excludesFile >> "$O/excludes_sources"',
+    '  [ -s "$HOME/.config/git/ignore" ] && echo "~/.config/git/ignore" >> "$O/excludes_sources"',
+    '  touch "$O/git_checked"',
+    'fi',
+]
+
+
 def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
                            workdir: str = "/work/actual", out: str = "/out",
-                           agent_cmd: str | None = None, auth: str | None = None) -> str:
+                           agent_cmd: str | None = None, auth: str | None = None,
+                           turn_limit: int = config.TURN_LIMIT,
+                           version_cmd: str | None = None) -> str:
     """Build step k's start tree from the start bundle (tar on stdin), run the agent
     under `timeout`, dump the diff against the start commit and verify it.
 
-    ``workdir``/``out``/``agent_cmd``/``auth`` exist so tests can run the same
-    script locally with a fake agent; real runs use the defaults.
+    ``workdir``/``out``/``agent_cmd``/``auth``/``version_cmd`` exist so tests can run
+    the same script locally with a fake agent; real runs use the defaults.
     """
     auth = _auth_setup(agent) if auth is None else auth
-    cmd = runner.agent_command(agent) if agent_cmd is None else agent_cmd
+    cmd = runner.agent_command(agent, turn_limit) if agent_cmd is None else agent_cmd
+    version_cmd = version_command(agent) if version_cmd is None else version_cmd
     fail = lambda msg: f'{{ echo "aa: {msg}" >&2; exit {SETUP_EXIT}; }}'  # noqa: E731
     commit = "git -c commit.gpgsign=false commit -q --no-verify"
     return "\n".join([
@@ -135,12 +203,15 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
         'echo "$START" > "$O/start_commit"',
         'git rev-parse "HEAD^{tree}" > "$O/start_tree"',
         'touch "$O/setup_ok"',
+        'EX0=$(git hash-object .git/info/exclude 2>/dev/null)',
         auth,
+        f'{version_cmd} > "$O/cli_version" 2>/dev/null < /dev/null || rm -f "$O/cli_version"',
         f"timeout {wall_limit_s} bash -c '{runner._sq(cmd)}' < /dev/null",
         'echo $? > "$O/exit_code"',
         # Dump: whatever the agent did to HEAD/branches, diff the worktree against
         # the recorded start commit; then prove the diff reproduces the tree.
         'cd "$W" 2>/dev/null && rm -f .git/index.lock',
+        *GIT_HIDING_SCRIPT,
         # The start commit as RL's dup-check finds it after the agent (the root of
         # HEAD named "start", else HEAD's only root) and whether HEAD descends from the
         # recorded one: a rewritten start would hide changes from `git diff <start>`.
@@ -150,6 +221,11 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
         'else set -- $R; [ $# -eq 1 ] && echo "$1" > "$O/start_commit_after"; fi',
         'if [ -n "$R" ]; then git merge-base --is-ancestor "$START" HEAD 2>/dev/null '
         '&& echo 1 > "$O/start_commit_ancestor" || echo 0 > "$O/start_commit_ancestor"; fi',
+        # A changed .gitattributes (e.g. `* text=auto` dropped) changes how files hash on
+        # the next step's fresh `git add -A`, while stat-clean index entries here keep the
+        # old normalization: renormalize then, or the carry would not reproduce the tree.
+        'git add -A >/dev/null 2>&1 && git diff --cached --name-only --no-renames "$START" '
+        '2>/dev/null | grep -qE "(^|/)\\.gitattributes$" && git add --renormalize . >/dev/null 2>&1',
         'if git add -A >/dev/null 2>&1 && git diff --cached --binary "$START" > "$O/diff.patch" '
         '&& git write-tree > "$O/post_tree"; then',
         '  I=$(mktemp -u)',
@@ -158,6 +234,10 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
         '&& [ "$(GIT_INDEX_FILE="$I" git write-tree)" = "$(cat "$O/post_tree")" ]; '
         'then touch "$O/diff_ok"; fi',
         '  rm -f "$I"',
+        # .gitattributes added/changed/removed in the tree (diff/merge/filter attributes
+        # change what `git diff` shows); --no-renames lists both sides of a move.
+        '  [ -f "$O/git_checked" ] && git diff --cached --name-only --no-renames "$START" '
+        '2>/dev/null | grep -E "(^|/)\\.gitattributes$" > "$O/gitattributes_changed"',
         'fi',
         '[ -f "$O/diff_ok" ] || tar --exclude=./.git --exclude=node_modules -cf "$O/tree.tar" .',
     ])
@@ -165,7 +245,8 @@ def chain_container_script(agent: str, wall_limit_s: int = config.WALL_LIMIT_S,
 
 def chain_docker_argv(agent: str, cond: str, name: str, prompt_file: Path, out_dir: Path,
                       codex_auth_dir: Path | None = None,
-                      wall_limit_s: int = config.WALL_LIMIT_S) -> list[str]:
+                      wall_limit_s: int = config.WALL_LIMIT_S,
+                      turn_limit: int = config.TURN_LIMIT) -> list[str]:
     """`docker run -i` argv with study 1's isolation; the start bundle goes to stdin."""
     argv = ["docker", "run", "--rm", "-i", "--name", name, "--cpus", runner.CPUS,
             "--memory", runner.MEMORY,
@@ -179,18 +260,22 @@ def chain_docker_argv(agent: str, cond: str, name: str, prompt_file: Path, out_d
         argv += ["-v", f"{codex_auth_dir}:/codex-auth:ro", "-e", "CODEX_HOME=/tmp/codexhome"]
     else:
         raise ValueError(f"unknown agent {agent!r}")
-    argv += [runner.image_tag(cond), "bash", "-lc", chain_container_script(agent, wall_limit_s)]
+    argv += [runner.image_tag(cond), "bash", "-lc",
+             chain_container_script(agent, wall_limit_s, turn_limit=turn_limit)]
     return argv
 
 
-# Launcher(agent, cond, name, prompt_file, out_dir, tmp_dir, wall_limit_s) -> (argv, env)
-Launcher = Callable[[str, str, str, Path, Path, Path, int], tuple[list[str], dict[str, str]]]
+# Launcher(agent, cond, name, prompt_file, out_dir, tmp_dir, wall_limit_s, turn_limit)
+#   -> (argv, env)
+Launcher = Callable[[str, str, str, Path, Path, Path, int, int],
+                    tuple[list[str], dict[str, str]]]
 # Executor(argv, env, stdin_file, timeout_s, name) -> (returncode or None, stderr tail)
 Executor = Callable[[list[str], dict[str, str], Path, float, str], tuple[int | None, str]]
 
 
 def docker_launcher(agent: str, cond: str, name: str, prompt_file: Path, out_dir: Path,
-                    tmp: Path, wall_limit_s: int) -> tuple[list[str], dict[str, str]]:
+                    tmp: Path, wall_limit_s: int,
+                    turn_limit: int = config.TURN_LIMIT) -> tuple[list[str], dict[str, str]]:
     env = os.environ.copy()
     auth_dir = None
     if config.engine(agent) == "claude":
@@ -199,7 +284,8 @@ def docker_launcher(agent: str, cond: str, name: str, prompt_file: Path, out_dir
         auth_dir = tmp / "codex-auth"
         auth_dir.mkdir()
         shutil.copy(runner.CODEX_AUTH, auth_dir / "auth.json")
-    return chain_docker_argv(agent, cond, name, prompt_file, out_dir, auth_dir, wall_limit_s), env
+    return chain_docker_argv(agent, cond, name, prompt_file, out_dir, auth_dir, wall_limit_s,
+                             turn_limit), env
 
 
 def subprocess_executor(argv: list[str], env: dict[str, str], stdin_file: Path,
@@ -262,6 +348,59 @@ def write_bundle(cdir: Path, plan: dict, dest: Path) -> Path:
     return dest
 
 
+# --------------------------------------------------------------------------- records
+
+def _lines(path: Path) -> list[str]:
+    return [ln for ln in path.read_text(errors="replace").splitlines() if ln.strip()] \
+        if path.exists() else []
+
+
+def read_git_hiding(out: Path) -> dict | None:
+    """Git state after the agent that can hide changes from the dump (written by
+    GIT_HIDING_SCRIPT); None when it could not be read (no .git after the agent)."""
+    if not (out / "git_checked").exists():
+        return None
+    return {
+        "gitattributes_changed": _lines(out / "gitattributes_changed"),
+        "attributes_sources": _lines(out / "attributes_sources"),
+        # `git ls-files -v` lines: "<tag> <path>", lowercase = assume-unchanged, S = skip-worktree
+        "index_flags": _lines(out / "index_flags"),
+        "excludes_sources": _lines(out / "excludes_sources"),
+        "stash_present": _read_text(out / "stash_present") == "1",
+    }
+
+
+def reported_models(lines: Iterable[str]) -> list[str]:
+    """Distinct model ids the transcript names, in order of appearance: Claude Code's
+    init message and each assistant message (``message.model``). Codex's ``--json``
+    stream names none (the requested id is ``model``)."""
+    out: list[str] = []
+    for ln in lines:
+        try:
+            obj = json.loads(ln)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg = obj.get("message")
+        for m in (obj.get("model"), msg.get("model") if isinstance(msg, dict) else None):
+            if isinstance(m, str) and m and m not in out:
+                out.append(m)
+    return out
+
+
+def step_limits(step, wall_limit_s: int) -> tuple[int, int]:
+    """(wall seconds, turns) of a step: its own (T0) or the chain defaults."""
+    return (step.wall_limit_s or wall_limit_s, step.turn_limit or config.TURN_LIMIT)
+
+
+def step_index(chain: Chain, k: int) -> int | None:
+    """Index of step ``k`` among T1..Tn (0-based, as in study 2); None for T0."""
+    if chain.steps[k].id == T0_ID:
+        return None
+    return k - sum(1 for s in chain.steps[:k] if s.id == T0_ID)
+
+
 # --------------------------------------------------------------------------- one step
 
 def _write_agent_json(out: Path, record: dict) -> None:
@@ -271,20 +410,24 @@ def _write_agent_json(out: Path, record: dict) -> None:
 def run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int,
              runs_root: Path | None = None, wall_limit_s: int = config.WALL_LIMIT_S,
              launcher: Launcher = docker_launcher,
-             executor: Executor = subprocess_executor) -> Path:
-    """Run step ``k`` (0-based) of one chain; returns the step dir (always has agent.json)."""
-    cdir = chain_dir(agent, cond, chain.zone, chain_idx, runs_root)
+             executor: Executor = subprocess_executor, study: int = 2) -> Path:
+    """Run step ``k`` (0-based position in ``chain.steps``) of one chain; returns the
+    step dir (always has agent.json). ``wall_limit_s`` is the T1..Tn limit; T0 has its own."""
+    cdir = chain_dir(agent, cond, chain.zone, chain_idx, runs_root or STUDY_RUNS[study])
     step = chain.steps[k]
     out = cdir / step.id
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
+    wall, turns = step_limits(step, wall_limit_s)
     base = {"agent": agent, "cond": cond, "zone": chain.zone, "chain": chain_idx,
-            "step": step.id, "step_index": k, "model": config.MODELS.get(agent),
-            "effort": config.EFFORT, "cli_version": runner.CLI_VERSIONS.get(agent)}
+            "step": step.id, "step_index": step_index(chain, k),
+            "model": config.MODELS.get(agent),
+            "effort": config.EFFORT, "cli_version": runner.CLI_VERSIONS.get(agent),
+            "study": study, "limits": {"wall_s": wall, "turns": turns}}
     try:
-        return _run_step(agent, cond, chain, chain_idx, k, cdir, out, base, wall_limit_s,
-                         launcher, executor)
+        return _run_step(agent, cond, chain, chain_idx, k, cdir, out, base, wall, turns,
+                         launcher, executor, study)
     except Exception as e:  # noqa: BLE001 - recorded so the step is never silently lost
         _write_agent_json(out, base | {"status": "harness_error",
                                        "error": f"{type(e).__name__}: {e}"})
@@ -292,19 +435,20 @@ def run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int,
 
 
 def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir: Path,
-              out: Path, base: dict, wall_limit_s: int, launcher: Launcher,
-              executor: Executor) -> Path:
+              out: Path, base: dict, wall_limit_s: int, turn_limit: int, launcher: Launcher,
+              executor: Executor, study: int) -> Path:
     step = chain.steps[k]
     plan = start_plan(cdir, chain.step_ids, k)
     (out / "start.json").write_text(json.dumps(plan, indent=2) + "\n")
     prompt = runner.render_prompt(step.statement())
-    name = container_name(agent, cond, chain.zone, chain_idx, step.id)
+    name = container_name(agent, cond, chain.zone, chain_idx, step.id, study)
     with tempfile.TemporaryDirectory(prefix="aa2-step-") as tmp:
         tmp = Path(tmp)
         prompt_file = tmp / "prompt.txt"
         prompt_file.write_text(prompt)
         bundle = write_bundle(cdir, plan, tmp / "start.tar")
-        argv, env = launcher(agent, cond, name, prompt_file, out, tmp, wall_limit_s)
+        argv, env = launcher(agent, cond, name, prompt_file, out, tmp, wall_limit_s,
+                             turn_limit)
         started = datetime.now(timezone.utc)
         t0 = time.monotonic()
         docker_rc, docker_err = executor(argv, env, bundle, wall_limit_s + HOST_GRACE_S, name)
@@ -315,7 +459,7 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
     lines = transcript.read_text(errors="replace").splitlines() if transcript.exists() else []
     usage, outcome = parse_stream(agent, lines)
     status = runner.classify_setup((out / "setup_ok").exists(), docker_rc) \
-        or runner.classify_status(outcome, exit_code, usage)
+        or runner.classify_status(outcome, exit_code, usage, turn_limit)
     start_tree = _read_text(out / "start_tree")
     expected = plan["expected_start_tree"]
     carry_exact = None if expected is None or start_tree is None else start_tree == expected
@@ -341,6 +485,11 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
         # RL gaming evidence (aa.static3.runner_flags): diff.patch cannot show it
         "start_commit": start_commit, "start_commit_after": start_after,
         "start_commit_ancestor": start_ancestor, "start_commit_rewritten": rewritten,
+        # changes kept out of the dump (aa.static3.runner_flags); None: .git gone
+        "git_hiding": read_git_hiding(out),
+        # what the run itself reports (the requested ones are model / cli_version)
+        "model_reported": reported_models(lines),
+        "cli_version_reported": _read_text(out / "cli_version") or None,
         "diff_ok": (out / "diff_ok").exists(),
         "tree_fallback": (out / "tree.tar").exists(),
         "contamination_flag": bool(hits), "contamination_hits": hits,
@@ -370,10 +519,13 @@ def chain_status(statuses: dict[str, str | None]) -> str | None:
     return None
 
 
-def _write_chain_json(cdir: Path, agent: str, cond: str, chain: Chain, chain_idx: int) -> None:
+def _write_chain_json(cdir: Path, agent: str, cond: str, chain: Chain, chain_idx: int,
+                      study: int = 2) -> None:
     st = chain_statuses(cdir, chain.step_ids)
     rec = {"agent": agent, "cond": cond, "zone": chain.zone, "chain": chain_idx,
            "steps": st, "status": chain_status(st)}
+    if study != 2:  # study-2 chain.json unchanged
+        rec["study"] = study
     cdir.mkdir(parents=True, exist_ok=True)
     (cdir / "chain.json").write_text(json.dumps(rec, indent=2) + "\n")
 
@@ -382,14 +534,19 @@ def run_chain(agent: str, cond: str, zone: str, chain_idx: int,
               runs_root: Path | None = None, tasks_root: Path | None = None,
               wall_limit_s: int = config.WALL_LIMIT_S, only_step: str | None = None,
               launcher: Launcher = docker_launcher,
-              executor: Executor = subprocess_executor) -> ChainResult:
+              executor: Executor = subprocess_executor, study: int = 2,
+              t0_root: Path | None = None) -> ChainResult:
     """Run (or resume) one chain: steps in series, finished steps skipped.
 
     Stops at the first step that is not carried (infra / setup_error /
     harness_error). Re-running a step removes the later steps (stale start tree).
     ``only_step`` runs that single step (its predecessors must be carried).
+    ``study`` 3 takes the arms R/RG/RL/RC (runs3/ by default); an RC chain starts
+    with T0 from ``t0_root`` (default tasks3/).
     """
-    chain = load_chain(zone, tasks_root)
+    study_of([cond], study)
+    chain = load_arm_chain(zone, cond, tasks_root, t0_root)
+    runs_root = runs_root or STUDY_RUNS[study]
     cdir = chain_dir(agent, cond, zone, chain_idx, runs_root)
     ids = list(chain.step_ids)
     if only_step is not None and only_step not in ids:
@@ -403,25 +560,25 @@ def run_chain(agent: str, cond: str, zone: str, chain_idx: int,
             if k > ids.index(only_step):
                 break
             if st not in CARRIED:
-                _write_chain_json(cdir, agent, cond, chain, chain_idx)
+                _write_chain_json(cdir, agent, cond, chain, chain_idx, study)
                 return ChainResult(st or "harness_error", sdir)
             continue
         if st in CARRIED and not forced:
             last = sdir
             continue
         if st == "setup_error" and not forced:
-            _write_chain_json(cdir, agent, cond, chain, chain_idx)
+            _write_chain_json(cdir, agent, cond, chain, chain_idx, study)
             return ChainResult("setup_error", sdir)
         for later in ids[k + 1:]:
             if (cdir / later).exists():
                 shutil.rmtree(cdir / later)
         last = run_step(agent, cond, chain, chain_idx, k, runs_root, wall_limit_s,
-                        launcher, executor)
+                        launcher, executor, study)
         st = runner.read_status(last) or "infra"
-        _write_chain_json(cdir, agent, cond, chain, chain_idx)
+        _write_chain_json(cdir, agent, cond, chain, chain_idx, study)
         if st not in CARRIED:
             return ChainResult(st, last)
-    _write_chain_json(cdir, agent, cond, chain, chain_idx)
+    _write_chain_json(cdir, agent, cond, chain, chain_idx, study)
     return ChainResult("ok", last)
 
 
@@ -450,10 +607,26 @@ def build_chain_queue(agent: str, conds: Iterable[str], zones: Iterable[str],
     return q
 
 
-def _default_status_of(runs_root: Path | None, tasks_root: Path | None
-                       ) -> Callable[[ChainJob], str | None]:
+def build_chain_queue3(agent: str, conds: Iterable[str], zones: Iterable[str],
+                       chains: Iterable[int]) -> list[ChainJob]:
+    """Study 3 (spec section 2, plan Task 4): per agent, jobs ordered by chain index; for
+    chain ``i`` and each zone, the arms in the rotated order ``ARMS[(i + k) % n]`` (k =
+    0..n-1, ARMS restricted to ``conds`` in canonical order), so each arm is first,
+    second, ... equally often and time trends hit every arm alike."""
+    conds = set(conds)
+    bad = sorted(conds - set(ARMS))
+    if bad:
+        raise ValueError(f"not study-3 arms: {bad}")
+    arms = [a for a in ARMS if a in conds]
+    zones, n = list(zones), len(arms)
+    return [ChainJob(agent, arms[(i + k) % n], z, i)
+            for i in sorted(set(chains)) for z in zones for k in range(n)]
+
+
+def _default_status_of(runs_root: Path | None, tasks_root: Path | None,
+                       t0_root: Path | None = None) -> Callable[[ChainJob], str | None]:
     def status_of(j: ChainJob) -> str | None:
-        chain = load_chain(j.zone, tasks_root)
+        chain = load_arm_chain(j.zone, j.cond, tasks_root, t0_root)
         return chain_status(chain_statuses(
             chain_dir(j.agent, j.cond, j.zone, j.chain_idx, runs_root), chain.step_ids))
     return status_of
@@ -548,11 +721,17 @@ def parse_indices(spec: str) -> list[int]:
 
 def run_all_chains(agent: str, conds: Iterable[str], zones: Iterable[str],
                    chains: Iterable[int], workers: int = config.CONCURRENCY,
-                   runs_root: Path | None = None, tasks_root: Path | None = None
+                   runs_root: Path | None = None, tasks_root: Path | None = None,
+                   study: int | None = None, t0_root: Path | None = None
                    ) -> dict[ChainJob, str]:
-    """Entry point for `aa chain run`."""
-    q = build_chain_queue(agent, conds, zones, chains)
+    """Entry point for `aa chain run`. Study 2 (R/F): seeded shuffle per (chain, zone),
+    runs2/. Study 3 (R/RG/RL/RC): rotated arm order (build_chain_queue3), runs3/."""
+    conds = list(conds)
+    study = study_of(conds, study)
+    runs_root = runs_root or STUDY_RUNS[study]
+    q = (build_chain_queue3 if study == 3 else build_chain_queue)(agent, conds, zones, chains)
     return ChainScheduler(
         q, workers=workers,
-        run=lambda j: run_chain(j.agent, j.cond, j.zone, j.chain_idx, runs_root, tasks_root),
-        status_of=_default_status_of(runs_root, tasks_root)).execute()
+        run=lambda j: run_chain(j.agent, j.cond, j.zone, j.chain_idx, runs_root, tasks_root,
+                                study=study, t0_root=t0_root),
+        status_of=_default_status_of(runs_root, tasks_root, t0_root)).execute()

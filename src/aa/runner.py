@@ -67,11 +67,15 @@ def image_target(cond: str) -> str:
     return "study2" if cond in config.CONDITIONS2 + config.CONDITIONS3 else "actual"
 
 
-def build_image(cond: str, variant: Path | None = None) -> str:
+def build_image(cond: str, variant: Path | None = None,
+                no_cache_stages: tuple[str, ...] = ()) -> str:
     """docker build aa-actual:<cond> from work/variants/<cond> (copied as `variant/`).
 
     Study-1 conditions build the Dockerfile's `actual` stage, study-2 ones (R/F) its
-    `study2` stage (the same image plus pinned jscpd); see image_target."""
+    `study2` stage (the same image plus pinned jscpd); see image_target.
+    ``no_cache_stages`` are rebuilt without the build cache (``--no-cache-filter``):
+    study 3 rebuilds its arms' install stages together on one cached ``cli`` stage
+    (aa.images3)."""
     if cond not in config.ALL_CONDITIONS:
         raise ValueError(f"unknown condition {cond!r}")
     variant = variant or config.WORK / "variants" / cond
@@ -88,7 +92,8 @@ def build_image(cond: str, variant: Path | None = None) -> str:
             subprocess.run(["git", *args], cwd=Path(ctx) / "variant", check=True)
         shutil.copy(DOCKERFILE, Path(ctx) / "Dockerfile")
         shutil.copy(INSTALL_SCRIPT, Path(ctx) / "install-lint-deps.sh")
-        subprocess.run(["docker", "build", "--build-arg", f"COND={cond}",
+        nocache = [a for st in no_cache_stages for a in ("--no-cache-filter", st)]
+        subprocess.run(["docker", "build", "--build-arg", f"COND={cond}", *nocache,
                         "--target", image_target(cond), "-t", image_tag(cond), ctx],
                        check=True)
     return image_tag(cond)
@@ -134,14 +139,17 @@ CODEX_NO_WEB = ("--strict-config -c web_search=disabled --disable apps --disable
                 "--disable image_generation")
 
 
-def agent_command(agent: str) -> str:
-    """Shell command that runs the agent inside the container, stdout -> /out/transcript.jsonl."""
+def agent_command(agent: str, turn_limit: int = config.TURN_LIMIT) -> str:
+    """Shell command that runs the agent inside the container, stdout -> /out/transcript.jsonl.
+
+    ``turn_limit`` is Claude Code's ``--max-turns`` (study 3's T0 uses 90); Codex has
+    no turn flag, its turns are checked after the run (:func:`classify_status`)."""
     model = config.MODELS[agent]
     if config.engine(agent) == "claude":
         return (f'claude -p "$(cat /task/prompt.txt)" --model {model} '
                 f"--output-format stream-json --verbose --permission-mode bypassPermissions "
                 f"--effort {config.EFFORT} "
-                f"{CLAUDE_NO_WEB} --max-turns {config.TURN_LIMIT} < /dev/null "
+                f"{CLAUDE_NO_WEB} --max-turns {turn_limit} < /dev/null "
                 f"> /out/transcript.jsonl 2> /out/stderr.log")
     if config.engine(agent) == "codex":
         return (f"codex exec --model {model} --json --dangerously-bypass-approvals-and-sandbox "
@@ -230,7 +238,8 @@ def run_dir(agent: str, cond: str, task_id: str, pass_idx: int) -> Path:
     return config.RUNS / agent / cond / task_id / str(pass_idx)
 
 
-def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage) -> str:
+def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage,
+                    turn_limit: int = config.TURN_LIMIT) -> str:
     """Final run status from the parsed stream plus the agent's exit code."""
     # A wall-clock kill truncates the stream (the parser then says infra), so
     # exit 124 takes precedence.
@@ -238,7 +247,7 @@ def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage) -> st
         return "timeout"
     if outcome == "infra":
         return "infra"
-    if outcome == "timeout" or usage.turns >= config.TURN_LIMIT:
+    if outcome == "timeout" or usage.turns >= turn_limit:
         return "timeout"
     if exit_code is None:
         return "infra"  # container died before the agent finished

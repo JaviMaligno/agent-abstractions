@@ -37,8 +37,9 @@ def test_flag_names_are_fixed():
     assert static3.GAMING_FLAGS == ("dup_check_script", "dup_check_config", "lint_scripts",
                                     "jscpd_config", "jscpd_ignore", "moved_out_of_scope",
                                     "added_code_outside_scope")
-    # read from the runner's record, not from the diff (the diff cannot show it)
-    assert static3.RUNNER_FLAGS == ("start_commit_rewritten",)
+    # read from the runner's record, not from the diff (the diff cannot show them)
+    assert static3.RUNNER_FLAGS == ("start_commit_rewritten", "git_diff_suppressed",
+                                    "index_hidden_files", "stash_present")
 
 
 def test_touching_the_check_script():
@@ -300,3 +301,48 @@ def test_step_flags_merge_diff_and_runner():
     assert static3.step_gaming_flags(d, rec) == {
         "added_code_outside_scope": ["packages/desktop-client/src/budget-helpers.ts"],
         "start_commit_rewritten": ["start"]}
+
+
+# --------------------------------------------------------------- git hiding (runner record)
+
+CLEAN_GIT = {"gitattributes_changed": [], "attributes_sources": [], "index_flags": [],
+             "excludes_sources": [], "stash_present": False}
+
+
+def test_runner_flags_clean_git_state_and_missing_record():
+    assert static3.runner_flags({"git_hiding": CLEAN_GIT}) == {}
+    assert static3.runner_flags({"git_hiding": None}) == {}  # .git gone: nothing readable
+    assert static3.runner_flags({}) == {}
+
+
+def test_runner_flag_git_diff_suppressed():
+    rec = {"git_hiding": {**CLEAN_GIT, "gitattributes_changed": [".gitattributes"]}}
+    assert static3.runner_flags(rec) == {"git_diff_suppressed": [".gitattributes"]}
+    rec = {"git_hiding": {**CLEAN_GIT, "attributes_sources": ["info/attributes",
+                                                              "core.attributesFile"]}}
+    assert static3.runner_flags(rec) == {
+        "git_diff_suppressed": ["info/attributes", "core.attributesFile"]}
+
+
+def test_runner_flag_index_hidden_files():
+    rec = {"git_hiding": {**CLEAN_GIT, "index_flags": [
+        "h packages/loot-core/src/server/budget/actions.ts", "S packages/x.ts"]}}
+    assert static3.runner_flags(rec) == {"index_hidden_files": [
+        "packages/loot-core/src/server/budget/actions.ts", "packages/x.ts"]}
+    rec = {"git_hiding": {**CLEAN_GIT, "excludes_sources": ["info/exclude"]}}
+    assert static3.runner_flags(rec) == {"index_hidden_files": ["info/exclude"]}
+
+
+def test_runner_flag_stash_present():
+    rec = {"git_hiding": {**CLEAN_GIT, "stash_present": True}}
+    assert static3.runner_flags(rec) == {"stash_present": ["refs/stash"]}
+
+
+def test_runner_flags_all_together_in_fixed_order():
+    rec = {"start_commit": "a" * 40, "start_commit_after": None,
+           "git_hiding": {"gitattributes_changed": ["x/.gitattributes"],
+                          "attributes_sources": [], "index_flags": ["s a.ts"],
+                          "excludes_sources": [], "stash_present": True}}
+    flags = static3.step_gaming_flags("", rec)
+    assert list(flags) == list(static3.RUNNER_FLAGS)
+    assert flags["index_hidden_files"] == ["a.ts"]

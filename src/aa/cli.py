@@ -414,6 +414,16 @@ def _cmd_image_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_image_build_study3(args: argparse.Namespace) -> int:
+    from aa import images3
+    rec = images3.build_study3(build=not args.inspect_only)
+    for arm, img in rec["images"].items():
+        print(f"aa-actual:{arm}\t{img.get('image_id')}")
+    checks = rec["checks"]
+    print("checks: " + ("ok" if checks.get("ok") else "FAILED") + f" ({images3.MANIFEST})")
+    return 0 if checks.get("ok") else 1
+
+
 def _cmd_image_build_cli(args: argparse.Namespace) -> int:
     from aa.runner import build_cli_image
     print(build_cli_image())
@@ -441,37 +451,64 @@ def _cmd_run_one(args: argparse.Namespace) -> int:
 
 
 
-# --- study 2: chain runner (plan Task 3) -------------------------------------------
+# --- studies 2 and 3: chain runner (study-2 plan Task 3, study-3 plan Task 4) -------
 
-def _chain_args(args: argparse.Namespace) -> tuple[list[str], list[str]] | None:
-    from aa.chain_runner import CONDITIONS2
-    from aa.chains import list_zones
-    conds = args.conds.split(",")
-    bad = [c for c in conds if c not in CONDITIONS2]
-    zones = list_zones(args.tasks) if args.zones == "all" else args.zones.split(",")
-    if bad or not zones:
-        print(f"unknown condition(s) {bad}" if bad else f"no chains under {args.tasks}",
-              file=sys.stderr)
+def _chain_study(args: argparse.Namespace, conds: list[str] | None) -> tuple[int, list[str]] | None:
+    """(study, conds) from --study/--conds: study 3 when asked or when an RG/RL/RC arm is
+    named; default conds are the study's (R,F or R,RG,RL,RC). None (printed) if invalid."""
+    from aa import chain_runner as cr
+    try:
+        study = cr.study_of(conds or [], args.study)
+        conds = conds or list(cr.STUDY_CONDITIONS[study])
+        cr.study_of(conds, study)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
         return None
-    return conds, zones
+    return study, conds
+
+
+def _chain_runs(args: argparse.Namespace, study: int) -> Path:
+    """--runs, else the study's pilot or main dir; always absolute (docker -v)."""
+    from aa import chain_runner as cr
+    runs = args.runs or (cr.RUNS_PILOT[study] if args.pilot else cr.STUDY_RUNS[study])
+    return Path(runs).resolve()
+
+
+def _chain_args(args: argparse.Namespace) -> tuple[int, list[str], list[str]] | None:
+    from aa.chains import list_zones
+    sel = _chain_study(args, args.conds.split(",") if args.conds else None)
+    if sel is None:
+        return None
+    zones = list_zones(args.tasks) if args.zones == "all" else args.zones.split(",")
+    if not zones:
+        print(f"no chains under {args.tasks}", file=sys.stderr)
+        return None
+    return sel[0], sel[1], zones
 
 
 def _cmd_chain_run(args: argparse.Namespace) -> int:
-    from aa.chain_runner import parse_indices, run_all_chains
+    from aa import chain_runner as cr
     sel = _chain_args(args)
     if sel is None:
         return 2
-    results = run_all_chains(args.agent, sel[0], sel[1], parse_indices(args.chains),
-                             workers=args.workers, runs_root=args.runs, tasks_root=args.tasks)
+    study, conds, zones = sel
+    results = cr.run_all_chains(args.agent, conds, zones, cr.parse_indices(args.chains),
+                                workers=args.workers, runs_root=_chain_runs(args, study),
+                                tasks_root=args.tasks.resolve(), study=study,
+                                t0_root=args.t0_tasks.resolve())
     for job, status in sorted(results.items(), key=lambda kv: str(kv[0])):
         print(f"{job}\t{status}")
     return 0
 
 
 def _cmd_chain_run_one(args: argparse.Namespace) -> int:
-    from aa.chain_runner import run_chain
-    res = run_chain(args.agent, args.cond, args.zone, args.chain, runs_root=args.runs,
-                    tasks_root=args.tasks, only_step=args.step)
+    from aa import chain_runner as cr
+    sel = _chain_study(args, [args.cond])
+    if sel is None:
+        return 2
+    res = cr.run_chain(args.agent, args.cond, args.zone, args.chain,
+                       runs_root=_chain_runs(args, sel[0]), tasks_root=args.tasks.resolve(),
+                       only_step=args.step, study=sel[0], t0_root=args.t0_tasks.resolve())
     print(f"{res.status}\t{res.step_path}")
     return 0 if res.status == "ok" else 1
 
@@ -797,6 +834,12 @@ def build_parser() -> argparse.ArgumentParser:
     ib.set_defaults(func=_cmd_image_build)
     ip.add_parser("build-cli", help="build the repo-free aa-cli image (memo probe)"
                   ).set_defaults(func=_cmd_image_build_cli)
+    i3 = ip.add_parser("build-study3", help="study 3: rebuild R, RG, RL, RC together (fresh "
+                       "variants, install stages uncached, one cli stage), verify them and "
+                       "write out/study3/images.json")
+    i3.add_argument("--inspect-only", action="store_true",
+                    help="no build: inspect the current images and rewrite the manifest")
+    i3.set_defaults(func=_cmd_image_build_study3)
 
     ev = sub.add_parser("evaluate", help="evaluate run dirs, write result.json")
     ev.add_argument("run_dirs", nargs="*")
@@ -820,13 +863,15 @@ def build_parser() -> argparse.ArgumentParser:
     r1.add_argument("--pass", dest="pass_idx", type=int, default=0)
     r1.set_defaults(func=_cmd_run_one)
 
-    from aa.chain_runner import CHAINS, CONDITIONS2, RUNS2
-    from aa.chains import TASKS2
-    chp = sub.add_parser("chain", help="study 2: task chains (state carried between steps)"
-                         ).add_subparsers(dest="cmd", required=True)
-    cr_ = chp.add_parser("run", help="run chains in parallel, steps in series (resumable)")
+    from aa.chain_runner import CHAINS, CONDITIONS2
+    from aa.chains import TASKS2, TASKS3
+    chp = sub.add_parser("chain", help="studies 2 and 3: task chains (state carried between "
+                         "steps)").add_subparsers(dest="cmd", required=True)
+    cr_ = chp.add_parser("run", help="run chains in parallel, steps in series (resumable); "
+                         "study 3 interleaves the arms per chain index")
     cr_.add_argument("--agent", required=True, choices=config.AGENTS)
-    cr_.add_argument("--conds", default=",".join(CONDITIONS2))
+    cr_.add_argument("--conds", default=None,
+                     help="comma list; default the study's (R,F; study 3: R,RG,RL,RC)")
     cr_.add_argument("--zones", default="all", help="comma list or 'all' (tasks2/*/chain.json)")
     cr_.add_argument("--chains", default=str(CHAINS),
                      help="count ('8' = 0..7) or indices ('0,2-3')")
@@ -834,15 +879,23 @@ def build_parser() -> argparse.ArgumentParser:
     cr_.set_defaults(func=_cmd_chain_run)
     c1 = chp.add_parser("run-one", help="one chain (resumable), or one step with --step")
     c1.add_argument("--agent", required=True, choices=config.AGENTS)
-    c1.add_argument("--cond", required=True, choices=CONDITIONS2)
+    c1.add_argument("--cond", required=True,
+                    choices=tuple(dict.fromkeys(CONDITIONS2 + config.CONDITIONS3)))
     c1.add_argument("--zone", required=True)
     c1.add_argument("--chain", type=int, default=0)
     c1.add_argument("--step", default=None, help="run only this step (e.g. T2); later steps "
                     "are removed")
     c1.set_defaults(func=_cmd_chain_run_one)
     for c in (cr_, c1):
-        c.add_argument("--runs", type=Path, default=RUNS2)
+        c.add_argument("--study", type=int, choices=(2, 3), default=None,
+                       help="default: 3 if an RG/RL/RC arm is named, else 2")
+        c.add_argument("--runs", type=Path, default=None,
+                       help="default runs2/ (study 3: runs3/); made absolute")
+        c.add_argument("--pilot", action="store_true",
+                       help="default runs dir runs2-pilot/ or runs3-pilot/")
         c.add_argument("--tasks", type=Path, default=TASKS2)
+        c.add_argument("--t0-tasks", type=Path, default=TASKS3,
+                       help="study 3: RC's T0 statements (<dir>/<zone>/T0/statement.md)")
 
     _add_chain_eval_parsers(sub)
 

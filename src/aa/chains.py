@@ -38,6 +38,10 @@ class Step:
     kind: str | None
     consumers: tuple[str, ...]
     statement_path: Path
+    # Per-step limits (study 3's T0: 40 min / 90 turns); None = the runner's defaults
+    # (T1-T4: config.WALL_LIMIT_S / config.TURN_LIMIT).
+    wall_limit_s: int | None = None
+    turn_limit: int | None = None
 
     def statement(self) -> str:
         return self.statement_path.read_text()
@@ -524,6 +528,32 @@ def load_t0(zone: str, root: Path | None = None) -> T0Task:
         raise T0Error(f"{zone}/T0: inconsistencies without a seeded patch: {unseeded}")
     return T0Task(zone=zone, dir=d, statement_path=st, hidden=hidden, tests=dict(tests),
                   sites=sites, seeds=seeds)
+
+
+T0_KIND = "refactor"
+# The arm whose chains start with the T0 directed refactor (spec section 2).
+T0_ARM = "RC"
+
+
+def t0_step(zone: str, root: Path | None = None) -> Step:
+    """RC's T0 as a chain step: ``<root>/<zone>/T0/statement.md`` with the T0 limits."""
+    st = (root or TASKS3) / zone / T0_ID / "statement.md"
+    if not st.exists() or not st.read_text().strip():
+        raise T0Error(f"{st} missing or empty")
+    return Step(id=T0_ID, kind=T0_KIND, consumers=(), statement_path=st,
+                wall_limit_s=T0_LIMITS["minutes"] * 60, turn_limit=T0_LIMITS["turns"])
+
+
+def load_arm_chain(zone: str, cond: str, root: Path | None = None,
+                   t0_root: Path | None = None) -> Chain:
+    """The steps a chain of arm ``cond`` runs: the study-2 chain (``tasks2/<zone>``,
+    T1..Tn unchanged) and, for RC only, T0 (``tasks3/<zone>/T0``) in front of it.
+    T1 then starts from T0's tree (plan Task 4, Review Focus 3)."""
+    chain = load_chain(zone, root)
+    if cond != T0_ARM:
+        return chain
+    return Chain(zone=chain.zone, root=chain.root,
+                 steps=(t0_step(zone, t0_root),) + chain.steps)
 
 
 def _title_parts(full_name: str) -> list[str]:
