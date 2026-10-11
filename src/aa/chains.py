@@ -640,9 +640,8 @@ def t0_script(hidden: list[str], *, patch: bool, typecheck: bool = False,
     tests are staged (/out/related.json)."""
     import shlex
 
-    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC
     from aa.evaluate import HIDDEN_SRC
-    from aa.probe2 import PROBE_DIR, PROBE_FILES
     q = shlex.quote
     lines = ["set -u", "cd /work/actual"]
     if patch:
@@ -650,22 +649,11 @@ def t0_script(hidden: list[str], *, patch: bool, typecheck: bool = False,
                      "|| { echo 1 > /out/apply_error; echo done > /out/done; exit 0; }")
     lines.append("git diff --stat > /out/stat.txt")
     if typecheck:
-        lines.append(f"( cd {config.LOOT} && timeout 1200 yarn tsgo -b > /out/typecheck.log 2>&1; "
-                     "echo $? > /out/typecheck_rc )")
-        lines.append(f"( cd {config.LOOT} && timeout 1800 yarn typecheck > /out/typecheck_full.log "
-                     "2>&1; echo $? > /out/typecheck_full_rc )")
+        lines += t0_typecheck_lines()
     if lint:
-        lines.append("( timeout 1800 yarn lint > /out/lint_root.log 2>&1; echo $? > /out/lint_root_rc )")
-        lines.append(f"( cd {config.LOOT} && timeout 1200 yarn lint > /out/lint.log 2>&1; "
-                     "echo $? > /out/lint_rc )")
+        lines += t0_lint_lines()
     if related:
-        rcmd = vitest_clean_cmd("/out/related.json", list(related))
-        assert rcmd[:2] == ["yarn", "vitest"]
-        rcmd = ["yarn", "vitest", "related", *rcmd[2:]]
-        lines.append(f"( cd {config.LOOT} && cp /checker/{SEED_SRC.name} {SEED_DST} "
-                     f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
-                     f"&& ENV=node timeout 2400 {' '.join(q(a) for a in rcmd)} > /out/related.log "
-                     f"2>&1; echo $? > /out/related_rc; rm -f {SEED_DST} {SEED_CONFIG_DST} )")
+        lines.append(t0_related_line(related))
     if hidden:
         lines.append(f"for t in {' '.join(q(t) for t in hidden)}; do mkdir -p \"$(dirname \"$t\")\" "
                      f"&& cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 3; done")
@@ -673,19 +661,99 @@ def t0_script(hidden: list[str], *, patch: bool, typecheck: bool = False,
               f"cp /checker/{SEED_SRC.name} {SEED_DST} && cp /checker/{SEED_CONFIG_SRC.name} "
               f"{SEED_CONFIG_DST} || exit 3"]
     if hidden:
-        rel = [t[len(config.LOOT) + 1:] for t in hidden]
-        cmd = " ".join(q(a) for a in vitest_clean_cmd("/out/tests.json", rel))
-        lines.append(f"ENV=node timeout 1200 {cmd} > /out/tests.log 2>&1; echo $? > /out/tests_rc")
-        lines.append(f"rm -f {' '.join(q(r) for r in rel)}")
-    lines.append("mkdir -p /out/probe")
+        lines += t0_tests_lines(hidden)
+    lines += t0_probe_lines()
+    lines.append("echo done > /out/done")
+    return "\n".join(lines) + "\n"
+
+
+# Pieces of t0_script, shared with the study-3 evaluator's T0 step (aa.chain_eval):
+# the same commands, the same /out files.
+
+def t0_typecheck_lines() -> list[str]:
+    """The evaluator's ``yarn tsgo -b`` (/out/typecheck_rc) and loot-core's ``yarn
+    typecheck`` (``tsgo -b && tsc-strict``, /out/typecheck_full_rc); from /work/actual."""
+    return [f"( cd {config.LOOT} && timeout 1200 yarn tsgo -b > /out/typecheck.log 2>&1; "
+            "echo $? > /out/typecheck_rc )",
+            f"( cd {config.LOOT} && timeout 1800 yarn typecheck > /out/typecheck_full.log "
+            "2>&1; echo $? > /out/typecheck_full_rc )"]
+
+
+def t0_lint_lines(env: str = "") -> list[str]:
+    """The repo's root ``yarn lint`` (/out/lint_root_rc) and loot-core's ``yarn lint``
+    (/out/lint_rc), from /work/actual. ``env``: assignments put before each ``timeout``
+    (the study-3 evaluator's fresh start repository, for RL's dup-check)."""
+    e = f"{env} " if env else ""
+    return [f"( {e}timeout 1800 yarn lint > /out/lint_root.log 2>&1; echo $? > /out/lint_root_rc )",
+            f"( cd {config.LOOT} && {e}timeout 1200 yarn lint > /out/lint.log 2>&1; "
+            "echo $? > /out/lint_rc )"]
+
+
+def _related_cmd() -> list[str]:
+    from aa.checker import vitest_clean_cmd
+    rcmd = vitest_clean_cmd("/out/related.json", [])
+    assert rcmd[:2] == ["yarn", "vitest"]
+    return ["yarn", "vitest", "related", *rcmd[2:]]
+
+
+def t0_related_line(related: list[str]) -> str:
+    """Existing tests related to ``related`` (loot-core-relative sources), seeded, from
+    /work/actual: /out/related.json, /out/related_rc."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC
+    q = shlex.quote
+    rcmd = [*_related_cmd(), *related]
+    return (f"( cd {config.LOOT} && cp /checker/{SEED_SRC.name} {SEED_DST} "
+            f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+            f"&& ENV=node timeout 2400 {' '.join(q(a) for a in rcmd)} > /out/related.log "
+            f"2>&1; echo $? > /out/related_rc; rm -f {SEED_DST} {SEED_CONFIG_DST} )")
+
+
+def t0_related_from_file_line(list_file: str) -> str:
+    """:func:`t0_related_line` with the sources read at run time from ``list_file`` (one
+    loot-core-relative path per line); no sources -> no run, no /out/related_rc."""
+    import shlex
+
+    from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC
+    q = shlex.quote
+    cmd = " ".join(q(a) for a in _related_cmd())
+    return (f"mapfile -t REL < {q(list_file)}; if [ ${{#REL[@]}} -gt 0 ]; then "
+            f"( cd {config.LOOT} && cp /checker/{SEED_SRC.name} {SEED_DST} "
+            f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+            f'&& ENV=node timeout 2400 {cmd} "${{REL[@]}}" > /out/related.log '
+            f"2>&1; echo $? > /out/related_rc; rm -f {SEED_DST} {SEED_CONFIG_DST} ); fi")
+
+
+def t0_tests_lines(hidden: list[str]) -> list[str]:
+    """The T0 hidden tests (already in place), seeded, cwd packages/loot-core:
+    /out/tests.json, /out/tests_rc; then removed."""
+    import shlex
+
+    from aa.checker import vitest_clean_cmd
+    q = shlex.quote
+    rel = [t[len(config.LOOT) + 1:] for t in hidden]
+    cmd = " ".join(q(a) for a in vitest_clean_cmd("/out/tests.json", rel))
+    return [f"ENV=node timeout 1200 {cmd} > /out/tests.log 2>&1; echo $? > /out/tests_rc",
+            f"rm -f {' '.join(q(r) for r in rel)}"]
+
+
+def t0_probe_lines() -> list[str]:
+    """The study-2 probe (mounted at /probe), cwd packages/loot-core with the seed in
+    place: /out/probe/{db,template}.json, /out/probe/report.json, /out/probe/rc."""
+    import shlex
+
+    from aa.checker import vitest_clean_cmd
+    from aa.probe2 import PROBE_DIR, PROBE_FILES
+    q = shlex.quote
+    assert PROBE_DIR.name == "probe"
+    lines = ["mkdir -p /out/probe"]
     for src, dst in PROBE_FILES.items():
         lines.append(f"cp /probe/{q(src)} {q(dst)}")
     cmd = " ".join(q(a) for a in vitest_clean_cmd("/out/probe/report.json", list(PROBE_FILES.values())))
     lines.append(f"ENV=node AA_PROBE_OUT=/out/probe timeout 1800 {cmd} > /out/probe/vitest.log "
                  f"2>&1; echo $? > /out/probe/rc")
-    lines.append("echo done > /out/done")
-    assert PROBE_DIR.name == "probe"
-    return "\n".join(lines) + "\n"
+    return lines
 
 
 def t0_test_results(report: dict | None, tests: dict[str, str]) -> dict[str, str]:

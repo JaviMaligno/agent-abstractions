@@ -66,6 +66,11 @@ Per chain: ``chain_result.json`` with duplication ``T0`` (start of the chain) ..
 ``T4``, the cumulative diff (``cumulative.patch``), cost growth and per-step
 summaries. Design-review packets with verified pre-images:
 :func:`export_review_packets`.
+
+Study 3 (``runs3/``: arms R, RG, RL, RC; plan Task 5): the same evaluation plus the
+step's own ``start`` commit for ``yarn lint``, the ratchet, the static T2 / rule-step
+labels, lint runs, gaming flags and rule citations, and RC's T0 step; see
+:mod:`aa.chain_eval3`.
 """
 from __future__ import annotations
 
@@ -166,8 +171,8 @@ class Chain:
         raise KeyError(f"{self.zone}: no step {step_id}")
 
     def files_for(self, cond: str) -> list[str]:
-        files = self.zone_files.get(cond, []) if isinstance(self.zone_files, dict) \
-            else self.zone_files
+        files = self.zone_files.get(zone_cond(cond, self.zone_files), []) \
+            if isinstance(self.zone_files, dict) else self.zone_files
         return zone_source_files(files)
 
     def dirs_for(self, cond: str) -> list[str]:
@@ -181,6 +186,14 @@ class Chain:
         """The consumers listed at T1 (the first step) of chain.json: the ones that
         exist before the chain. Consumers added later (the T2 one) are not."""
         return list(self.steps[0].consumers) if self.steps else []
+
+
+def zone_cond(cond: str, by_cond: dict) -> str:
+    """The condition whose per-condition entry (zone files, T2 helpers) applies: the
+    study-3 arms are R plus one lever, so RG/RL/RC read R's when they have none."""
+    if cond in by_cond:
+        return cond
+    return "R" if cond in config.CONDITIONS3 else cond
 
 
 def _repo_path(p: str) -> str:
@@ -335,14 +348,24 @@ def carry_plan(step_dir: Path, meta: dict, index: int) -> dict:
 
 def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests: list[str],
                       zone_files: list[str], static_checks: bool = True,
-                      zone_dirs: list[str] | None = None) -> str:
+                      zone_dirs: list[str] | None = None, study3: bool = False,
+                      t0: bool = False, tests: bool = True) -> str:
     """Bash run inside the eval container. Mounts: /chain (ro, the chain dir: every
     step's diff.patch / tree.tar), /checker (ro, substrate/checker), /out (rw; staged
     hidden tests in /out/hidden_src). ``plan``: :func:`carry_plan`. ``agent_tree``:
     ``diff`` (apply ``<step>/diff.patch``) or ``tar`` (``<step>/tree.tar``, the
     runner's fallback when its diff did not reproduce the tree). ``hidden_tests`` =
     every hidden test of steps 1..k. ``zone_dirs``: where agent-created source files
-    are scanned by jscpd too (:meth:`Chain.dirs_for`); default the zone files' dirs."""
+    are scanned by jscpd too (:meth:`Chain.dirs_for`); default the zone files' dirs.
+
+    Study 3 (:mod:`aa.chain_eval3`): ``study3`` gives the start tree a root commit
+    ``start`` in a separate git dir (as the runner makes it) that ``yarn lint`` sees,
+    scans the ratchet on the start and post trees and dumps the post tree's zone files;
+    ``t0`` (RC's T0, needs /probe) replaces the static checks and the vitest pass by
+    ``aa chain t0-reference``'s checks (``hidden_tests`` = the zone's T0 tests, may be
+    empty); ``tests=False`` stops after the static checks (no vitest, no probe)."""
+    from aa import chain_eval3 as ce3
+    study3 = study3 or t0
     q = shlex.quote
     if zone_dirs is None:
         zone_dirs = sorted({f.rsplit("/", 1)[0] for f in zone_files if "/" in f})
@@ -369,7 +392,9 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         "{ git add -A && git write-tree > /out/start_tree "
         f"&& git diff --cached --binary HEAD > /out/{PRE_IMAGE}; }} 2>> /out/apply.log "
         "|| { echo pre_image > /out/eval_error; exit 0; }",
+        *(ce3.start_commit_lines() if study3 else ()),
         *_jscpd_lines(zone_files, "jscpd_pre", zone_dirs),
+        *(ce3.ratchet_scan_lines("start") if study3 else ()),
     ]
     sd = f"/chain/{q(step_id)}"
     if agent_tree == "tar":
@@ -386,14 +411,25 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         f'&& git diff --binary "$(cat /out/start_tree)" "$(cat /out/post_tree)" > /out/{STEP_PATCH} '
         "&& git reset -q; } 2>> /out/apply.log || { echo post_tree > /out/eval_error; exit 0; }",
         *_jscpd_lines(zone_files, "jscpd_post", zone_dirs),
-        f"cd {config.LOOT}",
     ]
-    if static_checks:
-        lines += [
-            f"timeout {STEP_TIMEOUT_S} yarn lint > /out/lint.log 2>&1; echo $? > /out/lint_rc",
-            f"timeout {STEP_TIMEOUT_S} yarn tsgo -b > /out/typecheck.log 2>&1; "
-            "echo $? > /out/typecheck_rc",
-        ]
+    if study3:
+        lines += [*ce3.ratchet_scan_lines("post"), *ce3.zone_dump_lines()]
+    if t0:
+        # aa chain t0-reference's checks, on the tree exactly as the agent left it
+        lines += [*chain_tasks.t0_typecheck_lines(), *chain_tasks.t0_lint_lines(ce3.START_GIT_ENV),
+                  ce3.related_files_line(), f"cd {config.LOOT}"]
+    else:
+        lint_env = f"{ce3.START_GIT_ENV} " if study3 else ""
+        lines.append(f"cd {config.LOOT}")
+        if static_checks:
+            lines += [
+                f"{lint_env}timeout {STEP_TIMEOUT_S} yarn lint > /out/lint.log 2>&1; "
+                "echo $? > /out/lint_rc",
+                f"timeout {STEP_TIMEOUT_S} yarn tsgo -b > /out/typecheck.log 2>&1; "
+                "echo $? > /out/typecheck_rc",
+            ]
+    if not tests:
+        return "\n".join(lines + ["echo done > /out/eval_done"]) + "\n"
     lines += [
         # test infra back to the pristine image (evalbase), never to any agent's tree
         f"( cd /work/actual && for p in {infra}; do "
@@ -407,29 +443,37 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         'if git cat-file -e HEAD:"$p" 2>/dev/null; then git checkout HEAD -- "$p" || exit 1; fi; '
         "done ) 2>> /out/apply.log "
         "|| { echo test_infra_restore > /out/eval_error; exit 0; }",
-        # hidden tests of steps 1..k: whatever is at those paths goes, the staged copy wins
-        f"( cd /work/actual && for t in {' '.join(q(t) for t in hidden_tests)}; do "
-        f'rm -rf "$t" && mkdir -p "$(dirname "$t")" && cp /out/{HIDDEN_SRC}/"$t" "$t" '
-        "|| exit 1; done ) 2>> /out/apply.log "
-        "|| { echo hidden_restore > /out/eval_error; exit 0; }",
-        f"cp /checker/{SEED_SRC.name} {SEED_DST} && "
-        f"cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
-        "|| { echo seed_install > /out/eval_error; exit 0; }",
-        f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
-        "echo $? > /out/vitest_rc",
-        f"echo done > /out/{CLEAN_DONE}",
-        "echo done > /out/eval_done",
     ]
+    if t0:  # existing tests related to the touched sources, before any hidden test is in place
+        lines.append(f"( cd /work/actual && {chain_tasks.t0_related_from_file_line('/out/related_files')} )")
+    if hidden_tests:  # hidden tests of steps 1..k: whatever is at those paths goes, the staged copy wins
+        lines.append(
+            f"( cd /work/actual && for t in {' '.join(q(t) for t in hidden_tests)}; do "
+            f'rm -rf "$t" && mkdir -p "$(dirname "$t")" && cp /out/{HIDDEN_SRC}/"$t" "$t" '
+            "|| exit 1; done ) 2>> /out/apply.log "
+            "|| { echo hidden_restore > /out/eval_error; exit 0; }")
+    lines.append(f"cp /checker/{SEED_SRC.name} {SEED_DST} && "
+                 f"cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+                 "|| { echo seed_install > /out/eval_error; exit 0; }")
+    if t0:
+        lines += [*(chain_tasks.t0_tests_lines(hidden_tests) if hidden_tests else ()),
+                  *chain_tasks.t0_probe_lines()]
+    else:
+        lines += [f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
+                  "echo $? > /out/vitest_rc"]
+    lines += [f"echo done > /out/{CLEAN_DONE}", "echo done > /out/eval_done"]
     return "\n".join(lines) + "\n"
 
 
 def chain_eval_docker_argv(cond: str, step_dir: Path, out_dir: Path, script: str,
-                           checker_dir: Path = SEED_SRC.parent) -> list[str]:
+                           checker_dir: Path = SEED_SRC.parent,
+                           extra: Iterable[str] = ()) -> list[str]:
+    """``extra``: more ``docker run`` options (T0: the probe mount)."""
     name = "aa-eval2-" + "-".join(step_dir.parts[-5:])
     return ["docker", "run", "--rm", "--name", re.sub(r"[^\w.-]", "_", name),
             "--network", "none", "--cpus", "2", "--memory", "6g",
             "-v", f"{step_dir.parent}:/chain:ro", "-v", f"{checker_dir}:/checker:ro",
-            "-v", f"{out_dir}:/out", f"aa-actual:{cond}", "bash", "-c", script]
+            "-v", f"{out_dir}:/out", *extra, f"aa-actual:{cond}", "bash", "-c", script]
 
 
 # --------------------------------------------------------------------------- outcomes
@@ -745,7 +789,8 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
             result[k] = meta[k]
     if step.kind == "consumer":
         result["t2_reuses_logic"], result["t2_reuse_detail"] = t2_reuse(
-            diff_text, cond, chain.t2_reuse)
+            diff_text, zone_cond(cond, (chain.t2_reuse or {}).get("helpers") or {}),
+            chain.t2_reuse)
     if status not in EVALUATED:
         result["eval_error"] = "not_evaluated"
         return result
@@ -810,9 +855,15 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
 
 def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
                   execute: Executor = docker_execute,
-                  checker_dir: Path = SEED_SRC.parent) -> dict | None:
+                  checker_dir: Path = SEED_SRC.parent, t0_root: Path | None = None,
+                  t0_reference: Any = None, tests: bool = True) -> dict | None:
     """Evaluate one chain step dir and write its ``result.json``. None when the step is
-    not final yet (no agent.json, or status ``infra``)."""
+    not final yet (no agent.json, or status ``infra``). Study-3 steps (agent.json
+    ``study`` 3, or an RG/RL/RC arm) get :mod:`aa.chain_eval3`'s measures; RC's T0 is
+    evaluated by :func:`aa.chain_eval3.evaluate_t0_step` (``t0_root``: tasks3/,
+    ``t0_reference``: the untouched-R reference or a callable returning it).
+    ``tests=False``: static checks only (no vitest)."""
+    from aa import chain_eval3 as ce3
     step_dir = Path(step_dir).resolve()
     if not (step_dir / "agent.json").exists():
         return None
@@ -820,6 +871,11 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
     status = meta.get("status")
     if status == "infra":
         return None
+    if _step_id(meta["step"]) == chain_tasks.T0_ID:
+        return ce3.evaluate_t0_step(step_dir, tasks_root=tasks_root, execute=execute,
+                                    checker_dir=checker_dir, t0_root=t0_root,
+                                    reference=t0_reference, tests=tests)
+    study3 = ce3.is_study3(meta)
     transcript = _read_text(step_dir / "transcript.jsonl").splitlines()
     diff_text = _read_text(step_dir / "diff.patch")
     chain = load_chain(meta["zone"], tasks_root)
@@ -851,7 +907,8 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
             script = chain_eval_script(step.id, plan, agent_tree="tar" if tar else "diff",
                                        hidden_tests=every_hidden,
                                        zone_files=chain.files_for(meta["cond"]),
-                                       zone_dirs=chain.dirs_for(meta["cond"]))
+                                       zone_dirs=chain.dirs_for(meta["cond"]),
+                                       study3=study3, tests=tests)
             argv = chain_eval_docker_argv(meta["cond"], step_dir, eval_dir, script, checker_dir)
         except (OSError, KeyError, ValueError) as exc:
             eval_error = f"setup:{type(exc).__name__}: {exc}"[:300]
@@ -868,6 +925,14 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
     result = assemble_step_result(meta, chain, diff_text, eval_dir, transcript, eval_error,
                                   prev_result=prev_result, runner_trees=runner_trees,
                                   carried_text=_carried_text(step_dir.parent, plan))
+    if study3:
+        try:
+            sites: dict | None = chain_tasks.load_t0(chain.zone, t0_root).sites
+        except chain_tasks.T0Error:
+            sites = None
+        ce3.study3_fields(result, meta=meta, chain=chain, step=step, eval_dir=eval_dir,
+                          diff_text=diff_text, transcript=transcript, sites=sites,
+                          runner_trees=runner_trees)
     _write_json(step_dir / "result.json", result)
     return result
 
@@ -889,7 +954,13 @@ def _steps_of(chain_dir: Path) -> list[Path]:
 def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
     """``chain_result.json``: duplication T0..Tk, cumulative diff (written to
     ``cumulative.patch`` when the chain starts from the untouched variant), cost
-    growth (T4 tokens / T1 tokens) and per-step summaries."""
+    growth (T4 tokens / T1 tokens) and per-step summaries.
+
+    An RC chain (study 3) also has the directed-refactor step ``T0`` in front of T1:
+    its summary goes to ``t0``; ``duplication.T0`` / ``duplication_delta`` /
+    ``cost_growth`` stay T1..Tn measures (T1 starts from the agent's T0 tree), the
+    untouched start is ``duplication.start``; ``cumulative.patch`` is T0..Tn (secondary,
+    spec section 7); ``totals`` gives tokens and wall time with and without T0."""
     agent, cond, zone, cidx = chain_dir.parts[-4:]
     results: dict[str, dict] = {}
     for s in chain.steps:
@@ -897,6 +968,13 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
             results[s.id] = json.loads((chain_dir / s.id / "result.json").read_text())
         except (OSError, ValueError):
             pass
+    has_t0 = (chain_dir / chain_tasks.T0_ID / "agent.json").exists()
+    t0: dict | None = None
+    if has_t0:
+        try:
+            t0 = json.loads((chain_dir / chain_tasks.T0_ID / "result.json").read_text())
+        except (OSError, ValueError):
+            t0 = None
     first, last = chain.steps[0], chain.steps[-1]
     dup: dict[str, Any] = {}
     if first.id in results and results[first.id].get("duplication_pre") is not None:
@@ -907,7 +985,7 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
             dup[s.id] = _dup_summary(d)
     out: dict[str, Any] = {
         "agent": agent, "cond": cond, "zone": zone, "chain": _chain_value(cidx),
-        "complete": all(s.id in results for s in chain.steps),
+        "complete": all(s.id in results for s in chain.steps) and (t0 is not None or not has_t0),
         "steps": {sid: {k: r.get(k) for k in ("status", "correct", "consumers_passed",
                                               "consumers_total", "missed_copy",
                                               "missed_copy_preexisting", "t2_consumer_ok",
@@ -925,14 +1003,31 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
         b = tn["tokens"]["input"] + tn["tokens"]["output"]
         out["cost_growth"] = {"t1_tokens": a, "last_tokens": b,
                               "ratio": round(b / a, 4) if a else None}
-    start = _read_text(chain_dir / first.id / EVAL_DIR / PRE_IMAGE)
+    if has_t0:
+        out["t0"] = None if t0 is None else {k: t0.get(k) for k in (
+            "status", "correct", "probe_unchanged", "probe_changed_cases",
+            "inconsistencies_unified", "typecheck_ok", "lint_ok", "related_ok", "eval_error")}
+        if t0 is not None and t0.get("duplication_pre") is not None:
+            dup["start"] = _dup_summary(t0["duplication_pre"])
+    every = ([t0] if t0 else []) + [results[s.id] for s in chain.steps if s.id in results]
+    t1_tn = [results[s.id] for s in chain.steps if s.id in results]
+
+    def total(rs: list[dict]) -> dict[str, Any]:
+        return {"tokens": sum(r["tokens"]["input"] + r["tokens"]["output"] for r in rs),
+                "wall_s": round(sum(float(r.get("wall_s") or 0) for r in rs), 1),
+                "steps": len(rs)}
+    out["totals"] = {"all_steps": total(every), "t1_tn": total(t1_tn)}
+    head = chain_tasks.T0_ID if has_t0 else first.id
+    start = _read_text(chain_dir / head / EVAL_DIR / PRE_IMAGE)
     post = chain_dir / last.id / EVAL_DIR / POST_TREE
-    if start.strip():
+    if has_t0 and not (chain_dir / head / EVAL_DIR / PRE_IMAGE).exists():
+        out["cumulative_diff"] = {"error": "t0_not_evaluated"}
+    elif start.strip():
         out["cumulative_diff"] = {"error": "chain_start_not_untouched_variant"}
     elif tn and tn.get("diff_applies_to_pre_image") and post.exists():
         text = _read_text(post)
         (chain_dir / CUMULATIVE).write_text(text)
-        out["cumulative_diff"] = {"path": CUMULATIVE, **diff_stats(text)}
+        out["cumulative_diff"] = {"path": CUMULATIVE, "from": head, **diff_stats(text)}
     _write_json(chain_dir / CHAIN_RESULT, out)
     return out
 

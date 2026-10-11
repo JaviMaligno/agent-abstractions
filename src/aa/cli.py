@@ -521,13 +521,17 @@ def _cmd_chain_evaluate(args: argparse.Namespace) -> int:
         return 2
     if args.all:
         results = chain_eval.evaluate_all(args.runs, tasks_root=args.tasks, force=args.force,
-                                          workers=args.workers)
+                                          workers=args.workers, t0_root=args.tasks3)
         print(f"evaluated {len(results)} chain(s)")
         return 0
     for d in args.step_dirs:
-        r = chain_eval.evaluate_step(Path(d), tasks_root=args.tasks)
+        r = chain_eval.evaluate_step(Path(d), tasks_root=args.tasks, t0_root=args.tasks3)
         if r is None:
             print(f"{d}\tnot final")
+        elif r.get("step_id") == "T0":
+            print(f"{d}\t{r['status']}\tcorrect={r['correct']}"
+                  f"\tprobe_changed={len(r.get('probe_changed_cases') or [])}"
+                  f"\tunified={r.get('inconsistencies_unified')}\teval_error={r['eval_error']}")
         else:
             print(f"{d}\t{r['status']}\tcorrect={r['correct']}"
                   f"\tconsumers={r['consumers_passed']}/{r['consumers_total']}"
@@ -631,7 +635,11 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     ce.add_argument("step_dirs", nargs="*")
     ce.add_argument("--all", action="store_true")
     ce.add_argument("--force", action="store_true")
-    ce.add_argument("--workers", type=int, default=2)
+    ce.add_argument("--workers", type=int, default=2,
+                    help="chains in parallel (one loot-core container each; the Docker VM "
+                    "holds two at most)")
+    ce.add_argument("--tasks3", type=Path, default=TASKS3,
+                    help="study 3: T0 tasks, copy sites and probe exclusions")
     ce.set_defaults(func=_cmd_chain_evaluate)
     cpk = chs.add_parser("packets", help="blind design-review packets, pre-images verified")
     cpk.add_argument("--out", type=Path, default=config.WORK / "review2")
