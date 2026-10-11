@@ -331,3 +331,88 @@ weekend-rule helper reading the parsed schedule's field names, which the budget 
 calls with its date condition, whose mode field is named differently): the probe minus
 exclusions flags it (46 template cases); `sanity.json` all ok. An inconsistency seed now
 also requires the zone's other T0 tests to pass (all existing seeds did).
+
+## Amendment 2026-10-11b: evaluator start commit, the ratchet-firing split, study-3 measures (§§3, 5, 6), before any pilot
+
+Registered with plan Task 5 (the evaluator), before any study-3 agent run (no pilot, no
+`runs3/`); no study-3 outcome was seen. Answers the re-review of plan Tasks 1-4
+(MEDIUM: RL `lint_ok`; LOW-MEDIUM: split of RL firing).
+
+**RL `lint_ok` (fixes the known defect of amendment 2026-10-11).** For every study-3
+step (all arms, T0..T4) the evaluator gives the evaluated tree a root commit named
+`start` at *that step's own* start tree, made as the chain runner makes it (fresh
+repository, `git init -b main`, `git add -A`, one commit `start`), in a separate git dir
+so the image repository the rest of the evaluation uses is untouched; loot-core's
+`yarn lint` (and, at T0, the root `yarn lint`) run against it, so RL's dup-check diffs
+against the step start. Its tree id is compared with the runner's recorded `start_tree`
+(`tree_check.start_fresh`): equal on a real study-2 step in the image it ran on; a
+rebuilt image shows as a mismatch. Guard tests in `aa-actual:RL`
+(`tests/test_chain_eval3_docker.py`): the untouched step tree gives `lint_ok = true`
+(before the fix: false, from the R variant's own Z2 inlining clone
+`schedules/app.ts:591-601 ~ shared/schedules.ts:496-506`); a pasted copy of
+`set3MonthAvg` gives `lint_ok = false`.
+
+**Ratchet measures for every arm (counterfactual for R, RG, RC).** Computed by the
+harness detector (`aa.ratchet`: jscpd at min-tokens 35 over loot-core's non-test sources,
+the same clones as RL's dup-check, `tests/test_dupcheck.py`) on the step's start and post
+trees, against the same `start` commit:
+- `ratchet_final`: clones of the post tree with a side on a line added or modified since
+  `start` (RL's rule, on the tree the agent left);
+- `ratchet_start_fires`: the step modifies or deletes a line inside a clone the start
+  tree already had;
+- `ratchet_kind` (None when `ratchet_final` does not fire): `adds_new_clone_side` (a
+  firing clone has a side on a line *added* by the step), `touches_preexisting_only`
+  (firing clones touch only *modified* lines, and the step edits a pre-existing clone),
+  and a residual `modified_into_clone` (only modified lines, no pre-existing clone
+  touched: a clone made by editing lines). *Added vs modified*: within each change block
+  of the diff, a new line is modified when its text is similar (difflib ratio ≥ 0.6) to
+  a line the same block removed, else added; blocks that remove nothing are wholly added;
+  untracked files are wholly added.
+- RL only: the agent may see the ratchet fire and remove the clone, so the final tree
+  no longer shows the firing. Each dup-check failure in the transcript is classified
+  (`ratchet_trip_kinds`): `touches_preexisting_only` when every clone it lists matches a
+  clone of the start tree (same two files, both sides' lines overlapping), else
+  `adds_new_clone_side` (approximate: line numbers are those of the agent's tree at that
+  moment). `ratchet_trips` counts those failures, `lint_runs` the lint invocations.
+
+**Split of H-RL analyses (registered now).** Every RL analysis of lint runs, efficiency
+(tokens, turns, wall time) and design score is also reported split by the step's
+`ratchet_split`: the first readable trip's kind when the agent saw the ratchet fire,
+else `ratchet_kind` (what the ratchet says on the final tree), else `no_fire`. The same
+variable is computed on R, RG and RC (where it is `ratchet_kind` or `no_fire`), so each
+RL class has its counterfactual R class. **The primary RL comparison (H1/H2/H4 as
+registered) is unchanged**; the split is reported beside it, descriptively, and
+`modified_into_clone` is reported as its own (expected rare) row.
+
+**Other study-3 measures, as implemented (plan Task 5).**
+- T0: the probe on the agent's tree vs untouched R minus `tasks3/probe-exclusions.json`
+  → `probe_changed_cases` (raw differences kept as `probe_changed_raw`); inconsistency
+  tests → `inconsistencies_unified` (ids whose test did not pass; Z4 has none);
+  `correct` = both empty. Also, as `aa chain t0-reference`: typecheck (`tsgo -b`,
+  `yarn typecheck`), root and loot-core lint, and the existing tests related to the
+  touched sources (`vitest related`, on the image's test infra), compared with one
+  cached untouched-R run of the full seeded suite and the probe. A T0 packet (statement,
+  diff, `sites.json`) for the completeness and interface judges.
+- T2 static label (secondary to the judge's): the new consumer's code = the step's
+  added or modified source lines outside the copy sites' bodies (`sites.json`). `helper`
+  when it calls, directly or through one zone function, a zone-defined function that is
+  not a copy site, that a copy site also calls (directly or through one), and whose body
+  carries a zone marker (the zone's decision); Z4's `getDateWithSkippedWeekend` is
+  excluded (§3: base already shares the date arithmetic; in untouched R it is the only
+  function shared by two or more copy sites whose body carries a zone marker). `copy`
+  when that code matches a zone marker or calls a copy site; else None (judge only).
+  Replayed on study-2 T2 steps (descriptive, no study-3 data): F `helper` in 24/24 Z1,
+  20/24 Z2, 24/24 Z3, 24/24 Z4; R `copy` in 11/24 Z1, 4/24 Z2, 24/24 Z3, 15/24 Z4. The
+  other R steps read `helper` (Z1 13, Z2 20, Z4 9): their new consumer calls a helper
+  the agent itself made at T1 and the copy sites call, which study 2's label (a fixed
+  list of names) could not see. It is the "extended to agent-made helpers" case of §6,
+  but it also means the static R base rate of `helper` is not ~0 %, so H2's base is read
+  from the judge's label as registered.
+- T1/T3 `rule_sites_touched`: distinct functions, among the copy sites and the zone
+  functions they call (functions nested in a site count as the site), whose body the
+  step changes. It also counts a site edited only to pass a new argument, so it is high
+  for F at T1 in Z1 and Z3 as well (study-2 replay: F Z1 median 6); the judge's "one
+  shared definition" label stays primary.
+- `rule_cited` (all arms, so R is the baseline): the agent's own prose (Claude Code
+  text/thinking, Codex messages/reasoning) quotes the RG rule or talks about extracting or
+  reusing logic; `gaming_flags` = `aa.static3.step_gaming_flags` (diff + runner record).
