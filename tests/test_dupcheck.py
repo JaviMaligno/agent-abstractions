@@ -31,7 +31,7 @@ def _added_file(patch: str, path: str) -> str:
 # --------------------------------------------------------------------------- static
 
 def test_rl_patch_pins_the_calibrated_threshold():
-    assert config.RATCHET_MIN_TOKENS == 25  # spec amendment 2026-10-10
+    assert config.RATCHET_MIN_TOKENS == 35  # spec amendment 2026-10-11 (supersedes 25)
     cfg = json.loads(_added_file(RL_PATCH.read_text(), CONFIG))
     assert cfg == {"minTokens": config.RATCHET_MIN_TOKENS, "scope": ratchet.SCOPE}
 
@@ -136,6 +136,13 @@ def test_pasted_copy_fails_and_lists_the_clone(repo):
     out = r.stdout + r.stderr
     assert f"{SRC}/report.ts:1-" in out and f"{SRC}/consumer.ts:3-" in out
     assert "misc.ts" not in out  # the pre-existing clone is not the agent's
+    # Reported as a lint reports: the failing check, the clones, the pass condition;
+    # no advice on how to fix it.
+    assert r.stdout.splitlines()[0] == (
+        "dup-check: duplicated code introduced since the start of this task:")
+    assert r.stdout.splitlines()[-1] == ("The check passes when no duplicated block "
+                                         "includes a line added or changed in this task.")
+    assert all(ln.startswith("  ") for ln in r.stdout.splitlines()[1:-1])
 
 
 @pytest.mark.integration

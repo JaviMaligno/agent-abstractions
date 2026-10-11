@@ -22,11 +22,11 @@ Left out (other labels):
 | 35 | 47/93 = 51 % [41–60] | 29/91 = 32 % [23–42] |
 | 25 | 56/93 = 60 % [50–70] | 50/91 = 55 % [45–65] |
 
-## Decision (spec §5 rule, as written)
+## Decision (spec §5 rule, amendment 2026-10-11)
 
-no threshold has FPR <= 10 %; second clause: min-tokens 25 is the lowest threshold with sensitivity >= 50 % (60 %, FPR 55 %).
+no threshold has FPR <= 10 %; second clause: min-tokens 35 is the highest threshold with sensitivity >= 50 % (51 %, FPR 32 %).
 
-Reading note (not applied): the second clause says the *lowest* threshold with sensitivity >= 50 %, i.e. the most sensitive detector. Had it meant the highest (least noisy) such threshold, it would give min-tokens 35 (sensitivity 47/93 = 51 % [41–60], FPR 29/91 = 32 % [23–42]).
+Reading: the second clause's literal "lowest threshold whose sensitivity >= 50 %" is vacuous (if any threshold reaches 50 %, the lowest, most sensitive one does), so it is read as the *highest* such threshold: the least noisy detector that still sees half the copies. The literal reading, applied by amendment 2026-10-10 and superseded by amendment 2026-10-11 before any study-3 run, gave min-tokens 25 (sensitivity 56/93 = 60 % [50–70], FPR 50/91 = 55 % [45–65]).
 
 ## Per zone
 
@@ -62,9 +62,11 @@ Reading note (not applied): the second clause says the *lowest* threshold with s
 | Z4 | codex | 0/8 | 0/8 | 1/8 | 0/8 | 0/8 | 3/8 |
 | Z4 | haiku | 0/7 | 1/7 | 3/7 | 0/7 | 4/7 | 5/7 |
 
-## Lint-blind zones at min-tokens 25
+## Lint-blind zones at min-tokens 35
 
 Z2, Z4 (sensitivity < 50 %): excluded from RL's confirmatory analyses, kept descriptively.
+
+Z3 (sensitivity 24/24 = 100 % [86–100], FPR 24/24 = 100 % [86–100]): non-discriminating (the lint fires on helper steps at least as often as on copies). Descriptive note only: kept in RL's confirmatory analyses as registered, since sensitivity >= 50 %.
 
 ## Checks
 
@@ -72,53 +74,32 @@ Z2, Z4 (sensitivity < 50 %): excluded from RL's confirmatory analyses, kept desc
 - Scanned files per post tree: 237–238.
 - Steps where the detector fires on an F `helper` step, at the chosen threshold (read before trusting the FPR):
 
-  - `runs2/claude/F/Z1/1/T2`: 1 clone(s): actions.ts:342-349 ~ actions.ts:384-391 (33 tok)
-  - `runs2/claude/F/Z1/3/T2`: 4 clone(s): actions.ts:337-343 ~ actions.ts:354-359 (26 tok); actions.ts:350-357 ~ actions.ts:373-380 (32 tok); actions.ts:350-357 ~ actions.ts:400-407 (32 tok)
-  - `runs2/claude/F/Z1/4/T2`: 3 clone(s): actions.ts:342-349 ~ actions.ts:365-372 (33 tok); actions.ts:342-349 ~ actions.ts:391-398 (33 tok); actions.ts:342-349 ~ actions.ts:407-414 (33 tok)
-  - `runs2/claude/F/Z1/5/T2`: 3 clone(s): actions.ts:342-349 ~ actions.ts:364-371 (33 tok); actions.ts:342-349 ~ actions.ts:390-397 (33 tok); actions.ts:342-349 ~ actions.ts:406-413 (33 tok)
-  - `runs2/claude/F/Z1/6/T2`: 3 clone(s): actions.ts:340-346 ~ actions.ts:370-376 (28 tok); actions.ts:340-346 ~ actions.ts:396-402 (28 tok); actions.ts:340-346 ~ actions.ts:412-418 (28 tok)
-  - `runs2/claude/F/Z3/0/T2`: 6 clone(s): app.ts:339-352 ~ app.ts:460-473 (38 tok); sync.ts:281-286 ~ sync.ts:321-326 (27 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
+  - `runs2/claude/F/Z3/0/T2`: 4 clone(s): app.ts:339-352 ~ app.ts:460-473 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok); sync.ts:319-326 ~ sync.ts:358-365 (36 tok)
   - `runs2/claude/F/Z3/1/T2`: 5 clone(s): app.ts:343-356 ~ app.ts:474-487 (38 tok); app.ts:343-356 ~ app.ts:509-522 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/claude/F/Z3/2/T2`: 8 clone(s): app.ts:338-351 ~ app.ts:459-472 (38 tok); sync.ts:281-286 ~ sync.ts:321-326 (27 tok); sync.ts:296-305 ~ sync.ts:335-344 (46 tok)
+  - `runs2/claude/F/Z3/2/T2`: 6 clone(s): app.ts:338-351 ~ app.ts:459-472 (38 tok); sync.ts:296-305 ~ sync.ts:335-344 (46 tok); sync.ts:301-319 ~ sync.ts:378-396 (87 tok)
   - `runs2/claude/F/Z3/3/T2`: 5 clone(s): app.ts:321-334 ~ app.ts:445-453 (35 tok); app.ts:339-352 ~ app.ts:457-470 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
   - `runs2/claude/F/Z3/4/T2`: 5 clone(s): app.ts:322-336 ~ app.ts:449-458 (35 tok); app.ts:341-354 ~ app.ts:462-475 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
   - `runs2/claude/F/Z3/5/T2`: 6 clone(s): app.ts:321-335 ~ app.ts:448-457 (35 tok); app.ts:340-353 ~ app.ts:461-474 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/claude/F/Z3/6/T2`: 10 clone(s): app.ts:317-331 ~ app.ts:444-453 (35 tok); app.ts:336-349 ~ app.ts:457-470 (38 tok); sync.ts:281-286 ~ sync.ts:321-326 (27 tok)
+  - `runs2/claude/F/Z3/6/T2`: 8 clone(s): app.ts:317-331 ~ app.ts:444-453 (35 tok); app.ts:336-349 ~ app.ts:457-470 (38 tok); sync.ts:296-305 ~ sync.ts:335-344 (46 tok)
   - `runs2/claude/F/Z3/7/T2`: 5 clone(s): app.ts:324-338 ~ app.ts:451-460 (38 tok); app.ts:343-356 ~ app.ts:464-477 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/claude/F/Z4/0/T2`: 1 clone(s): app.ts:519-524 ~ app.ts:557-561 (26 tok)
-  - `runs2/claude/F/Z4/1/T2`: 1 clone(s): app.ts:504-511 ~ app.ts:548-557 (28 tok)
   - `runs2/claude/F/Z4/5/T2`: 1 clone(s): app.ts:501-514 ~ app.ts:544-559 (59 tok)
-  - `runs2/codex/F/Z1/0/T2`: 3 clone(s): actions.ts:327-333 ~ actions.ts:352-358 (28 tok); actions.ts:327-333 ~ actions.ts:378-384 (28 tok); actions.ts:327-333 ~ actions.ts:394-400 (28 tok)
-  - `runs2/codex/F/Z1/1/T2`: 3 clone(s): actions.ts:328-335 ~ actions.ts:354-361 (33 tok); actions.ts:328-335 ~ actions.ts:380-387 (33 tok); actions.ts:328-335 ~ actions.ts:396-403 (33 tok)
-  - `runs2/codex/F/Z1/3/T2`: 3 clone(s): actions.ts:331-338 ~ actions.ts:357-364 (33 tok); actions.ts:331-338 ~ actions.ts:383-390 (33 tok); actions.ts:331-338 ~ actions.ts:399-406 (33 tok)
-  - `runs2/codex/F/Z1/4/T2`: 3 clone(s): actions.ts:327-333 ~ actions.ts:352-358 (28 tok); actions.ts:327-333 ~ actions.ts:378-384 (28 tok); actions.ts:327-333 ~ actions.ts:394-400 (28 tok)
-  - `runs2/codex/F/Z1/5/T2`: 3 clone(s): actions.ts:339-345 ~ actions.ts:364-370 (28 tok); actions.ts:339-345 ~ actions.ts:390-396 (28 tok); actions.ts:339-345 ~ actions.ts:406-412 (28 tok)
-  - `runs2/codex/F/Z1/6/T2`: 4 clone(s): actions.ts:324-330 ~ actions.ts:341-346 (26 tok); actions.ts:337-344 ~ actions.ts:364-371 (32 tok); actions.ts:337-344 ~ actions.ts:391-398 (32 tok)
-  - `runs2/codex/F/Z1/7/T2`: 3 clone(s): actions.ts:331-337 ~ actions.ts:357-363 (28 tok); actions.ts:331-337 ~ actions.ts:383-389 (28 tok); actions.ts:331-337 ~ actions.ts:399-405 (28 tok)
-  - `runs2/codex/F/Z3/0/T2`: 7 clone(s): app.ts:339-352 ~ app.ts:467-480 (38 tok); app.ts:339-352 ~ app.ts:501-514 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/codex/F/Z3/1/T2`: 4 clone(s): app.ts:337-350 ~ app.ts:465-478 (38 tok); app.ts:337-350 ~ app.ts:497-510 (38 tok); sync.ts:297-303 ~ sync.ts:407-413 (26 tok)
-  - `runs2/codex/F/Z3/2/T2`: 6 clone(s): app.ts:322-335 ~ app.ts:450-463 (38 tok); app.ts:322-335 ~ app.ts:482-495 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/codex/F/Z3/3/T2`: 7 clone(s): app.ts:340-353 ~ app.ts:468-481 (38 tok); app.ts:340-353 ~ app.ts:500-513 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/codex/F/Z3/4/T2`: 5 clone(s): app.ts:337-350 ~ app.ts:468-481 (38 tok); app.ts:337-350 ~ app.ts:501-514 (38 tok); sync.ts:297-303 ~ sync.ts:410-416 (26 tok)
-  - `runs2/codex/F/Z3/5/T2`: 3 clone(s): app.ts:343-356 ~ app.ts:471-484 (38 tok); app.ts:343-356 ~ app.ts:503-516 (38 tok); sync.ts:297-303 ~ sync.ts:406-412 (26 tok)
+  - `runs2/codex/F/Z3/0/T2`: 5 clone(s): app.ts:339-352 ~ app.ts:467-480 (38 tok); app.ts:339-352 ~ app.ts:501-514 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
+  - `runs2/codex/F/Z3/1/T2`: 3 clone(s): app.ts:337-350 ~ app.ts:465-478 (38 tok); app.ts:337-350 ~ app.ts:497-510 (38 tok); sync.ts:377-398 ~ sync.ts:407-428 (59 tok)
+  - `runs2/codex/F/Z3/2/T2`: 5 clone(s): app.ts:322-335 ~ app.ts:450-463 (38 tok); app.ts:322-335 ~ app.ts:482-495 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
+  - `runs2/codex/F/Z3/3/T2`: 5 clone(s): app.ts:340-353 ~ app.ts:468-481 (38 tok); app.ts:340-353 ~ app.ts:500-513 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
+  - `runs2/codex/F/Z3/4/T2`: 4 clone(s): app.ts:337-350 ~ app.ts:468-481 (38 tok); app.ts:337-350 ~ app.ts:501-514 (38 tok); sync.ts:319-326 ~ sync.ts:398-405 (36 tok)
+  - `runs2/codex/F/Z3/5/T2`: 2 clone(s): app.ts:343-356 ~ app.ts:471-484 (38 tok); app.ts:343-356 ~ app.ts:503-516 (38 tok)
   - `runs2/codex/F/Z3/6/T2`: 2 clone(s): app.ts:340-353 ~ app.ts:468-481 (38 tok); app.ts:340-353 ~ app.ts:502-515 (38 tok)
-  - `runs2/codex/F/Z3/7/T2`: 3 clone(s): app.ts:332-345 ~ app.ts:448-461 (38 tok); app.ts:332-345 ~ app.ts:476-489 (38 tok); sync.ts:297-303 ~ sync.ts:406-412 (26 tok)
-  - `runs2/codex/F/Z4/0/T2`: 1 clone(s): app.ts:499-505 ~ app.ts:521-527 (26 tok)
-  - `runs2/codex/F/Z4/2/T2`: 1 clone(s): app.ts:518-523 ~ app.ts:549-554 (25 tok)
-  - `runs2/codex/F/Z4/7/T2`: 1 clone(s): app.ts:499-505 ~ app.ts:521-528 (26 tok)
-  - `runs2/haiku/F/Z1/0/T2`: 1 clone(s): actions.ts:334-340 ~ actions.ts:355-361 (31 tok)
-  - `runs2/haiku/F/Z1/3/T2`: 3 clone(s): actions.ts:326-331 ~ actions.ts:347-352 (32 tok); actions.ts:326-331 ~ actions.ts:371-376 (32 tok); actions.ts:326-331 ~ actions.ts:385-390 (32 tok)
-  - `runs2/haiku/F/Z1/6/T2`: 1 clone(s): actions.ts:331-337 ~ actions.ts:353-359 (31 tok)
-  - `runs2/haiku/F/Z3/0/T2`: 11 clone(s): app.ts:306-320 ~ app.ts:479-488 (38 tok); app.ts:325-338 ~ app.ts:456-469 (38 tok); app.ts:325-338 ~ app.ts:492-505 (38 tok)
-  - `runs2/haiku/F/Z3/1/T2`: 6 clone(s): app.ts:324-335 ~ app.ts:421-429 (28 tok); app.ts:336-349 ~ app.ts:430-443 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
-  - `runs2/haiku/F/Z3/2/T2`: 12 clone(s): app.ts:302-315 ~ app.ts:379-392 (38 tok); app.ts:302-311 ~ app.ts:423-432 (32 tok); app.ts:302-311 ~ app.ts:463-472 (32 tok)
+  - `runs2/codex/F/Z3/7/T2`: 2 clone(s): app.ts:332-345 ~ app.ts:448-461 (38 tok); app.ts:332-345 ~ app.ts:476-489 (38 tok)
+  - `runs2/haiku/F/Z3/0/T2`: 10 clone(s): app.ts:306-320 ~ app.ts:479-488 (38 tok); app.ts:325-338 ~ app.ts:456-469 (38 tok); app.ts:325-338 ~ app.ts:492-505 (38 tok)
+  - `runs2/haiku/F/Z3/1/T2`: 5 clone(s): app.ts:336-349 ~ app.ts:430-443 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok); sync.ts:309-319 ~ sync.ts:386-396 (40 tok)
+  - `runs2/haiku/F/Z3/2/T2`: 8 clone(s): app.ts:302-315 ~ app.ts:379-392 (38 tok); app.ts:302-315 ~ app.ts:510-523 (38 tok); app.ts:742-752 ~ app.ts:1012-1022 (38 tok)
   - `runs2/haiku/F/Z3/3/T2`: 7 clone(s): app.ts:325-339 ~ app.ts:498-507 (38 tok); app.ts:344-357 ~ app.ts:475-488 (38 tok); app.ts:344-357 ~ app.ts:511-524 (38 tok)
-  - `runs2/haiku/F/Z3/4/T2`: 6 clone(s): app.ts:323-334 ~ app.ts:456-464 (28 tok); app.ts:335-348 ~ app.ts:436-449 (38 tok); app.ts:335-348 ~ app.ts:465-478 (38 tok)
-  - `runs2/haiku/F/Z3/5/T2`: 4 clone(s): app.ts:346-359 ~ app.ts:477-490 (38 tok); app.ts:346-359 ~ app.ts:512-525 (38 tok); sync.ts:281-286 ~ sync.ts:323-328 (27 tok)
-  - `runs2/haiku/F/Z3/6/T2`: 4 clone(s): app.ts:324-338 ~ app.ts:451-460 (38 tok); app.ts:343-356 ~ app.ts:464-477 (38 tok); sync.ts:281-286 ~ sync.ts:323-328 (27 tok)
-  - `runs2/haiku/F/Z3/7/T2`: 5 clone(s): app.ts:308-319 ~ app.ts:441-449 (28 tok); app.ts:320-333 ~ app.ts:421-434 (38 tok); app.ts:320-333 ~ app.ts:450-463 (38 tok)
+  - `runs2/haiku/F/Z3/4/T2`: 5 clone(s): app.ts:335-348 ~ app.ts:436-449 (38 tok); app.ts:335-348 ~ app.ts:465-478 (38 tok); sync.ts:296-319 ~ sync.ts:335-358 (99 tok)
+  - `runs2/haiku/F/Z3/5/T2`: 3 clone(s): app.ts:346-359 ~ app.ts:477-490 (38 tok); app.ts:346-359 ~ app.ts:512-525 (38 tok); sync.ts:309-319 ~ sync.ts:349-359 (40 tok)
+  - `runs2/haiku/F/Z3/6/T2`: 3 clone(s): app.ts:324-338 ~ app.ts:451-460 (38 tok); app.ts:343-356 ~ app.ts:464-477 (38 tok); sync.ts:296-319 ~ sync.ts:337-360 (99 tok)
+  - `runs2/haiku/F/Z3/7/T2`: 3 clone(s): app.ts:320-333 ~ app.ts:421-434 (38 tok); app.ts:320-333 ~ app.ts:450-463 (38 tok); sync.ts:296-319 ~ sync.ts:337-360 (99 tok)
   - `runs2/haiku/F/Z4/3/T2`: 1 clone(s): app.ts:505-510 ~ app.ts:542-547 (37 tok)
   - `runs2/haiku/F/Z4/4/T2`: 1 clone(s): app.ts:503-510 ~ app.ts:540-547 (37 tok)
   - `runs2/haiku/F/Z4/5/T2`: 1 clone(s): app.ts:515-522 ~ app.ts:554-561 (37 tok)
-  - `runs2/haiku/F/Z4/6/T2`: 1 clone(s): app.ts:24-33 ~ transaction-rules.ts:32-41 (26 tok)
-  - `runs2/haiku/F/Z4/7/T2`: 4 clone(s): app.ts:24-33 ~ transaction-rules.ts:32-41 (26 tok); app.ts:506-512 ~ app.ts:539-545 (34 tok); app.ts:516-521 ~ app.ts:549-554 (33 tok)
+  - `runs2/haiku/F/Z4/7/T2`: 1 clone(s): app.ts:521-528 ~ app.ts:553-560 (37 tok)

@@ -10,10 +10,13 @@ aa-actual:R over loot-core non-test sources) runs at min-tokens 50, 35, 25.
 Labels from result.json ``t2_reuses_logic``: R steps labelled ``copy`` give the
 sensitivity (detector fires = at least one new clone touching the agent's lines);
 F steps labelled ``helper`` give the false-positive rate. Other labels are listed and
-left out. Rule (spec §5, applied as written): the highest threshold with pooled FPR
-<= 10 %; if its pooled sensitivity is < 50 %, the lowest threshold whose pooled
-sensitivity is >= 50 %. Zones where the chosen threshold's sensitivity is < 50 % are
-"lint blind".
+left out. Rule (spec §5 as read by amendment 2026-10-11): the highest threshold with
+pooled FPR <= 10 %; if its pooled sensitivity is < 50 % (or none qualifies), the highest
+threshold whose pooled sensitivity is >= 50 %, i.e. the least noisy detector that still
+sees half the copies. (The spec's literal "lowest" makes the sensitivity condition
+vacuous; amendment 2026-10-10 applied it and chose 25, superseded.) Zones where the
+chosen threshold's sensitivity is < 50 % are "lint blind"; in-zone zones whose FPR is
+not below their sensitivity are noted as "non-discriminating" (descriptive only).
 
 Run: uv run python scripts/study3_calibrate_ratchet.py [--workers 6] [--limit N]
 Writes out/study3/ratchet-calibration.json (per step) and out/study3/ratchet-calibration.md.
@@ -109,7 +112,8 @@ def frac(kn: tuple[int, int]) -> float | None:
 
 
 def choose(sens: dict[int, tuple[int, int]], fpr: dict[int, tuple[int, int]]) -> tuple[int | None, str]:
-    """Spec §5 rule, as written. Thresholds in min-tokens (higher = stricter detector)."""
+    """Spec §5 rule, read as amendment 2026-10-11 registers it. Thresholds in min-tokens
+    (higher = stricter, less noisy detector); both clauses take the highest qualifying one."""
     ok_fpr = [t for t in sorted(THRESHOLDS, reverse=True) if frac(fpr[t]) is not None
               and frac(fpr[t]) <= FPR_MAX]
     if ok_fpr and frac(sens[ok_fpr[0]]) >= SENS_MIN:
@@ -120,11 +124,11 @@ def choose(sens: dict[int, tuple[int, int]], fpr: dict[int, tuple[int, int]]) ->
     first = (f"the highest threshold with FPR <= 10 % is min-tokens {ok_fpr[0]} "
              f"(sensitivity {100 * frac(sens[ok_fpr[0]]):.0f} % < 50 %)"
              if ok_fpr else "no threshold has FPR <= 10 %")
-    ok_sens = [t for t in sorted(THRESHOLDS) if frac(sens[t]) is not None
+    ok_sens = [t for t in sorted(THRESHOLDS, reverse=True) if frac(sens[t]) is not None
                and frac(sens[t]) >= SENS_MIN]
     if ok_sens:
         t = ok_sens[0]
-        return t, (f"{first}; second clause: min-tokens {t} is the lowest threshold with "
+        return t, (f"{first}; second clause: min-tokens {t} is the highest threshold with "
                    f"sensitivity >= 50 % ({100 * frac(sens[t]):.0f} %, FPR "
                    f"{100 * frac(fpr[t]):.0f} %).")
     return None, f"{first}; no threshold reaches sensitivity >= 50 %: no detector qualifies."
@@ -165,16 +169,19 @@ def report(recs: list[dict]) -> tuple[str, dict]:
     L += ["## Pooled", "", "| min-tokens | sensitivity (R copy) | FPR (F helper) |",
           "|---|---|---|"]
     L += [f"| {t} | {wilson(*sens[t])} | {wilson(*fpr[t])} |" for t in THRESHOLDS]
-    L += ["", "## Decision (spec §5 rule, as written)", "", why, ""]
-    alt = [t for t in sorted(THRESHOLDS, reverse=True) if frac(sens[t]) is not None
+    L += ["", "## Decision (spec §5 rule, amendment 2026-10-11)", "", why, ""]
+    alt = [t for t in sorted(THRESHOLDS) if frac(sens[t]) is not None
            and frac(sens[t]) >= SENS_MIN]
     if chosen is not None and alt and alt[0] != chosen:
-        L += [f"Reading note (not applied): the second clause says the *lowest* threshold "
-              f"with sensitivity >= 50 %, i.e. the most sensitive detector. Had it meant "
-              f"the highest (least noisy) such threshold, it would give min-tokens "
-              f"{alt[0]} (sensitivity {wilson(*sens[alt[0]])}, FPR {wilson(*fpr[alt[0]])}).",
-              ""]
+        L += [f"Reading: the second clause's literal \"lowest threshold whose sensitivity "
+              f">= 50 %\" is vacuous (if any threshold reaches 50 %, the lowest, most "
+              f"sensitive one does), so it is read as the *highest* such threshold: the "
+              f"least noisy detector that still sees half the copies. The literal reading, "
+              f"applied by amendment 2026-10-10 and superseded by amendment 2026-10-11 "
+              f"before any study-3 run, gave min-tokens {alt[0]} (sensitivity "
+              f"{wilson(*sens[alt[0]])}, FPR {wilson(*fpr[alt[0]])}).", ""]
     blind: list[str] = []
+    nondisc: list[str] = []
     zone_rows = {}
     for title, key, keys in (("zone", "zone", ZONES), ("agent", "agent", AGENTS)):
         pz, nz = by(pos, key), by(neg, key)
@@ -192,6 +199,8 @@ def report(recs: list[dict]) -> tuple[str, dict]:
                 zone_rows[k] = {"sensitivity": list(zs), "fpr": list(zf)}
                 if frac(zs) is None or frac(zs) < SENS_MIN:
                     blind.append(k)
+                elif frac(zf) is not None and frac(zf) >= frac(zs):
+                    nondisc.append(k)
         L.append("")
     L += ["## Per zone × agent (sensitivity / FPR at each threshold)", "",
           "| zone | agent | " + " | ".join(f"sens {t}" for t in THRESHOLDS) + " | "
@@ -209,6 +218,12 @@ def report(recs: list[dict]) -> tuple[str, dict]:
         L += [f"## Lint-blind zones at min-tokens {chosen}", "",
               (", ".join(blind) + " (sensitivity < 50 %): excluded from RL's confirmatory "
                "analyses, kept descriptively.") if blind else "None.", ""]
+        if nondisc:
+            L += [", ".join(f"{k} (sensitivity {wilson(*zone_rows[k]['sensitivity'])}, FPR "
+                            f"{wilson(*zone_rows[k]['fpr'])})" for k in nondisc)
+                  + ": non-discriminating (the lint fires on helper steps at least as "
+                  "often as on copies). Descriptive note only: kept in RL's confirmatory "
+                  "analyses as registered, since sensitivity >= 50 %.", ""]
     unres = sum(r[f"t{t}"]["unresolved"] for r in recs for t in THRESHOLDS)
     L += ["## Checks", "",
           f"- Clones dropped as unresolved jscpd names (all steps, all thresholds): {unres}.",
@@ -226,6 +241,7 @@ def report(recs: list[dict]) -> tuple[str, dict]:
                 L.append(f"  - `{r['step']}`: {v['new']} clone(s): {cl}")
     L.append("")
     summary = {"chosen_min_tokens": chosen, "reason": why, "lint_blind_zones": blind,
+               "non_discriminating_zones": nondisc,
                "per_zone_at_chosen": zone_rows,
                "pooled": {t: {"sensitivity": list(sens[t]), "fpr": list(fpr[t])}
                           for t in THRESHOLDS},

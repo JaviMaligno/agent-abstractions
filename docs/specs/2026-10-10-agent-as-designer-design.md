@@ -174,6 +174,9 @@ Unwinding a bad abstraction (a misparameterised helper), for later.
 
 ## Amendment 2026-10-10: ratchet calibration (§5), registered before any study-3 run
 
+**Superseded by amendment 2026-10-11** (threshold 35, not 25). Kept as registered;
+its replay data and per-zone table at 25 still stand.
+
 Calibration replayed on study-2 data only (`scripts/study3_calibrate_ratchet.py`,
 report `out/study3/ratchet-calibration.md`, per-step data
 `out/study3/ratchet-calibration.json`). Detector: `aa.ratchet` (jscpd 5.4.0 pinned in
@@ -217,3 +220,53 @@ What the numbers mean for RL (read in the replayed clones, not a change to the r
   Z4's copies are short date-adjust branches.
 - Any interpretation of RL must keep in mind that, at this threshold, the lint also
   fires on changes judged good in study 2.
+
+## Amendment 2026-10-11: ratchet threshold corrected to min-tokens 35 (§5), before any study-3 run
+
+Supersedes the threshold choice of amendment 2026-10-10 (its replay data are unchanged and
+reused: `out/study3/ratchet-calibration.json`; no detector was re-run). Decided by the
+study lead on the logical form of the §5 rule, before any study-3 agent run; no study-3
+outcome was seen.
+
+**Corrected reading of §5's second clause.** "The lowest threshold whose sensitivity
+≥ 50 %" is vacuous as written: lower min-tokens means a more sensitive detector, so if any
+threshold reaches 50 %, the lowest one does, and the sensitivity condition never selects
+anything. The only coherent reading is **the highest threshold whose sensitivity ≥ 50 %**:
+the least noisy detector that still sees half the copies. The first clause is unchanged
+(highest threshold with FPR ≤ 10 %; none qualifies here).
+
+**Chosen threshold: min-tokens 35** (pooled sensitivity 47/93 = 51 % [41–60], FPR
+29/91 = 32 % [23–42]; at 25 they were 60 % and 55 %). Pinned in
+`substrate/patches/study3/rl.patch` (`dup-check.config.json`) and
+`aa.config.RATCHET_MIN_TOKENS`; `aa-actual:RL` rebuilt with it. The calibration script
+(`scripts/study3_calibrate_ratchet.py`) encodes this reading, with unit tests in
+`tests/test_study3_calibration.py`; `out/study3/ratchet-calibration.md` and its summary
+JSON were regenerated from the stored per-step data.
+
+Per zone at min-tokens 35 (pooled over agents):
+
+| zone | sensitivity | FPR | status |
+|---|---|---|---|
+| Z1 | 19/24 = 79 % | 0/24 = 0 % | in |
+| Z2 | 1/22 = 5 % | 0/20 = 0 % | **lint blind** |
+| Z3 | 24/24 = 100 % | 24/24 = 100 % | in; non-discriminating (descriptive) |
+| Z4 | 3/23 = 13 % | 5/23 = 22 % | **lint blind** |
+
+**Lint-blind zones: Z2, Z4** (unchanged): excluded from RL's confirmatory analyses (H4
+and RL's arm of H1/H2), kept descriptively.
+
+**Z3 is non-discriminating.** Its copy steps are caught at every threshold (100 %), and
+its helper steps fire too (100 % at 35 and 25, 79 % at 50): the replayed F steps add a
+provider download function that repeats the shape of the existing ones, so in Z3 the lint
+cannot tell the two designs apart. This is recorded descriptively; Z3 stays in RL's
+confirmatory analyses as registered, since its sensitivity is ≥ 50 %.
+
+What changes for RL with 35: Z1's F helper steps no longer fire (their parallel loops are
+26–33 tokens), so Z1 goes from FPR 62 % to 0 % while still catching 79 % of copies. The
+lint still fires on some changes judged good in study 2 (Z3, part of Z4).
+
+Also fixed with this amendment, before any run: the RL failure message reports only the
+failing check, the clones and the pass condition, as a lint does ("dup-check: duplicated
+code introduced since the start of this task:", one line per clone, "The check passes
+when no duplicated block includes a line added or changed in this task."), without advice
+on how to fix it.

@@ -31,9 +31,10 @@ CONDITIONS2 = ("R", "F")
 CONDITIONS3 = ("R", "RG", "RL", "RC")
 ALL_CONDITIONS = CONDITIONS + CONDITIONS2 + tuple(c for c in CONDITIONS3 if c not in CONDITIONS2)
 # RL's ratchet threshold: jscpd min-tokens chosen by the registered calibration (spec
-# amendment 2026-10-10, out/study3/ratchet-calibration.md); pinned in the RL image by
-# substrate/patches/study3/rl.patch (packages/loot-core/bin/dup-check.config.json).
-RATCHET_MIN_TOKENS = 25
+# amendment 2026-10-11, which supersedes 2026-10-10's 25; out/study3/ratchet-calibration.md);
+# pinned in the RL image by substrate/patches/study3/rl.patch
+# (packages/loot-core/bin/dup-check.config.json).
+RATCHET_MIN_TOKENS = 35
 AGENTS = ("claude", "codex", "haiku")
 MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna", "haiku": "claude-haiku-5-5"}
 # CLI that runs each agent. `haiku` (study 2, amendment 12) is Claude Code with a
