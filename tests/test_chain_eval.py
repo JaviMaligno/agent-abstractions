@@ -980,6 +980,18 @@ def test_carry_plan_validation(tmp_path):
     assert chain_eval.carry_plan(tmp_path / "T3", {"carry": plan | {"exact": None}}, 3) == plan
 
 
+def test_carry_plan_rc_t1_needs_its_plan(tmp_path):
+    """RC's T1 starts from T0's tree, not the image: without start.json / carry it is an
+    error (a silent image fallback would drop T0's refactor); RC's T0 and other arms'
+    T1 still fall back to the image."""
+    with pytest.raises(ValueError, match="no carry plan"):
+        chain_eval.carry_plan(tmp_path / "T1", {"cond": "RC", "step": "T1"}, 1)
+    assert chain_eval.carry_plan(tmp_path / "T0", {"cond": "RC", "step": "T0"}, 1) == \
+        {"from": "image", "patches": []}
+    assert chain_eval.carry_plan(tmp_path / "T1", {"cond": "RL", "step": "T1"}, 1) == \
+        {"from": "image", "patches": []}
+
+
 # --- design-review packets ------------------------------------------------------------------
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

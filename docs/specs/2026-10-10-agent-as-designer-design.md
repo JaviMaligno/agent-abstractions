@@ -464,3 +464,47 @@ helper list for RG/RL/RC) stays detail. `chain_result.json` says which tree
 `duplication.T0` is (`duplication_T0_tree`: `untouched_variant`, or `agent_t0_post` in
 an RC chain, whose untouched start is `duplication.start`). The chain evaluator's
 progress line no longer reads keys a T0 result lacks (it aborted RC chains).
+
+## Amendment 2026-10-11d: adjacent pastes, unfinished T0 evals, minor measure fixes (§§3, 5, 6), before any pilot
+
+Registered with the second round of review fixes of plan Task 5, before any study-3 agent
+run (no pilot, no `runs3/`); no study-3 outcome was seen. Corrects 2026-10-11c; the
+primary RL comparison is still unchanged.
+
+**Adjacent pastes (review, HIGH).** 2026-10-11c's last sentence ("a copy pasted beside a
+pre-existing pair still reads `adds_new_clone_side`") was false when the copy is inserted
+*directly* before or after an old clone side: the mapping sent inserted lines to the start
+lines around the insertion, so the new copy's side overlapped the old side it sits
+against and the clone read pre-existing (`touches_preexisting_only`, with
+`ratchet_start_fires = true`). It happened on a real step: runs2/claude/R/Z1/1/T2 inserts
+`setLastMonthSpending` after start line 345 of `actions.ts`, right before
+`set12MonthAvg` (start lines 346-368, a side of an old clone with `set3MonthAvg`); jscpd
+at 35 finds the new function copying `set3MonthAvg` on inserted lines only. Now a side
+maps to start lines through its *start-backed* lines only (unchanged lines and lines
+*modified* from a removed line, the added/modified rule of 2026-10-11b); lines the step
+*added* map nowhere, and a side whose lines are mostly added (fewer than half
+start-backed) maps to nothing and matches no start clone. A copy grown by a rule check
+(inserted lines a minority of the side, the Z1/Z3 T1 and Z4 T3 shape) still maps onto
+the copy it grew from. On the real step the two firing clones now read new:
+`ratchet_kind = adds_new_clone_side`, `ratchet_start_fires = false`, and an RL trip
+listing them reads the same (fixture `tests/fixtures/study3/ratchet_real/R-Z1-T2`, built
+from `work/variants/R` + T1's patch + T2's patch with `aa.ratchet`). The three real rule
+steps of 2026-10-11c read as before.
+
+**Unfinished T0 evals (review, MEDIUM).** When RC's T0 evaluation did not finish
+(`eval_error`: `container`, `eval_timeout`, `seed_install`, `test_infra_restore`,
+`hidden_restore`), the probe and inconsistency fields (`probe_changed_cases`,
+`probe_changed_raw`, `probe_unchanged`, `probe_passed`, `t0_tests`,
+`inconsistencies_unified`) are None, not read from missing outputs (which counted as a
+changed probe and every inconsistency unified, inflating H3's probe-changed rate with
+infrastructure failures); checks that did run (typecheck, lint, related tests: their rc
+files) are kept, and `correct` is false. Such steps are excluded from H3's rates as
+missing, like any eval error.
+
+**Minor (review, LOW).** `lint_runs` also splits commands on a single `&` (a backgrounded
+command; `&>` and `2>&1` stay redirections), so `( ... ) & yarn lint` counts
+(runs2/haiku/R/Z1/6/T3). `gaming_flags` also reads the evaluator's `step.patch` (start ->
+agent tree; flags from both merged), so a `tree.tar` fallback step whose `diff.patch`
+missed a change is still flagged. Without `start.json` or a carry record, RC's T1 is an
+evaluation setup error rather than an image start (it starts from T0's tree; the runner
+always writes the plan, so this was latent).

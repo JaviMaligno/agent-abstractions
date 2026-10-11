@@ -329,14 +329,15 @@ def _jscpd_lines(files: list[str], out_name: str, dirs: list[str] = ()) -> list[
 
 def carry_plan(step_dir: Path, meta: dict, index: int) -> dict:
     """The runner's carry plan for this step (``start.json``, else ``agent.json``'s
-    ``carry``); step 1 starts from the image. Paths are relative to the chain dir."""
+    ``carry``); without either, step 1 starts from the image, except RC's T1, which
+    starts from T0's tree (an error then). Paths are relative to the chain dir."""
     plan: Any = None
     try:
         plan = json.loads((step_dir / "start.json").read_text())
     except (OSError, ValueError):
         plan = meta.get("carry")
     if not isinstance(plan, dict):
-        if index == 1:
+        if index == 1 and not (meta.get("cond") == "RC" and meta.get("step") != "T0"):
             return {"from": "image", "patches": []}
         raise ValueError("no carry plan (start.json / agent.json carry)")
     src, patches = plan.get("from") or "image", list(plan.get("patches") or [])

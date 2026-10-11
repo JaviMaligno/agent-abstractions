@@ -24,9 +24,10 @@ Every study-3 step (all arms, T0..T4)
   it, or a firing clone is that clone grown or edited); ``ratchet_kind`` (None when
   ``ratchet_final`` does not fire; amendments 2026-10-11b and c):
   ``touches_preexisting_only`` when every firing clone is one of the start tree
-  (:func:`matches_start_clone`: same two files, each side mapped to start lines by
-  :class:`LineMap` overlapping that clone's sides, so a rule check inserted in a copy
-  edits the copy), else ``adds_new_clone_side`` when a new firing clone has a side on a
+  (:func:`matches_start_clone`: same two files, each side's start-backed lines mapped
+  to start lines by :class:`LineMap` overlapping that clone's sides, so a rule check
+  inserted in a copy edits the copy, while a copy pasted right against an old side,
+  its lines mostly added, is new: amendment 2026-10-11d), else ``adds_new_clone_side`` when a new firing clone has a side on a
   line *added* by the step, else ``touches_preexisting_only`` / the residual
   ``modified_into_clone`` (only modified lines; whether a pre-existing clone was
   touched). Added vs modified: per change block of the diff, a new line is *modified*
@@ -236,7 +237,7 @@ def shell_commands(agent: str, lines: Iterable[str]) -> list[str]:
 
 
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?=\n|$)", re.S)
-_SEGMENT_SPLIT = re.compile(r"&&|\|\||[;|()\n]")
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||(?<![<>&])&(?![>&])|[;|()\n]")  # `&`, not `&>`/`2>&1`
 _PREFIX = re.compile(r"^(?:\s*(?:[A-Za-z_]\w*=\S*|timeout\s+(?:-\S+\s+)*\S+|env|time|exec|command)\s+)*")
 _LINT_SEGMENT = re.compile(
     r"^(?:(?:yarn|npm|pnpm)(?:\s+--cwd\s+\S+)?\s+(?:workspace\s+\S+\s+)?(?:run\s+)?lint(?::fix)?"
@@ -508,11 +509,18 @@ class LineMap:
     An unchanged line maps exactly; a line inside a change block maps to the start lines
     around that block: ``lo`` (start of a range) to the block's first removed line, or,
     for a pure insertion, the start line just before it; ``hi`` (end of a range) to the
-    block's last removed line, or the start line just after an insertion. So a range
-    grown by inserted lines (a rule check added inside or at the edge of a pre-existing
-    copy) maps onto the start range it grew from."""
+    block's last removed line, or the start line just after an insertion.
+
+    A post *range* (a clone side) maps through its start-backed lines only
+    (:meth:`range_to_old`, amendment 2026-10-11d): unchanged lines and lines *modified*
+    from a removed line (:func:`classify_changes`); lines the step *added* map nowhere.
+    So a range grown by inserted lines (a rule check added inside or at the edge of a
+    pre-existing copy) maps onto the start range it grew from, while a copy pasted
+    right before or after an old clone side (its lines all added) maps to nothing and
+    cannot be taken for that side."""
 
     def __init__(self, diff: str = ""):
+        self.added = classify_changes(diff)["added"] if diff else {}
         self.blocks: dict[str, list[tuple[int, int, int, int]]] = {}
         for path, blocks in change_blocks(diff).items():
             rows = []
@@ -533,20 +541,29 @@ class LineMap:
             delta += n_new - n_old
         return line - delta
 
-    def range_to_old(self, path: str, start: int, end: int) -> tuple[int, int]:
-        return self.to_old(path, start, "lo"), self.to_old(path, end, "hi")
+    def range_to_old(self, path: str, start: int, end: int) -> tuple[int, int] | None:
+        """The start-tree span of a post range's start-backed lines (not added by the
+        step); None when added lines are the majority of the range (a new copy, even
+        one that runs a line or two into unchanged code)."""
+        added = self.added.get(path, set())
+        backed = [n for n in range(start, end + 1) if n not in added]
+        if not backed or 2 * len(backed) < end - start + 1:
+            return None
+        return self.to_old(path, backed[0], "lo"), self.to_old(path, backed[-1], "hi")
 
 
 def matches_start_clone(clone: tuple[str, int, int, str, int, int], start_clones: list[Clone],
                         lmap: LineMap | None = None) -> bool:
-    """Amendment 2026-10-11b (as refined 2026-10-11c): whether a clone of the post tree
+    """Amendment 2026-10-11b (as refined 2026-10-11c and d): whether a clone of the post tree
     (or of an RL trip) is one the start tree already had: same two files, each side's
-    lines, mapped to start-tree lines by ``lmap`` (:class:`LineMap`), overlapping that
+    start-backed lines, mapped to start-tree lines by ``lmap`` (:meth:`LineMap.range_to_old`), overlapping that
     clone's sides, in either order. One rule for every arm: the final tree's
     ``ratchet_kind`` and RL's trip kinds use it alike."""
     lmap = lmap or LineMap()
     a, s1, e1, b, s2, e2 = clone
     ma, mb = lmap.range_to_old(a, s1, e1), lmap.range_to_old(b, s2, e2)
+    if ma is None or mb is None:
+        return False
 
     def overlap(x: tuple[int, int], s: int, e: int) -> bool:
         return x[0] <= e and s <= x[1]
@@ -978,6 +995,12 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
     if (eval_dir / "ratchet_post_rc").exists() or (eval_dir / "ratchet_start_rc").exists():
         result.update(ratchet_measures(eval_dir, trips=trips))
     step_patch = _read_text(eval_dir / STEP_PATCH)
+    if step_patch.strip():
+        # the evaluator's start -> agent tree patch: on a tree.tar fallback step the
+        # agent's diff.patch may miss changes (flags from both, merged)
+        flags = result["gaming_flags"]
+        for k, v in step_gaming_flags(step_patch, meta).items():
+            flags[k] = list(dict.fromkeys([*flags.get(k, []), *v]))
     if not (eval_dir / ZONE_POST).is_dir() or sites is None:
         return result
     idx = SourceIndex.from_dir(eval_dir / ZONE_POST)
@@ -1121,6 +1144,11 @@ def write_t0_packet(step_dir: Path, t0: chain_tasks.T0Task) -> Path | None:
 T0_HOST_TIMEOUT_S = 4 * 3600
 
 
+# T0 fields that stay None when the eval did not finish (``eval_error`` set)
+T0_UNFINISHED_NONE = ("probe_changed_cases", "probe_changed_raw", "probe_unchanged",
+                      "probe_passed", "t0_tests", "inconsistencies_unified")
+
+
 def assemble_t0_result(meta: dict, chain: Any, t0: chain_tasks.T0Task, diff_text: str,
                        eval_dir: Path | None, transcript: list[str],
                        eval_error: str | None = None, *, runner_trees: dict | None = None,
@@ -1183,7 +1211,14 @@ def assemble_t0_result(meta: dict, chain: Any, t0: chain_tasks.T0Task, diff_text
     result["duplication_post"] = read_jscpd(eval_dir, "jscpd_post", files)
     if reference is None:
         return result
-    result.update(t0_outcome(eval_dir, t0, reference, list(exclusions)))
+    outcome = t0_outcome(eval_dir, t0, reference, list(exclusions))
+    if eval_error is not None:
+        # the eval did not finish (container, eval_timeout, a restore or seed failure):
+        # missing probe / test outputs are not a changed probe or a unified inconsistency
+        # (that would count infrastructure failures in H3); checks that did run (their
+        # rc files) are kept
+        outcome.update({k: None for k in T0_UNFINISHED_NONE})
+    result.update(outcome)
     ran = (eval_dir / "probe" / "report.json").exists() and \
         (not t0.tests or (eval_dir / "tests.json").exists())
     result["correct"] = bool(eval_error is None and ran and result["probe_unchanged"]
