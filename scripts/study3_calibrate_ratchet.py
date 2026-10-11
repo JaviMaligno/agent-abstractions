@@ -10,15 +10,24 @@ aa-actual:R over loot-core non-test sources) runs at min-tokens 50, 35, 25.
 Labels from result.json ``t2_reuses_logic``: R steps labelled ``copy`` give the
 sensitivity (detector fires = at least one new clone touching the agent's lines);
 F steps labelled ``helper`` give the false-positive rate. Other labels are listed and
-left out. Rule (spec §5 as read by amendment 2026-10-11): the highest threshold with
-pooled FPR <= 10 %; if its pooled sensitivity is < 50 % (or none qualifies), the highest
-threshold whose pooled sensitivity is >= 50 %, i.e. the least noisy detector that still
-sees half the copies. (The spec's literal "lowest" makes the sensitivity condition
-vacuous; amendment 2026-10-10 applied it and chose 25, superseded.) Zones where the
+left out. Rule as amended on 2026-10-11: the highest threshold with pooled FPR <= 10 %;
+if its pooled sensitivity is < 50 % (or none qualifies), the highest threshold whose
+pooled sensitivity is >= 50 %, i.e. the least noisy detector that still sees half the
+copies. This deviates from the registered rule, whose second clause says "lowest" (well
+defined: it gives 25, applied by amendment 2026-10-10); the change to "highest" was made
+after sensitivity and FPR at every threshold were known, before any study-3 agent run,
+and is disclosed as a deviation (spec, amendment 2026-10-11). Zones where the
 chosen threshold's sensitivity is < 50 % are "lint blind"; in-zone zones whose FPR is
 not below their sensitivity are noted as "non-discriminating" (descriptive only).
 
-Run: uv run python scripts/study3_calibrate_ratchet.py [--workers 6] [--limit N]
+Firing by step (``--firing``, review of plan Tasks 1-3): the same replay at the chosen
+min-tokens (35) over the study-2 R and F steps T1, T3 and T4 (all 4 zones x 3 agents x
+8 chains, no labels): how often the per-change ratchet fires at each step type, rule
+steps included (the rule counts a clone with a side on any added or modified line,
+also a line edited inside a clone that existed at the start). Written to
+out/study3/ratchet-firing-by-step.json and as a section of the report.
+
+Run: uv run python scripts/study3_calibrate_ratchet.py [--workers 6] [--limit N] [--firing]
 Writes out/study3/ratchet-calibration.json (per step) and out/study3/ratchet-calibration.md.
 Re-running reuses the per-step JSON (``--fresh`` recomputes)."""
 from __future__ import annotations
@@ -40,6 +49,9 @@ from pathlib import Path
 from aa import config, ratchet
 
 THRESHOLDS = (50, 35, 25)
+FIRING_STEPS = ("T1", "T3", "T4")
+FIRING_THRESHOLD = 35  # config.RATCHET_MIN_TOKENS (amendment 2026-10-11)
+STEP_IDS = ("T1", "T2", "T3", "T4")
 FPR_MAX = 0.10
 SENS_MIN = 0.50
 LABEL = {"R": "copy", "F": "helper"}
@@ -60,9 +72,15 @@ def steps() -> list[Path]:
     return sorted(p for p in RUNS2.glob("*/*/*/*/T2") if p.parts[-4] in LABEL)
 
 
-def replay(step: Path) -> dict:
+def firing_steps() -> list[Path]:
+    return sorted(p for s in FIRING_STEPS for p in RUNS2.glob(f"*/*/*/*/{s}")
+                  if p.parts[-4] in LABEL)
+
+
+def replay(step: Path, thresholds: tuple[int, ...] = THRESHOLDS) -> dict:
     r = json.loads((step / "result.json").read_text())
     rec = {k: r[k] for k in ("agent", "cond", "zone", "chain")}
+    rec["step_id"] = step.name
     rec["label"] = r.get("t2_reuses_logic")
     rec["step"] = str(step.relative_to(config.ROOT))
     variant = VARIANTS / r["cond"]
@@ -71,11 +89,13 @@ def replay(step: Path) -> dict:
     with _wt_lock:
         _git(variant, "worktree", "add", "--detach", "-q", str(wt), "HEAD")
     try:
-        _git(wt, "apply", "--whitespace=nowarn", str(step / "eval" / "pre_image.patch"))
+        # --allow-empty: a T1 pre-image (the untouched image) or a no-op step is empty
+        _git(wt, "apply", "--allow-empty", "--whitespace=nowarn",
+             str(step / "eval" / "pre_image.patch"))
         _git(wt, "add", "-A")
         start = _git(wt, "write-tree")
-        _git(wt, "apply", "--whitespace=nowarn", str(step / "diff.patch"))
-        res = ratchet.clones_by_threshold(wt, start, THRESHOLDS)
+        _git(wt, "apply", "--allow-empty", "--whitespace=nowarn", str(step / "diff.patch"))
+        res = ratchet.clones_by_threshold(wt, start, thresholds)
     finally:
         with _wt_lock:
             subprocess.run(["git", "worktree", "remove", "--force", str(wt)], cwd=variant,
@@ -173,13 +193,17 @@ def report(recs: list[dict]) -> tuple[str, dict]:
     alt = [t for t in sorted(THRESHOLDS) if frac(sens[t]) is not None
            and frac(sens[t]) >= SENS_MIN]
     if chosen is not None and alt and alt[0] != chosen:
-        L += [f"Reading: the second clause's literal \"lowest threshold whose sensitivity "
-              f">= 50 %\" is vacuous (if any threshold reaches 50 %, the lowest, most "
-              f"sensitive one does), so it is read as the *highest* such threshold: the "
-              f"least noisy detector that still sees half the copies. The literal reading, "
-              f"applied by amendment 2026-10-10 and superseded by amendment 2026-10-11 "
-              f"before any study-3 run, gave min-tokens {alt[0]} (sensitivity "
-              f"{wilson(*sens[alt[0]])}, FPR {wilson(*fpr[alt[0]])}).", ""]
+        L += [f"Deviation from the registered rule: its second clause, \"the lowest "
+              f"threshold whose sensitivity >= 50 %\", is well defined and gives min-tokens "
+              f"{alt[0]} (sensitivity {wilson(*sens[alt[0]])}, FPR {wilson(*fpr[alt[0]])}); "
+              f"amendment 2026-10-10 applied it. Amendment 2026-10-11 replaced \"lowest\" "
+              f"by \"highest\" after sensitivity and FPR at every threshold were known "
+              f"(at {alt[0]} the detector fires on "
+              f"{wilson(*rate([r for r in neg if r['zone'] == 'Z1'], alt[0]))} of Z1 "
+              f"helper-reuse steps, 0 % at {chosen}), before any "
+              f"study-3 agent run. It is a disclosed deviation, not a reading of the rule; "
+              f"RL results are reported with it noted. min-tokens {chosen} is borderline "
+              f"(sensitivity {wilson(*sens[chosen])}).", ""]
     blind: list[str] = []
     nondisc: list[str] = []
     zone_rows = {}
@@ -249,13 +273,65 @@ def report(recs: list[dict]) -> tuple[str, dict]:
     return "\n".join(L), summary
 
 
+def firing_table(t2: list[dict], other: list[dict], t: int = FIRING_THRESHOLD) -> dict:
+    """{cond: {zone: {step: [fired, n]}}} at min-tokens ``t`` (T2 from the calibration
+    replay, every T2 step whatever its label; T1/T3/T4 from the firing replay)."""
+    out: dict = {}
+    for r in [*t2, *other]:
+        sid = r.get("step_id") or r["step"].rsplit("/", 1)[-1]
+        cell = out.setdefault(r["cond"], {}).setdefault(r["zone"], {}).setdefault(sid, [0, 0])
+        cell[0] += bool(r[f"t{t}"]["fires"])
+        cell[1] += 1
+    return out
+
+
+def firing_section(t2: list[dict], other: list[dict], t: int = FIRING_THRESHOLD) -> str:
+    tab = firing_table(t2, other, t)
+    L = [f"## Firing by step type at min-tokens {t} (R and F, all study-2 steps)", "",
+         "Replay of every study-2 R and F step at the chosen threshold (T2 from the "
+         "calibration data above, all labels; T1, T3, T4 replayed with the same trees and "
+         "detector). A step *fires* when a clone has a side on a line the agent added or "
+         "modified, including a line edited inside a clone that was already there: the "
+         "registered per-change rule (as SonarQube's duplication on new code). Rule steps "
+         "are T1 and T3, T2 adds a consumer, T4 is the last change of the chain.", ""]
+    for cond in ("R", "F"):
+        L += [f"**{cond}** (fired / steps, Wilson 95 %)", "",
+              "| zone | " + " | ".join(STEP_IDS) + " |", "|---|" + "---|" * len(STEP_IDS)]
+        for z in ZONES:
+            row = tab.get(cond, {}).get(z, {})
+            L.append(f"| {z} | " + " | ".join(wilson(*row.get(s, (0, 0))) for s in STEP_IDS)
+                     + " |")
+        L.append("")
+    L += ["Clones on R rule steps (first firing steps per zone × step, up to 3 clones each):",
+          ""]
+    for z in ZONES:
+        for sid in ("T1", "T3"):
+            fired = [r for r in other if r["cond"] == "R" and r["zone"] == z
+                     and r["step_id"] == sid and r[f"t{t}"]["fires"]]
+            for r in fired[:2]:
+                v = r[f"t{t}"]
+                cl = "; ".join(f"{c['a'].split('/')[-1]}:{c['a_start']}-{c['a_end']} ~ "
+                               f"{c['b'].split('/')[-1]}:{c['b_start']}-{c['b_end']} "
+                               f"({c['tokens']} tok)" for c in v["clones"][:3])
+                L.append(f"- `{r['step']}`: {v['new']} clone(s): {cl}")
+    L += ["", "Reading: \"lint blind\" keeps its registered meaning (T2 copy sensitivity "
+          "< 50 %); it is not \"never fires\". Where a zone's rule edits touch duplicated "
+          "blocks, the ratchet fires at T1/T3 and so can force consolidation there.", ""]
+    return "\n".join(L)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--limit", type=int, default=0, help="first N steps only (smoke)")
     ap.add_argument("--fresh", action="store_true")
+    ap.add_argument("--firing", action="store_true",
+                    help=f"replay R/F steps {', '.join(FIRING_STEPS)} at min-tokens "
+                         f"{FIRING_THRESHOLD} (firing by step type)")
     a = ap.parse_args(argv)
     OUT.mkdir(parents=True, exist_ok=True)
+    if a.firing:
+        return firing_main(a)
     data_p = OUT / "ratchet-calibration.json"
     done: dict[str, dict] = {}
     if data_p.exists() and not a.fresh:
@@ -284,13 +360,82 @@ def main(argv: list[str] | None = None) -> int:
         for e in errors:
             print("ERROR", *e, file=sys.stderr)
     if len(recs) == len(steps()) and not errors:
-        md, summary = report(recs)
-        (OUT / "ratchet-calibration.md").write_text(md)
-        (OUT / "ratchet-calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+        write_report(recs)
+        summary = report(recs)[1]
         print(json.dumps(summary, indent=1))
     else:
         print(f"{len(recs)}/{len(steps())} steps replayed, {len(errors)} errors: no report",
               file=sys.stderr)
+    return 1 if errors else 0
+
+
+FIRING_JSON = OUT / "ratchet-firing-by-step.json"
+
+
+def _firing_records() -> list[dict] | None:
+    if not FIRING_JSON.exists():
+        return None
+    d = json.loads(FIRING_JSON.read_text())
+    recs = d["steps"]
+    return recs if len(recs) == len(firing_steps()) and not d["errors"] else None
+
+
+def write_report(recs: list[dict]) -> None:
+    """The report from the T2 calibration records, plus the firing section when the
+    firing replay is complete."""
+    md, summary = report(recs)
+    other = _firing_records()
+    if other is not None:
+        md = md.rstrip("\n") + "\n\n" + firing_section(recs, other)
+        summary["firing_by_step_at_chosen"] = firing_table(recs, other)
+    (OUT / "ratchet-calibration.md").write_text(md)
+    (OUT / "ratchet-calibration-summary.json").write_text(json.dumps(summary, indent=1) + "\n")
+
+
+def firing_main(a: argparse.Namespace) -> int:
+    done: dict[str, dict] = {}
+    if FIRING_JSON.exists() and not a.fresh:
+        done = {r["step"]: r for r in json.loads(FIRING_JSON.read_text())["steps"]}
+    todo = [s for s in firing_steps() if str(s.relative_to(config.ROOT)) not in done]
+    if a.limit:
+        todo = todo[:a.limit]
+    t0 = time.time()
+    errors = []
+    lock = threading.Lock()
+
+    def save() -> None:
+        recs = sorted(done.values(), key=lambda r: r["step"])
+        FIRING_JSON.write_text(json.dumps({"thresholds": [FIRING_THRESHOLD],
+                                           "jscpd": ratchet.JSCPD_VERSION,
+                                           "image": ratchet.JSCPD_IMAGE, "errors": errors,
+                                           "steps": recs}, indent=1) + "\n")
+
+    with ThreadPoolExecutor(a.workers) as ex:
+        futs = {ex.submit(replay, s, (FIRING_THRESHOLD,)): s for s in todo}
+        for i, f in enumerate(as_completed(futs), 1):
+            s = futs[f]
+            try:
+                r = f.result()
+                with lock:
+                    done[r["step"]] = r
+            except Exception as e:  # noqa: BLE001 - reported, not hidden
+                errors.append((str(s), repr(e)[:500]))
+            if i % 20 == 0:
+                save()
+            print(f"[{i}/{len(todo)}] {s.relative_to(RUNS2)} {time.time() - t0:.0f}s",
+                  file=sys.stderr, flush=True)
+    save()
+    for e in errors:
+        print("ERROR", *e, file=sys.stderr)
+    cal = OUT / "ratchet-calibration.json"
+    t2 = json.loads(cal.read_text())["steps"]
+    if _firing_records() is not None and len(t2) == len(steps()):
+        write_report(t2)
+        print(json.dumps(firing_table(t2, sorted(done.values(), key=lambda r: r["step"])),
+                         indent=1))
+    else:
+        print(f"{len(done)}/{len(firing_steps())} firing steps replayed, {len(errors)} "
+              "errors: report not updated", file=sys.stderr)
     return 1 if errors else 0
 
 

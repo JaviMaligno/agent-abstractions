@@ -26,7 +26,7 @@ Left out (other labels):
 
 no threshold has FPR <= 10 %; second clause: min-tokens 35 is the highest threshold with sensitivity >= 50 % (51 %, FPR 32 %).
 
-Reading: the second clause's literal "lowest threshold whose sensitivity >= 50 %" is vacuous (if any threshold reaches 50 %, the lowest, most sensitive one does), so it is read as the *highest* such threshold: the least noisy detector that still sees half the copies. The literal reading, applied by amendment 2026-10-10 and superseded by amendment 2026-10-11 before any study-3 run, gave min-tokens 25 (sensitivity 56/93 = 60 % [50–70], FPR 50/91 = 55 % [45–65]).
+Deviation from the registered rule: its second clause, "the lowest threshold whose sensitivity >= 50 %", is well defined and gives min-tokens 25 (sensitivity 56/93 = 60 % [50–70], FPR 50/91 = 55 % [45–65]); amendment 2026-10-10 applied it. Amendment 2026-10-11 replaced "lowest" by "highest" after sensitivity and FPR at every threshold were known (at 25 the detector fires on 15/24 = 62 % [43–79] of Z1 helper-reuse steps, 0 % at 35), before any study-3 agent run. It is a disclosed deviation, not a reading of the rule; RL results are reported with it noted. min-tokens 35 is borderline (sensitivity 47/93 = 51 % [41–60]).
 
 ## Per zone
 
@@ -103,3 +103,44 @@ Z3 (sensitivity 24/24 = 100 % [86–100], FPR 24/24 = 100 % [86–100]): non-dis
   - `runs2/haiku/F/Z4/4/T2`: 1 clone(s): app.ts:503-510 ~ app.ts:540-547 (37 tok)
   - `runs2/haiku/F/Z4/5/T2`: 1 clone(s): app.ts:515-522 ~ app.ts:554-561 (37 tok)
   - `runs2/haiku/F/Z4/7/T2`: 1 clone(s): app.ts:521-528 ~ app.ts:553-560 (37 tok)
+
+## Firing by step type at min-tokens 35 (R and F, all study-2 steps)
+
+Replay of every study-2 R and F step at the chosen threshold (T2 from the calibration data above, all labels; T1, T3, T4 replayed with the same trees and detector). A step *fires* when a clone has a side on a line the agent added or modified, including a line edited inside a clone that was already there: the registered per-change rule (as SonarQube's duplication on new code). Rule steps are T1 and T3, T2 adds a consumer, T4 is the last change of the chain.
+
+**R** (fired / steps, Wilson 95 %)
+
+| zone | T1 | T2 | T3 | T4 |
+|---|---|---|---|---|
+| Z1 | 24/24 = 100 % [86–100] | 19/24 = 79 % [60–91] | 10/24 = 42 % [24–61] | 24/24 = 100 % [86–100] |
+| Z2 | 2/24 = 8 % [2–26] | 1/24 = 4 % [1–20] | 1/24 = 4 % [1–20] | 0/24 = 0 % [0–14] |
+| Z3 | 24/24 = 100 % [86–100] | 24/24 = 100 % [86–100] | 1/24 = 4 % [1–20] | 24/24 = 100 % [86–100] |
+| Z4 | 7/24 = 29 % [15–49] | 3/24 = 12 % [4–31] | 22/24 = 92 % [74–98] | 2/24 = 8 % [2–26] |
+
+**F** (fired / steps, Wilson 95 %)
+
+| zone | T1 | T2 | T3 | T4 |
+|---|---|---|---|---|
+| Z1 | 3/24 = 12 % [4–31] | 0/24 = 0 % [0–14] | 0/24 = 0 % [0–14] | 24/24 = 100 % [86–100] |
+| Z2 | 0/24 = 0 % [0–14] | 0/24 = 0 % [0–14] | 1/24 = 4 % [1–20] | 0/24 = 0 % [0–14] |
+| Z3 | 24/24 = 100 % [86–100] | 24/24 = 100 % [86–100] | 0/24 = 0 % [0–14] | 24/24 = 100 % [86–100] |
+| Z4 | 4/24 = 17 % [7–36] | 5/24 = 21 % [9–40] | 8/24 = 33 % [18–53] | 2/24 = 8 % [2–26] |
+
+Clones on R rule steps (first firing steps per zone × step, up to 3 clones each):
+
+- `runs2/claude/R/Z1/0/T1`: 3 clone(s): actions.ts:293-314 ~ actions.ts:331-352 (82 tok); actions.ts:293-314 ~ actions.ts:358-379 (82 tok); actions.ts:346-353 ~ actions.ts:373-380 (42 tok)
+- `runs2/claude/R/Z1/1/T1`: 4 clone(s): actions.ts:283-294 ~ actions.ts:311-322 (41 tok); actions.ts:307-329 ~ actions.ts:346-368 (92 tok); actions.ts:307-329 ~ actions.ts:374-396 (92 tok)
+- `runs2/claude/R/Z1/0/T3`: 8 clone(s): actions.ts:291-303 ~ actions.ts:374-386 (41 tok); actions.ts:319-333 ~ actions.ts:370-384 (37 tok); actions.ts:319-333 ~ actions.ts:413-427 (37 tok)
+- `runs2/claude/R/Z1/1/T3`: 5 clone(s): actions.ts:298-309 ~ actions.ts:326-337 (41 tok); actions.ts:322-335 ~ actions.ts:361-374 (44 tok); actions.ts:322-344 ~ actions.ts:394-416 (92 tok)
+- `runs2/codex/R/Z2/3/T1`: 1 clone(s): app.ts:592-605 ~ schedules.ts:503-516 (40 tok)
+- `runs2/codex/R/Z2/6/T1`: 1 clone(s): app.ts:593-605 ~ schedules.ts:497-509 (58 tok)
+- `runs2/claude/R/Z2/7/T3`: 1 clone(s): app.ts:593-603 ~ schedules.ts:514-524 (38 tok)
+- `runs2/claude/R/Z3/0/T1`: 1 clone(s): app.ts:271-304 ~ app.ts:437-467 (118 tok)
+- `runs2/claude/R/Z3/1/T1`: 1 clone(s): app.ts:270-303 ~ app.ts:436-466 (118 tok)
+- `runs2/codex/R/Z3/6/T3`: 2 clone(s): app.ts:256-269 ~ app.ts:422-432 (45 tok); app.ts:258-269 ~ app.ts:341-352 (39 tok)
+- `runs2/claude/R/Z4/0/T1`: 1 clone(s): schedule-template.ts:179-187 ~ schedule-template.ts:197-205 (36 tok)
+- `runs2/claude/R/Z4/3/T1`: 1 clone(s): schedule-template.ts:179-187 ~ schedule-template.ts:197-205 (36 tok)
+- `runs2/claude/R/Z4/0/T3`: 2 clone(s): schedule-template.ts:179-188 ~ schedule-template.ts:198-207 (42 tok); app.ts:516-524 ~ app.ts:555-561 (37 tok)
+- `runs2/claude/R/Z4/1/T3`: 1 clone(s): schedule-template.ts:175-183 ~ schedule-template.ts:193-201 (39 tok)
+
+Reading: "lint blind" keeps its registered meaning (T2 copy sensitivity < 50 %); it is not "never fires". Where a zone's rule edits touch duplicated blocks, the ratchet fires at T1/T3 and so can force consolidation there.

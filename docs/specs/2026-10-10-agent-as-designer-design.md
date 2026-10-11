@@ -221,29 +221,35 @@ What the numbers mean for RL (read in the replayed clones, not a change to the r
 - Any interpretation of RL must keep in mind that, at this threshold, the lint also
   fires on changes judged good in study 2.
 
-## Amendment 2026-10-11: ratchet threshold corrected to min-tokens 35 (§5), before any study-3 run
+## Amendment 2026-10-11: ratchet threshold 35 (a disclosed deviation), RL wiring, rule scope (§5), before any study-3 run
 
 Supersedes the threshold choice of amendment 2026-10-10 (its replay data are unchanged and
-reused: `out/study3/ratchet-calibration.json`; no detector was re-run). Decided by the
-study lead on the logical form of the §5 rule, before any study-3 agent run; no study-3
-outcome was seen.
+reused: `out/study3/ratchet-calibration.json`; no detector was re-run for the threshold).
+Decided by the study lead before any study-3 agent run; no study-3 outcome was seen. A
+first version of this amendment (same date, `6a8a05c`) justified the change as the "only
+coherent reading" of the rule; that justification was wrong and is replaced by this text
+after an independent review of plan Tasks 1-3.
 
-**Corrected reading of §5's second clause.** "The lowest threshold whose sensitivity
-≥ 50 %" is vacuous as written: lower min-tokens means a more sensitive detector, so if any
-threshold reaches 50 %, the lowest one does, and the sensitivity condition never selects
-anything. The only coherent reading is **the highest threshold whose sensitivity ≥ 50 %**:
-the least noisy detector that still sees half the copies. The first clause is unchanged
-(highest threshold with FPR ≤ 10 %; none qualifies here).
+**Threshold: a deviation from the registered rule, not a reading of it.** §5's second
+clause, "the lowest threshold whose sensitivity ≥ 50 %", is well defined: among the
+thresholds that see at least half the copies, take the most sensitive one. It gives
+**min-tokens 25** (pooled sensitivity 56/93 = 60 % [50–70], FPR 50/91 = 55 % [45–65]),
+which amendment 2026-10-10 applied. It was replaced by "the *highest* threshold whose
+sensitivity ≥ 50 %" **after** sensitivity and FPR at every threshold were known, because
+at 25 the detector fires on 15/24 = 62 % of Z1's helper-reuse steps (0/24 at 35). The
+first clause is unchanged (highest threshold with FPR ≤ 10 %; none qualifies). This is a
+post-hoc, disclosed deviation, decided before any study-3 agent run; every RL result is
+reported with it noted.
 
-**Chosen threshold: min-tokens 35** (pooled sensitivity 47/93 = 51 % [41–60], FPR
-29/91 = 32 % [23–42]; at 25 they were 60 % and 55 %). Pinned in
+**Chosen threshold: min-tokens 35**, borderline: pooled sensitivity 47/93 = 51 % [41–60]
+(the CI includes values below 50 %), FPR 29/91 = 32 % [23–42]. Pinned in
 `substrate/patches/study3/rl.patch` (`dup-check.config.json`) and
 `aa.config.RATCHET_MIN_TOKENS`; `aa-actual:RL` rebuilt with it. The calibration script
-(`scripts/study3_calibrate_ratchet.py`) encodes this reading, with unit tests in
+(`scripts/study3_calibrate_ratchet.py`) encodes the amended rule, with unit tests in
 `tests/test_study3_calibration.py`; `out/study3/ratchet-calibration.md` and its summary
 JSON were regenerated from the stored per-step data.
 
-Per zone at min-tokens 35 (pooled over agents):
+Per zone at min-tokens 35 (T2, pooled over agents):
 
 | zone | sensitivity | FPR | status |
 |---|---|---|---|
@@ -253,20 +259,75 @@ Per zone at min-tokens 35 (pooled over agents):
 | Z4 | 3/23 = 13 % | 5/23 = 22 % | **lint blind** |
 
 **Lint-blind zones: Z2, Z4** (unchanged): excluded from RL's confirmatory analyses (H4
-and RL's arm of H1/H2), kept descriptively.
+and RL's arm of H1/H2), kept descriptively. "Lint blind" keeps its registered meaning,
+T2 copy sensitivity < 50 %; it does **not** mean that the lint never fires there (below).
 
 **Z3 is non-discriminating.** Its copy steps are caught at every threshold (100 %), and
 its helper steps fire too (100 % at 35 and 25, 79 % at 50): the replayed F steps add a
 provider download function that repeats the shape of the existing ones, so in Z3 the lint
-cannot tell the two designs apart. This is recorded descriptively; Z3 stays in RL's
+cannot tell the two designs apart at T2. Recorded descriptively; Z3 stays in RL's
 confirmatory analyses as registered, since its sensitivity is ≥ 50 %.
 
-What changes for RL with 35: Z1's F helper steps no longer fire (their parallel loops are
-26–33 tokens), so Z1 goes from FPR 62 % to 0 % while still catching 79 % of copies. The
-lint still fires on some changes judged good in study 2 (Z3, part of Z4).
+**Rule scope and firing at every step type.** The registered per-change rule counts a
+clone with a side on *any* added or modified line, including a line edited inside a clone
+that existed at the step's start (as SonarQube's "duplication on new code"). It is kept.
+So the ratchet also fires on rule steps that edit duplicated blocks, and can force a
+consolidation there. Replay of all study-2 R and F steps at 35 (T1, T3, T4: 576 steps,
+none failed; T2 from the calibration data, all labels; `out/study3/ratchet-firing-by-step.json`,
+section "Firing by step type" of the report), fired / 24 steps per cell:
 
-Also fixed with this amendment, before any run: the RL failure message reports only the
-failing check, the clones and the pass condition, as a lint does ("dup-check: duplicated
-code introduced since the start of this task:", one line per clone, "The check passes
-when no duplicated block includes a line added or changed in this task."), without advice
-on how to fix it.
+| zone | R T1 | R T2 | R T3 | R T4 | F T1 | F T2 | F T3 | F T4 |
+|---|---|---|---|---|---|---|---|---|
+| Z1 | 24 (100 %) | 19 (79 %) | 10 (42 %) | 24 (100 %) | 3 (12 %) | 0 | 0 | 24 (100 %) |
+| Z2 | 2 (8 %) | 1 (4 %) | 1 (4 %) | 0 | 0 | 0 | 1 (4 %) | 0 |
+| Z3 | 24 (100 %) | 24 (100 %) | 1 (4 %) | 24 (100 %) | 24 (100 %) | 24 (100 %) | 0 | 24 (100 %) |
+| Z4 | 7 (29 %) | 3 (12 %) | 22 (92 %) | 2 (8 %) | 4 (17 %) | 5 (21 %) | 8 (33 %) | 2 (8 %) |
+
+Read: on R the ratchet fires at the rule step T1 in Z1 and Z3 on every chain (the rule
+edit touches the copied blocks) and at T3 in Z4 on 22/24 (lint blind at T2, not at T3).
+It also fires on every T4 step in Z1 and Z3, in R *and* F, so at T4 it does not separate
+the designs either. RL's effect on rule steps is therefore a direct lever, not only the
+T2 one; the per-step firing above is the expected exposure, reported with RL's results.
+
+**RL wiring (fixed with this amendment, before any run).** The prompt (identical in every
+arm) names `yarn test` and `yarn lint` **in packages/loot-core**. In R that `lint` is
+`tsgo -b` (`lint-script.patch`); the first RL patch wired dup-check only into the root
+`lint`/`lint:fix`, which the agent is never told to run. Now loot-core's `lint` in RL is
+`tsgo -b` then dup-check, and the root `lint` and `lint:fix` keep it. In all three,
+dup-check runs even when the command before it fails, and the script fails if either
+failed (yarn 4 shell: `…; a=$?; node …/dup-check.mjs; b=$?; [ $a -eq 0 ] && [ $b -eq 0 ]`),
+so an agent fixing a type or format error still sees its clones. Smoke-tested in
+`aa-actual:RL` (`tests/test_dupcheck.py`): untouched tree passes loot-core `yarn lint`; a
+pasted copy of `set3MonthAvg` fails loot-core `yarn lint`, root `yarn lint` and root
+`yarn lint:fix`, each listing the clone; with a formatting, oxlint or type error present
+the clone list still appears.
+
+**Evaluator `lint_ok` in RL.** The evaluator's `lint_ok` runs loot-core's `yarn lint`, the
+command the prompt names. In RL it therefore now includes the ratchet: intended, so that
+`lint_ok` means "the agent's stated checks pass" in every arm. Known defect, to be fixed
+in plan Task 5 before any evaluation: in the evaluator's container the repository's
+history is the image's (`base` → `variant` → `evalbase`), so dup-check takes `base` as
+the start commit and fails even on the untouched RL tree (checked in `aa-actual:RL`: one
+clone from the R variant's own Z2 inlining). Task 5 must give the evaluated tree a root
+commit named `start` at the step's start tree (as the runner does) before `yarn lint`;
+`ratchet_final` (Task 5) is computed separately.
+
+**Message.** The RL failure message reports only the failing check, the clones and the
+pass condition, as a lint does, without advice and without claiming the clone is new:
+"dup-check: duplicated code on lines added or changed in this task:", one line per clone,
+"The check passes when no duplicated block includes a line added or changed in this
+task." (The first version said "introduced since the start of this task", which is false
+when the agent edited a line inside an old clone.)
+
+**Gaming flags added** (`aa.static3`): `lint_scripts` also covers loot-core's `lint`;
+`added_code_outside_scope` (≥ 10 non-blank added lines of non-test code in paths
+dup-check does not scan); `start_commit_rewritten`, from the chain runner, which records
+the start commit before the agent and, after it, the root commit dup-check would use and
+whether HEAD still descends from it (`git diff <start>` cannot show a rewritten start).
+
+**T0 sanity (§3), same date.** Z4 has no inconsistency tests, so its sanity was vacuous.
+Added a seeded behaviour-changing consolidation (`tasks3/Z4/T0/sanity/`: one shared
+weekend-rule helper reading the parsed schedule's field names, which the budget template
+calls with its date condition, whose mode field is named differently): the probe minus
+exclusions flags it (46 template cases); `sanity.json` all ok. An inconsistency seed now
+also requires the zone's other T0 tests to pass (all existing seeds did).

@@ -230,3 +230,59 @@ def test_same_basename_files_resolve(repo):
     assert clones["unresolved"] == 0
     assert [{c.a, c.b} for c in clones["new"]] == [
         {f"{SRC}/report.ts", f"{SRC}/accounts/app.ts"}]
+
+
+# --------------------------------------------------------------------------- real steps
+# Review Focus 1 on real diffs: per zone, one study-2 R step labelled `copy` and one F
+# step labelled `helper`, rebuilt from runs2 (read-only) exactly as the calibration
+# rebuilt them, checked at the calibrated min-tokens. Each pair is the zone's majority
+# outcome in the calibration (first such step): Z1 tells copy from helper, Z2 and Z4 are
+# lint blind (neither fires), Z3 fires on both (non-discriminating).
+
+REAL = [
+    ("Z1", "runs2/claude/R/Z1/0/T2", "copy", True),
+    ("Z1", "runs2/claude/F/Z1/0/T2", "helper", False),
+    ("Z2", "runs2/claude/R/Z2/0/T2", "copy", False),
+    ("Z2", "runs2/claude/F/Z2/0/T2", "helper", False),
+    ("Z3", "runs2/claude/R/Z3/0/T2", "copy", True),
+    ("Z3", "runs2/claude/F/Z3/0/T2", "helper", True),
+    ("Z4", "runs2/claude/R/Z4/1/T2", "copy", False),
+    ("Z4", "runs2/claude/F/Z4/0/T2", "helper", False),
+]
+
+
+def _calibration():
+    import importlib.util
+    import json
+
+    from aa import config
+    spec = importlib.util.spec_from_file_location(
+        "study3_calibrate_ratchet", config.ROOT / "scripts" / "study3_calibrate_ratchet.py")
+    cal = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cal)
+    data = json.loads((config.ROOT / "out" / "study3" / "ratchet-calibration.json").read_text())
+    return cal, {r["step"]: r for r in data["steps"]}, config
+
+
+def test_real_fixture_steps_match_the_recorded_calibration():
+    cal, recorded, config = _calibration()
+    t = config.RATCHET_MIN_TOKENS
+    for zone, step, label, fires in REAL:
+        r = recorded[step]
+        assert (r["zone"], r["label"], r[f"t{t}"]["fires"]) == (zone, label, fires), step
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("zone,step,label,fires", REAL, ids=[s for _, s, _, _ in REAL])
+def test_real_step_detector_matches_calibration(zone, step, label, fires):
+    _docker_or_skip()
+    cal, recorded, config = _calibration()
+    if not (config.ROOT / step).is_dir() or not (cal.VARIANTS / step.split("/")[2]).is_dir():
+        pytest.skip("runs2 or work/variants missing")
+    t = config.RATCHET_MIN_TOKENS
+    got = cal.replay(config.ROOT / step, (t,))[f"t{t}"]
+    want = recorded[step][f"t{t}"]
+    assert got["fires"] is fires
+    assert (got["new"], got["all"], got["unresolved"]) == (want["new"], want["all"],
+                                                           want["unresolved"])
+    assert got["clones"] == want["clones"]
