@@ -205,6 +205,8 @@ def test_cli_wiring():
     a = build_parser().parse_args(["chain", "t0-sanity", "Z1"])
     assert a.func.__name__ == "_cmd_chain_t0_sanity" and a.zones == ["Z1"]
     assert build_parser().parse_args(["chain", "check-statements"]).tasks3 == chains.TASKS3
+    a = build_parser().parse_args(["chain", "t0-reference", "Z2", "--workers", "2"])
+    assert a.func.__name__ == "_cmd_chain_t0_reference" and a.zones == ["Z2"] and a.workers == 2
 
 
 def test_rg_rule_is_the_spec_wording():
@@ -250,3 +252,152 @@ def test_t0_sanity_with_fake_docker(tmp_path, monkeypatch):
     assert res["seeds"]["z9-unify"]["probe_minus_exclusions"] == ["db:k"]
     assert json.loads((root / "Z9" / "T0" / "sanity.json").read_text())["all_ok"]
     shutil.rmtree(tmp_path / "rel-work")
+
+
+# --- blind T0 reference implementations (plan Task 2: T0 is solvable) -------------
+
+def test_t0_script_typecheck():
+    s = t0_script([HID], patch=True, typecheck=True)
+    assert s.index("git apply") < s.index("yarn tsgo -b") < s.index("z9-inconsistencies.test.ts")
+    assert "/out/typecheck_rc" in s
+    assert "tsgo" not in t0_script([HID], patch=True)
+    assert "yarn typecheck" in s and "/out/typecheck_full_rc" in s
+    s = t0_script([HID], patch=True, typecheck=True, lint=True, related=["src/server/x/impl.ts"])
+    assert (s.index("git apply") < s.index("yarn lint > /out/lint_root.log")
+            < s.index("vitest related") < s.index("z9-inconsistencies.test.ts"))
+    assert "src/server/x/impl.ts" in s and "/out/related.json" in s
+    assert "lint_root" not in t0_script([HID], patch=True)
+    assert "related" not in t0_script([HID], patch=True)
+
+
+def test_patch_sources():
+    from aa.chains import _patch_sources
+    text = (_ref_patch(["a"]) + _ref_patch(["b"], file=f"{LOOT}/src/server/x/impl.test.ts")
+            + _ref_patch(["c"], file="packages/desktop-client/src/y.ts")
+            + _ref_patch(["d"], file=f"{LOOT}/README.md"))
+    assert _patch_sources(text) == ["src/server/x/impl.ts"]
+
+
+def test_t0_related_compare():
+    from aa.chains import t0_related_compare
+    f = f"/work/actual/{LOOT}/src/server/x/impl.test.ts"
+    g = f"/work/actual/{LOOT}/src/server/other.test.ts"
+
+    def rep(**st):
+        by: dict[str, list] = {}
+        for k, v in st.items():
+            fn, name = k.split("__")
+            by.setdefault({"f": f, "g": g}[fn], []).append(
+                {"fullName": name, "status": v})
+        return {"testResults": [{"name": n, "assertionResults": a} for n, a in by.items()]}
+    base = rep(f__a="passed", f__b="failed", g__c="passed")
+    ok = t0_related_compare(base, rep(f__a="passed", f__b="failed"), 1)
+    assert ok["ok"] and ok["base_failed"] == ["src/server/x/impl.test.ts::b"]
+    assert ok["missing"] == [] and ok["new_failures"] == []     # g not related to the zone
+    bad = t0_related_compare(base, rep(f__a="failed", f__b="failed"), 1)
+    assert not bad["ok"] and bad["new_failures"] == ["src/server/x/impl.test.ts::a"]
+    gone = t0_related_compare(base, rep(f__b="failed"), 1)
+    assert not gone["ok"] and gone["missing"] == ["src/server/x/impl.test.ts::a"]
+    assert not t0_related_compare(base, None, 1)["ok"]
+    assert not t0_related_compare(None, rep(f__a="passed"), 0)["ok"]
+    assert not t0_related_compare(base, {"testResults": []}, 0)["ok"]   # ran nothing
+
+
+def test_t0_reference_verdict():
+    from aa.chains import t0_reference_verdict
+    tests = {"t-a": "a"}
+    v = t0_reference_verdict(tests, {"t-a": "passed"}, typecheck_rc=0, raw=["db:o"], kept=[])
+    assert v["ok"] and v["typecheck_ok"] and v["tests_pass"] and v["probe_same"]
+    assert v["probe_raw"] == ["db:o"]
+    assert not t0_reference_verdict(tests, {"t-a": "failed"}, 0, [], [])["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "missing"}, 0, [], [])["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 2, [], [])["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, None, [], [])["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 0, ["db:k"], ["db:k"])["ok"]
+    assert t0_reference_verdict({}, {}, 0, [], [])["ok"]        # zone without tests
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 0, [], [], typecheck_full_rc=1)["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 0, [], [], lint_root_rc=1)["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 0, [], [], lint_rc=None)["ok"]
+    assert not t0_reference_verdict(tests, {"t-a": "passed"}, 0, [], [],
+                                    related={"ok": False})["ok"]
+    assert t0_reference_verdict(tests, {"t-a": "passed"}, 0, [], [], related={"ok": True})["ok"]
+
+
+def _ref_patch(added: list[str], file: str = f"{LOOT}/src/server/x/impl.ts") -> str:
+    return (f"diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n@@ -1 +1,{len(added)} @@\n"
+            + "".join(f"+{l}\n" for l in added))
+
+
+def test_t0_reference_leaks(tmp_path):
+    from aa.chains import t0_reference_leaks
+    root = tmp_path / "tasks3"
+    d = _zone(root)
+    (d / "hidden" / HID).write_text(
+        "describe('Z9', () => {\n  it('keeps the quirk', async () => {\n"
+        "    expect(await runTheHandlerWith({ budgetMonth: '2024-02' })).toEqual(42);\n"
+        "    const msg = 'a distinctive hidden literal';\n  });\n});\n")
+    variant = tmp_path / "variant"
+    (variant / LOOT / "src/server/x").mkdir(parents=True)
+    (variant / LOOT / "src/server/x/impl.ts").write_text("// a distinctive hidden literal\n")
+    (d / "reference.R.patch").write_text(_ref_patch(["export const x = 1;"]))
+    clean = t0_reference_leaks("Z9", root=root, variant=variant)
+    assert clean["clean"] and clean["files"] == [f"{LOOT}/src/server/x/impl.ts"]
+    (d / "reference.R.patch").write_text(_ref_patch([
+        "// keeps the quirk",
+        "const m = 'a distinctive hidden literal';",               # already in the variant
+        "    expect(await runTheHandlerWith({ budgetMonth: '2024-02' })).toEqual(42);"]))
+    bad = t0_reference_leaks("Z9", root=root, variant=variant)
+    assert not bad["clean"]
+    assert bad["test_names"] == ["keeps the quirk"]
+    assert bad["literals"] == ["keeps the quirk"]     # the variant one is not reported
+    assert bad["lines"] == ["expect(await runTheHandlerWith({ budgetMonth: '2024-02' })).toEqual(42);"]
+    (d / "reference.R.patch").write_text(_ref_patch(["x"], file=HID))
+    assert t0_reference_leaks("Z9", root=root, variant=variant)["hidden_or_test_files"] == [HID]
+    (d / "reference.R.patch").unlink()
+    assert t0_reference_leaks("Z9", root=root, variant=variant) == {"missing": True, "clean": False}
+
+
+def test_t0_reference_check_with_fake_docker(tmp_path, monkeypatch):
+    """Wiring: one untouched-R baseline plus one container per zone with its reference
+    patch mounted as the seed and the typecheck on; verdict written next to the patch."""
+    root = tmp_path / "tasks3"
+    d = _zone(root)
+    (d / "reference.R.patch").write_text(_ref_patch(["export const x = 1;"]))
+    (root / "probe-exclusions.json").write_text(json.dumps({"exclusions": [
+        {"id": "e", "reason": "r", "cases": ["db:orphan"], "rows_where": None}]}))
+    seen = []
+
+    def fake(argv, timeout):
+        out = Path(next(a for a in argv if a.endswith(":/out"))[:-len(":/out")])
+        seen.append(argv)
+        patched = any(a.endswith(":/seed:ro") for a in argv)
+        assert "yarn tsgo -b" in argv[-1] and "vitest related" in argv[-1]
+        assert "src/server/x/impl.ts" in argv[-1]
+        if patched:
+            assert (out / "seed" / "seed.patch").read_text() == (d / "reference.R.patch").read_text()
+        for n in ("typecheck_rc", "typecheck_full_rc", "lint_root_rc", "lint_rc"):
+            (out / n).write_text("0\n")
+        (out / "related.json").write_text(json.dumps({"testResults": [{
+            "name": f"/work/actual/{LOOT}/src/server/x/impl.test.ts",
+            "assertionResults": [{"fullName": "works", "status": "passed"}]}]}))
+        (out / "probe").mkdir(exist_ok=True)
+        (out / "tests.json").write_text(json.dumps(_report(
+            {"Z9 keeps the quirk": "passed"}, HID[len(LOOT) + 1:])))
+        (out / "probe" / "report.json").write_text(json.dumps({"testResults": []}))
+        (out / "probe" / "db.json").write_text(json.dumps(
+            {"k": {"ok": 1}, "orphan": {"ok": 2 if patched else 1}}))
+        (out / "probe" / "template.json").write_text("{}")
+        (out / "done").write_text("done")
+        return 0
+
+    monkeypatch.setattr(chains, "_image_id", lambda c: f"sha-{c}")
+    variant = tmp_path / "variant"
+    variant.mkdir()
+    res = chains.t0_reference_check(root=root, work=tmp_path / "w", runner=fake, workers=1,
+                                    variant=variant)["Z9"]
+    assert len(seen) == 2 and res["ok"], res
+    assert res["probe_raw"] == ["db:orphan"] and res["probe_minus_exclusions"] == []
+    assert res["leaks"]["clean"] and res["image"] == "sha-R"
+    assert res["lint_ok"] and res["typecheck_ok"] and res["related"]["passed"] == 1
+    assert res["untouched_R"]["related"]["passed"] == 1
+    assert json.loads((d / "reference_check.json").read_text())["ok"]

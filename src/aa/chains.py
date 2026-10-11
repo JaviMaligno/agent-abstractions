@@ -591,9 +591,17 @@ def load_probe_exclusions(root: Path | None = None) -> list[dict[str, Any]]:
 T0_SANITY_TIMEOUT_S = 3600
 
 
-def t0_script(hidden: list[str], *, patch: bool) -> str:
+def t0_script(hidden: list[str], *, patch: bool, typecheck: bool = False,
+              lint: bool = False, related: list[str] = ()) -> str:
     """Bash for one container (cwd-independent). ``hidden``: repo-relative T0 test paths,
-    staged under /out/hidden_src; ``patch``: apply /seed/seed.patch first."""
+    staged under /out/hidden_src; ``patch``: apply /seed/seed.patch first; ``typecheck``:
+    on the tree as patched, before any test is staged, ``yarn tsgo -b`` (the
+    evaluator's check, /out/typecheck_rc) and loot-core's ``yarn typecheck``
+    (``tsgo -b && tsc-strict``, /out/typecheck_full_rc); ``lint``: the repo's root
+    ``yarn lint`` (oxfmt --check + oxlint, /out/lint_root_rc) and the evaluator's
+    ``yarn lint`` from loot-core (/out/lint_rc); ``related``: loot-core-relative source
+    paths whose existing tests (``vitest related``, seeded, node) run before the hidden
+    tests are staged (/out/related.json)."""
     import shlex
 
     from aa.checker import SEED_CONFIG_DST, SEED_CONFIG_SRC, SEED_DST, SEED_SRC, vitest_clean_cmd
@@ -605,6 +613,23 @@ def t0_script(hidden: list[str], *, patch: bool) -> str:
         lines.append("git apply --whitespace=nowarn /seed/seed.patch > /out/apply.log 2>&1 "
                      "|| { echo 1 > /out/apply_error; echo done > /out/done; exit 0; }")
     lines.append("git diff --stat > /out/stat.txt")
+    if typecheck:
+        lines.append(f"( cd {config.LOOT} && timeout 1200 yarn tsgo -b > /out/typecheck.log 2>&1; "
+                     "echo $? > /out/typecheck_rc )")
+        lines.append(f"( cd {config.LOOT} && timeout 1800 yarn typecheck > /out/typecheck_full.log "
+                     "2>&1; echo $? > /out/typecheck_full_rc )")
+    if lint:
+        lines.append("( timeout 1800 yarn lint > /out/lint_root.log 2>&1; echo $? > /out/lint_root_rc )")
+        lines.append(f"( cd {config.LOOT} && timeout 1200 yarn lint > /out/lint.log 2>&1; "
+                     "echo $? > /out/lint_rc )")
+    if related:
+        rcmd = vitest_clean_cmd("/out/related.json", list(related))
+        assert rcmd[:2] == ["yarn", "vitest"]
+        rcmd = ["yarn", "vitest", "related", *rcmd[2:]]
+        lines.append(f"( cd {config.LOOT} && cp /checker/{SEED_SRC.name} {SEED_DST} "
+                     f"&& cp /checker/{SEED_CONFIG_SRC.name} {SEED_CONFIG_DST} "
+                     f"&& ENV=node timeout 2400 {' '.join(q(a) for a in rcmd)} > /out/related.log "
+                     f"2>&1; echo $? > /out/related_rc; rm -f {SEED_DST} {SEED_CONFIG_DST} )")
     if hidden:
         lines.append(f"for t in {' '.join(q(t) for t in hidden)}; do mkdir -p \"$(dirname \"$t\")\" "
                      f"&& cp /out/{HIDDEN_SRC}/\"$t\" \"$t\" || exit 3; done")
@@ -755,5 +780,244 @@ def t0_sanity(zones: list[str] | None = None, *, root: Path | None = None,
                          and all(s["ok"] for s in seeds.values()))
         if write:
             (t.dir / T0_SANITY_FILE).write_text(json.dumps(res, indent=2) + "\n")
+        out_all[z] = res
+    return out_all
+
+
+# ------------------------------------------------------- T0 reference implementations
+# Plan Task 2: an implementer agent (not the author) did T0 on R from the statement
+# only, leaving tasks3/<zone>/T0/reference.R.patch. The patch applied to R inside
+# aa-actual:R must typecheck, pass the zone's inconsistency tests and leave the probe
+# minus exclusions identical to untouched R (run in the same batch). Its added lines
+# must carry no hidden-test content. Verdict: tasks3/<zone>/T0/reference_check.json.
+
+T0_REFERENCE_PATCH = "reference.R.patch"
+T0_REFERENCE_FILE = "reference_check.json"
+_MIN_COPIED_LINE = 30
+
+
+def t0_reference_verdict(tests: dict[str, str], results: dict[str, str],
+                         typecheck_rc: int | None, raw: list[str],
+                         kept: list[str], *, typecheck_full_rc: int | None = 0,
+                         lint_root_rc: int | None = 0, lint_rc: int | None = 0,
+                         related: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Verdict for one zone's reference: typecheck clean (evaluator ``tsgo -b`` and
+    loot-core ``yarn typecheck``), lint clean (root ``yarn lint`` and the evaluator's
+    ``yarn lint``), every T0 test passed, the existing tests related to the touched
+    files no worse than on untouched R (``related``: see :func:`t0_related_compare`)
+    and the probe minus exclusions identical to untouched R (``raw`` kept for the
+    record)."""
+    v: dict[str, Any] = {"typecheck_rc": typecheck_rc, "typecheck_full_rc": typecheck_full_rc,
+                         "typecheck_ok": typecheck_rc == 0 and typecheck_full_rc == 0,
+                         "lint_root_rc": lint_root_rc, "lint_rc": lint_rc,
+                         "lint_ok": lint_root_rc == 0 and lint_rc == 0,
+                         "tests": results,
+                         "tests_pass": all(results.get(n) == "passed" for n in tests),
+                         "related": related,
+                         "related_ok": related is None or related["ok"],
+                         "probe_raw": raw, "probe_minus_exclusions": kept,
+                         "probe_same": not kept}
+    v["ok"] = (v["typecheck_ok"] and v["lint_ok"] and v["tests_pass"] and v["related_ok"]
+               and v["probe_same"])
+    return v
+
+
+def t0_related_compare(base: dict | None, ref: dict | None, ref_rc: int | None) -> dict[str, Any]:
+    """Existing loot-core tests related to the touched files: the reference run against
+    the untouched-R run (a superset: related to every zone's touched files). ``ok`` when
+    the reference report exists, ran tests, and no test that passed on untouched R
+    failed or went missing (no load failure either)."""
+    from aa.suite import parse_vitest_json
+    root = f"/work/actual/{config.LOOT}"
+    if ref is None:
+        return {"ok": False, "why": "no report", "rc": ref_rc}
+    r = parse_vitest_json(ref, root)
+    b = parse_vitest_json(base, root) if base is not None else None
+    ran = r.passed | r.failed
+    files = sorted({t.split("::", 1)[0] for t in ran | r.skipped})
+    out: dict[str, Any] = {"rc": ref_rc, "files": files, "passed": len(r.passed),
+                           "failed": sorted(r.failed), "skipped": len(r.skipped)}
+    if b is None:
+        out.update(ok=False, why="no untouched-R report")
+        return out
+    out["base_failed"] = sorted(t for t in b.failed if t.split("::", 1)[0] in files)
+    out["new_failures"] = sorted(t for t in r.failed if t not in b.failed)
+    out["missing"] = sorted(t for t in b.passed if t.split("::", 1)[0] in files
+                            and t not in ran and t not in r.skipped)
+    out["ok"] = bool(ran) and not out["new_failures"] and not out["missing"]
+    return out
+
+
+def _patch_sources(text: str) -> list[str]:
+    """loot-core-relative non-test source files a patch touches (for ``vitest related``)."""
+    pre = config.LOOT + "/"
+    return [f[len(pre):] for f in re.findall(r"^diff --git a/(\S+) b/", text, re.M)
+            if f.startswith(pre) and re.search(r"\.[cm]?[jt]sx?$", f)
+            and not re.search(r"\.(test|spec)\.[jt]sx?$", f)]
+
+
+def t0_reference_leaks(zone: str, root: Path | None = None,
+                       variant: Path | None = None) -> dict[str, Any]:
+    """Hidden-test content in ``<zone>/T0/reference.R.patch``: files under the hidden
+    paths or test files; test titles (from consumers.json) on added lines; >=12-char
+    string literals of the hidden tests on added lines that are neither in the statement
+    (case-insensitive) nor already in the touched files of the untouched variant; hidden
+    test lines (>= 30 chars, stripped) copied verbatim onto added lines and not already
+    in the variant. ``variant``: untouched R tree (default work/variants/R)."""
+    t = load_t0(zone, root)
+    p = t.dir / T0_REFERENCE_PATCH
+    if not p.exists():
+        return {"missing": True, "clean": False}
+    variant = variant or config.WORK / "variants" / "R"
+    hdir = t.dir / "hidden"
+    texts = [(hdir / h).read_text() for h in t.hidden]
+    literals = {m.group(2) for x in texts for m in _LITERAL.finditer(x)}
+    hidden_lines = {l.strip() for x in texts for l in x.splitlines()
+                    if len(l.strip()) >= _MIN_COPIED_LINE}
+    titles: set[str] = set()
+    for x in texts:
+        titles |= {m.group(2) for m in re.finditer(
+            r"""\b(?:it|test|describe)(?:\.\w+)?\(\s*(['"`])((?:(?!\1).)+)\1""", x)}
+    public = t.statement().lower()
+    text = p.read_text()
+    files = re.findall(r"^diff --git a/(\S+) b/", text, re.M)
+    added_lines = [l[1:] for l in text.splitlines()
+                   if l.startswith("+") and not l.startswith("+++")]
+    added = "\n".join(added_lines)
+    before = "\n".join(_read(variant / f) for f in files)
+    out: dict[str, Any] = {
+        "files": files,
+        "hidden_or_test_files": [f for f in files if f in t.hidden
+                                 or re.search(r"\.(test|spec)\.[jt]sx?$|__mocks__|/mocks/", f)],
+        "test_names": sorted(n for n in titles | set(t.tests) if n in added),
+        "literals": sorted(l for l in literals if l in added and l.lower() not in public
+                           and l not in before),
+        "lines": sorted({l.strip() for l in added_lines if l.strip() in hidden_lines
+                         and l.strip() not in before}),
+    }
+    out["clean"] = not any(out[k] for k in ("hidden_or_test_files", "test_names",
+                                            "literals", "lines"))
+    return out
+
+
+def t0_reference_check(zones: list[str] | None = None, *, root: Path | None = None,
+                       work: Path | None = None, workers: int = 3, runner: Any = None,
+                       variant: Path | None = None, write: bool = True) -> dict[str, Any]:
+    """Check each zone's blind T0 reference in Docker (aa-actual:R) against an untouched
+    R run of the same batch; write ``<zone>/T0/reference_check.json``; {zone: verdict}."""
+    import datetime
+    import subprocess
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+
+    from aa.evaluate import stage_hidden_tests
+    from aa.probe2 import PROBE_DIR, diff_probe, probe_doc
+    run = runner or (lambda argv, t: subprocess.run(argv, capture_output=True, text=True,
+                                                     timeout=t).returncode)
+    zones = zones or list_t0_zones(root)
+    tasks = {z: load_t0(z, root) for z in zones}
+    exclusions = load_probe_exclusions(root)
+    work = Path(work or tempfile.mkdtemp(prefix="aa-t0-reference-")).resolve()
+    loot_root = f"/work/actual/{config.LOOT}"
+    jobs: list[tuple[str, T0Task | None]] = [("untouched-R", None)]
+    jobs += [(f"{z}-reference", t) for z, t in tasks.items()
+             if (t.dir / T0_REFERENCE_PATCH).exists()]
+    touched = {z: _patch_sources((t.dir / T0_REFERENCE_PATCH).read_text())
+               for z, t in tasks.items() if (t.dir / T0_REFERENCE_PATCH).exists()}
+    every_touched = sorted({f for fs in touched.values() for f in fs})
+
+    def one(job: tuple[str, T0Task | None]) -> tuple[str, dict]:
+        label, t = job
+        out = work / label
+        out.mkdir(parents=True, exist_ok=True)
+        staged = stage_hidden_tests(t.dir, list(t.hidden), "R", out) if t else []
+        extra = ["-v", f"{PROBE_DIR}:/probe:ro"]
+        if t is not None:
+            (out / "seed").mkdir(exist_ok=True)
+            (out / "seed" / "seed.patch").write_text((t.dir / T0_REFERENCE_PATCH).read_text())
+            extra += ["-v", f"{out / 'seed'}:/seed:ro"]
+        related = touched[t.zone] if t is not None else every_touched
+        script = t0_script(staged, patch=t is not None, typecheck=True, lint=True,
+                           related=related)
+        rc = run(_docker("R", f"aa-t0-reference-{label}", out, script, extra),
+                 T0_SANITY_TIMEOUT_S)
+
+        def num(name: str) -> int | None:
+            try:
+                return int((out / name).read_text())
+            except (OSError, ValueError):
+                return None
+
+        return label, {"docker_rc": rc, "finished": (out / "done").exists(),
+                       "script": script,
+                       "apply_error": (out / "apply_error").exists(),
+                       "apply_log": _read(out / "apply.log")[:2000],
+                       "typecheck_rc": num("typecheck_rc"),
+                       "typecheck_full_rc": num("typecheck_full_rc"),
+                       "lint_root_rc": num("lint_root_rc"), "lint_rc": num("lint_rc"),
+                       "related_rc": num("related_rc"), "related_files_in": related,
+                       "related_report": _load_report(out / "related.json"),
+                       "typecheck_log_tail": _read(out / "typecheck.log")[-3000:],
+                       "typecheck_full_log_tail": _read(out / "typecheck_full.log")[-3000:],
+                       "lint_root_log_tail": _read(out / "lint_root.log")[-3000:],
+                       "lint_log_tail": _read(out / "lint.log")[-3000:],
+                       "tests_rc": num("tests_rc"),
+                       "stat": _read(out / "stat.txt"),
+                       "tests_report": _load_report(out / "tests.json"),
+                       "probe": probe_doc(out / "probe",
+                                          _load_report(out / "probe" / "report.json"), loot_root)}
+
+    with ThreadPoolExecutor(max(1, workers)) as ex:
+        runs = dict(ex.map(one, jobs))
+    ref = runs["untouched-R"]["probe"]
+    probe_ok = (runs["untouched-R"]["finished"] and not ref["failed"]
+                and ref.get("db") is not None and ref.get("template") is not None)
+    image = _image_id("R")
+    base = runs["untouched-R"]
+    untouched = {k: base[k] for k in ("finished", "typecheck_rc", "typecheck_full_rc",
+                                      "lint_root_rc", "lint_rc", "related_rc")}
+    if base["related_report"] is not None:
+        from aa.suite import parse_vitest_json
+        br = parse_vitest_json(base["related_report"], loot_root)
+        untouched["related"] = {"files_in": every_touched, "passed": len(br.passed),
+                                "failed": sorted(br.failed), "skipped": len(br.skipped)}
+    for k in ("typecheck_full_log_tail", "lint_root_log_tail"):
+        if base[k.replace("_log_tail", "_rc")] not in (0, None):
+            untouched[k] = base[k]
+    out_all: dict[str, Any] = {}
+    for z, t in tasks.items():
+        res: dict[str, Any] = {"zone": z, "date": datetime.date.today().isoformat(),
+                               "patch": f"tasks3/{z}/{T0_ID}/{T0_REFERENCE_PATCH}",
+                               "image": image, "untouched_R": untouched,
+                               "probe_reference_ok": probe_ok,
+                               "probe_cases": {"db": len(ref.get("db") or {}),
+                                               "template": len(ref.get("template") or {})},
+                               "leaks": t0_reference_leaks(z, root, variant)}
+        rr = runs.get(f"{z}-reference")
+        if rr is None:
+            res.update(ok=False, why="no reference patch")
+        elif rr["apply_error"] or not rr["finished"]:
+            res.update(ok=False, docker_rc=rr["docker_rc"], apply_log=rr["apply_log"],
+                       why="patch does not apply" if rr["apply_error"]
+                       else "container did not finish")
+        else:
+            v = t0_reference_verdict(
+                t.tests, t0_test_results(rr["tests_report"], t.tests), rr["typecheck_rc"],
+                diff_probe(ref, rr["probe"]), diff_probe(ref, rr["probe"], exclusions),
+                typecheck_full_rc=rr["typecheck_full_rc"], lint_root_rc=rr["lint_root_rc"],
+                lint_rc=rr["lint_rc"],
+                related=t0_related_compare(base["related_report"], rr["related_report"],
+                                           rr["related_rc"]))
+            res.update(v, stat=rr["stat"], related_files_in=rr["related_files_in"],
+                       commands=rr["script"])
+            if not v["typecheck_ok"]:
+                res["typecheck_log_tail"] = rr["typecheck_log_tail"]
+                res["typecheck_full_log_tail"] = rr["typecheck_full_log_tail"]
+            if not v["lint_ok"]:
+                res["lint_root_log_tail"] = rr["lint_root_log_tail"]
+                res["lint_log_tail"] = rr["lint_log_tail"]
+            res["ok"] = v["ok"] and probe_ok and res["leaks"]["clean"]
+        if write:
+            (t.dir / T0_REFERENCE_FILE).write_text(json.dumps(res, indent=2) + "\n")
         out_all[z] = res
     return out_all

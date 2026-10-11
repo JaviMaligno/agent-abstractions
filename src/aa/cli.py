@@ -558,6 +558,24 @@ def _cmd_chain_t0_sanity(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+def _cmd_chain_t0_reference(args: argparse.Namespace) -> int:
+    """Study 3 T0 blind references in Docker (aa-actual:R): each zone's
+    reference.R.patch typechecks, lints, passes its inconsistency tests and the existing
+    tests related to the touched files, leaves the probe minus exclusions unchanged and
+    carries no hidden-test content; writes <zone>/T0/reference_check.json."""
+    from aa.chains import t0_reference_check
+    res = t0_reference_check(args.zones or None, root=args.tasks3, work=args.work,
+                             workers=args.workers)
+    for z, r in res.items():
+        rel = r.get("related") or {}
+        print(f"{z}\ttypecheck={r.get('typecheck_ok')}\tlint={r.get('lint_ok')}\t"
+              f"tests={r.get('tests_pass')}\trelated={r.get('related_ok')}"
+              f"({rel.get('passed')} passed, new_failures={len(rel.get('new_failures') or [])})\t"
+              f"probe_same={r.get('probe_same')}\tleaks_clean={r['leaks'].get('clean')}\t"
+              f"ok={r['ok']}" + (f"\twhy={r['why']}" if r.get("why") else ""))
+    return 0 if all(r["ok"] for r in res.values()) else 1
+
+
 def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersAction:
     """The `aa chain` group (created by the chain runner's CLI when present)."""
     parent = sub.choices.get("chain")
@@ -607,6 +625,13 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     ct0.add_argument("--work", type=Path, default=config.WORK / "sanity3")
     ct0.add_argument("--workers", type=int, default=3)
     ct0.set_defaults(func=_cmd_chain_t0_sanity)
+    ctr = chs.add_parser("t0-reference", help="study 3: check the blind T0 reference "
+                         "patches (typecheck, lint, tests, probe, leak audit) in Docker")
+    ctr.add_argument("zones", nargs="*")
+    ctr.add_argument("--tasks3", type=Path, default=TASKS3)
+    ctr.add_argument("--work", type=Path, default=config.WORK / "reference3")
+    ctr.add_argument("--workers", type=int, default=5)
+    ctr.set_defaults(func=_cmd_chain_t0_reference)
 
 
 # --- evaluator (Task 9) ----------------------------------------------------------
