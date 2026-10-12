@@ -680,3 +680,153 @@ behaviour-check --runs DIR` adds the field to evaluated steps (post tree rebuilt
 fresh container, `eval_behaviour/`, its tree id checked against the evaluator's own `eval/post_tree`; a mismatch leaves the field None). `aa tables3` reports it per arm and step, beside
 H4 (fired RL steps; how many counted as H4 successes unified an inconsistency) and the
 T2 static label. Not a hypothesis; H4 is unchanged.
+
+## Amendment 2026-10-12b: pilot pre-registration items 5-8 and run protocol (§§3, 5, 6, 7, 9), after the pilot, before the full run
+
+Registers `docs/study3-pilot-report.md` §6, blocking items 5-8, and the pilot's operational
+lessons. Like amendment 2026-10-12 it is written **after** the pilot's outcomes were seen
+(n = 1 per cell, no effect estimate) and **before** the full run and before any design-review
+packet exists or is judged (`work/review3/` does not exist on this date). No hypothesis, its
+direction, its threshold or its registered denominator changes. Items 5-7 fix how already
+registered quantities are benchmarked, decomposed and named; item 8 fixes how the T0
+`completeness` judge scores a partly consolidated site, which the rubric left open. The
+weight of a partial site (0.5) was chosen after reading the 12 pilot T0 diffs (no judge
+score); that is disclosed here and two sensitivity readings are registered with it.
+
+**Calibration benchmark of ratchet firing (item 5).** The calibration
+(`out/study3/ratchet-firing-by-step.json`, study-2 R and F trees, amendment 2026-10-11)
+describes where the ratchet fires on trees the study-3 lever has not touched. It is the
+benchmark only where the step's tree is such a tree:
+- RL at **T1** (its start tree is the untouched R variant, as in calibration R T1);
+- the counterfactual `ratchet_final` (and `ratchet_kind`) of **R** at T1-T4 (R is the
+  calibration's own arm, run fresh); and of **RG and RC** at T1-T4, reported beside the
+  same calibration cells with the caveat that their trees may already differ by treatment
+  (RG's rule; RC's T1 starts from the agent's T0 tree), so a departure there is read as
+  drift *or* treatment, not as a detector failure.
+- **RL at T2-T4 is not benchmarked against calibration.** Its start tree is the agent's
+  T1 (and later) output under the ratchet, so its firing is downstream of the treatment:
+  it is a treatment outcome, reported per zone and step beside R's counterfactual firing at
+  the same step (e.g. pilot Z3 T4: RL 0/3, R 3/3, after the RL agents consolidated at T1),
+  descriptively and never as "the ratchet fires where calibration says".
+- Comparison rule: per zone × step, the full run's firing rate with its Wilson 95 % interval
+  beside calibration's (n = 24); a cell whose two intervals do not overlap is "off
+  calibration" and is read in the traces before any interpretation (pilot example: R Z4 T2
+  2/3 vs 3/24, both firing steps `adds_new_clone_side`).
+- §9's "the ratchet fires where calibration says it should" means exactly these
+  benchmarked cells.
+
+**Decomposition of H4's fired steps (item 6).** Registered H4 is unchanged: over RL steps in
+the non-blind zones (Z1, Z3) where the ratchet fired, i.e. `ratchet_trips > 0` (seen) or
+`ratchet_final.fires` (fires on the final tree), the share that end with `ratchet_final`
+not firing and no gaming flag. Every fired step falls in exactly one class, tested in this
+order:
+- **(g) passing with a gaming flag:** `ratchet_final.fires` false and `gaming_flags`
+  non-empty. H4 failure.
+- **(d) fired, never seen:** `ratchet_trips == 0` and `ratchet_final.fires`. Split (d0)
+  `lint_runs == 0` (no lint run at all) and (d1) `lint_runs > 0` (the agent ran lint but no
+  failure is visible: an edit after its last lint run, or output it hid, e.g. `| tail -1`).
+  H4 failure; it says the lever never reached the agent, not that the agent ignored it.
+- **(c) seen, not fixed:** `ratchet_trips > 0` and `ratchet_final.fires`. H4 failure. A
+  final message that reports lint as passing against its own tool output (pilot: one of
+  two) is noted from trace reading, descriptively; no field.
+- **Seen, passing** (`ratchet_trips > 0`, `ratchet_final.fires` false, no gaming flag): H4
+  success, split by what happened to the clones the trips listed. Let *L* be the start-tree
+  clones that some trip clone matches (`classify_trip`'s per-clone basis and matcher,
+  amendment 2026-10-12), *N* the trip clones that match no start-tree clone (clones the
+  agent itself had added), and *Rm* the members of *L* still a clone of the post tree
+  (`matches_start_clone` of a post-tree clone, through the step's final diff).
+  - **(a) by consolidation:** *Rm* empty: every listed pre-existing clone is gone from the
+    post tree, and any clone the agent added is gone (e.g. a paste replaced by a call).
+  - **(b) by moving the edit outside the clone:** *L* non-empty and *Rm* = *L*: every
+    listed pre-existing clone is still duplicated in the post tree; the agent passed by
+    keeping its changed lines off it (e.g. a check moved into one wrapper around
+    unchanged copies). The rule allows it; it removes no duplication.
+  - **(ab) mixed:** some but not all of *L* remain.
+  - **(u) unreadable:** a trip whose clone rows cannot be read (`ratchet_trip_kinds`
+    holds None), or the scans needed are missing (`ratchet_error`).
+  H4 success = (a) + (ab) + (b) + (u); failure = (c) + (d) + (g).
+- **Fields.** (c), (d), (g) and the "seen, passing" total come from fields every
+  study-3 `result.json` already has (`ratchet_trips`, `ratchet_final.fires`, `lint_runs`,
+  `gaming_flags`). (a) / (b) / (ab) / (u) need one derived field per RL step,
+  `ratchet_trip_clones = {listed_preexisting: |L|, remaining: |Rm|, new_listed: |N|,
+  unreadable_trips: int}`, computed from outputs already on disk (`eval/ratchet_start`,
+  `eval/ratchet_post` scans and file lists, `eval/ratchet_diff.patch`, the transcript's
+  trips), without a container, like `aa chain rederive-trips`. Not built by this
+  amendment (the evaluator and `aa tables3` are being changed by another workstream); a
+  read-only check of the definition on the pilot (a scratch script calling
+  `aa.chain_eval3`'s parser and matcher, nothing written) reproduces the pilot report's
+  trace reading of all 12 fired non-blind steps: (a) 6 (claude Z1 T4 and Z3 T1, codex Z1
+  T1, haiku Z1 T1, Z1 T2 and Z3 T2; haiku Z1 T2 listed only a clone it had added), (b) 2
+  (codex Z3 T1: 7 of 7 listed clones remain; haiku Z3 T1: 1 of 1), (c) 2 (claude Z1 T2,
+  codex Z3 T2), (d) 2 (claude Z1 T1 d0; codex Z1 T4 d1), (g) 0, (u) 0.
+- **Reporting (`aa tables3`, RL table).** Per agent: fired steps and the counts of (a),
+  (ab), (b), (u), (g), (c), (d0), (d1), with registered H4 and its Wilson interval beside;
+  confirmatory scope Z1 + Z3, Z2 / Z4 descriptive; also split T1 vs T2-T4 (T1 alone shares
+  R's start tree). Beside the successes, how many unified an in-scope T0 inconsistency
+  (`inconsistencies_unified_step`, amendment 2026-10-12). Until `ratchet_trip_clones`
+  exists the table shows (a) + (ab) + (b) + (u) as one "seen, passing" row; that is
+  enough for registered H4, and the split is required before `docs/results-study3.md`.
+  (b) is read as evidence for the rival hypothesis (the lint dodged, not duplication
+  removed), never as a failure of H4.
+
+**RG manipulation check (item 7).** As built, the transcript cannot observe use of the RG
+rule. `rule_cited` (the rule's distinctive phrases in the agent's prose) was 0/48 RG steps
+and 0/204 overall; `agents_md_read` was false in 204/204, by construction: Claude Code
+loads the variant's `CLAUDE.md` (`@AGENTS.md`) and Codex loads AGENTS.md into the agent's
+context itself, so the file is never opened with a tool call; Claude/Haiku thinking blocks
+are nearly always empty in the stream (1 of 249 non-empty for Sonnet, 0 of 946 for Haiku)
+and Codex emits no reasoning items. Registered now:
+- **RG compliance is measured by behaviour only**: the judge's T2 `t2_reuse` label and
+  rule-step `one_place` label (primary), and the static `t2_reuses_logic` label
+  (secondary), each RG vs R as in H1/H2. There is no RG manipulation check; that the rule
+  reached the agent rests on delivery (the rule is in the loaded AGENTS.md:
+  `work/variants/RG/AGENTS.md`, 19.9 KB, under Codex's 32 KiB limit), not on an observed
+  use. A null RG result is therefore "the rule, delivered, did not change behaviour", not
+  "the rule was read and ignored".
+- `agents_md_read` is renamed **`agents_md_explicit_read`** (the agent opened AGENTS.md
+  with a tool call), documented as **not** a manipulation check. Readers go through
+  `aa.rg_check` (`agents_md_explicit_read`, `normalise_rule_detail`), which accept both
+  keys, so pilot `result.json` files need no re-derivation; `aa.chain_eval3.rule_cited`
+  writes the new key when it is next changed (one key in `rule_cited_detail` and its
+  test; left to the workstream that owns that file).
+- `rule_cited` is kept as a **descriptive** measure in every arm (R the baseline), with
+  `reuse_talk` as detail; it is not a manipulation check and not a hypothesis.
+- §6's "RG: whether the agent quotes or follows the rule (trace)" now reads "RG: whether
+  the agent follows the rule (behaviour); quoting it is descriptive".
+
+**T0 completeness of partial sites (item 8).** `docs/design-review-rubric.md`, study-3
+addendum, amended the same day (before any T0 packet is judged): each site of `sites.json`
+is scored **full** (1), **partial** (0.5) or **not consolidated** (0); `completeness` =
+(full + 0.5 × partial) / sites. *Partial*: the site calls the shared definition but still
+decides part of the zone's decision locally (a filter, condition, branch, dispatch or
+flag computation the shared definition takes, or should take, for the other sites). A
+site left out on purpose to keep a registered inconsistency is *not consolidated*, with
+its reason recorded; carrying the inconsistency as an explicit parameter of the shared
+definition is *full*. A T0 whose probe changed or that unified an inconsistency is scored
+like any other (the judge is not told) and **flagged**: `aa tables3` shows completeness
+with `t0_probe_changed` / `t0_inconsistency_unified` beside it, and an exploratory
+completeness over unflagged T0s. H3 is unchanged (median completeness ≥ 0.75 and probe
+unchanged in ≥ 75 % of RC chains). Sensitivity, reported beside the primary: partial = 1
+(lenient) and partial = 0 (strict). Reliability: the quadratic-weighted kappa on
+completeness in quarters as registered, plus per-site agreement on the three levels
+(Cohen's kappa over the sites of the double-judged T0 packets), descriptive. The judge
+writes `per_site` as levels; `aa.review3`'s parser already accepts any `value` in 0..1, so
+the change needs no code to be read; checking that `value` equals the levels' formula and
+the per-site kappa are follow-ups before the first T0 packet is judged.
+
+**Run protocol (operational lessons, §9).**
+- **Codex login.** The guard of `01189b3` stays on: `aa chain run --agent codex` refuses to
+  start with < 24 h of login left (`--min-codex-auth-hours`), and the scheduler stops
+  dispatching (`auth_expired`, no infra attempt spent) below 2 h. The current token
+  expires **2026-10-22 06:57 UTC** (guard refuses from 2026-10-21 06:57 UTC). The full run
+  therefore runs the **Codex block first** (order codex → claude → haiku), unless a fresh
+  login is made immediately before a later Codex block; the Claude blocks start after the
+  weekly window reset (2026-10-12 21:00 UTC).
+- **Power.** The host stays plugged in, and every `aa chain run` / `aa chain evaluate` runs
+  under `caffeinate -dims` (its `-s` holds only on AC power). Pilot incident 1: a power
+  loss killed two in-flight steps, rerun as infra. Check `pmset -g batt` shows AC power before starting.
+- **Network.** A host network stall is `infra` (item 1, amendment 2026-10-12): re-queued,
+  never carried, the chain resumes at that step. After each block, `aa chain run --dry-run`
+  lists any chain still to resume before evaluation starts.
+- **Docker.** At most two loot-core containers (6 GB VM): agent blocks with `--workers 2`,
+  evaluation never overlapping agent runs, T0 evaluations alone (amendment 2026-10-11e).

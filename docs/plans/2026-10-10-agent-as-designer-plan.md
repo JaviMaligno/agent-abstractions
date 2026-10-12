@@ -209,3 +209,15 @@ from its T0 tree; T0..T4 secondary; T0 packets with `sites.json`), `work/review3
   (`aa chain run --agent codex --study 3 --pilot --chains 1` resumes `R/Z3/0` at T1 and
   `RC/Z3/0` at T2, discarding their later steps) only if the pilot tables are to be
   completed; the full run uses the fixed runner and evaluator directly.
+
+- Note (2026-10-12, pilot items 5-8; spec amendment 2026-10-12b, rubric "T0 completeness
+  levels"): RL firing is benchmarked against calibration only at RL T1 and on the R/RG/RC
+  counterfactual fields (RL T2-T4 firing is a treatment outcome); H4's fired steps are
+  decomposed (a) consolidation / (ab) mixed / (b) edit moved outside the clone / (u)
+  unreadable / (g) gaming / (c) seen not fixed / (d0, d1) never seen; (a)/(b)/(ab)/(u)
+  need the derived `ratchet_trip_clones` field (follow-up in `chain_eval3` / `tables3`,
+  required before `docs/results-study3.md`); RG compliance is behaviour only
+  (`aa.rg_check`, `agents_md_read` → `agents_md_explicit_read`, `rule_cited` descriptive);
+  T0 completeness scores sites full / partial (0.5) / none. Run protocol: Codex block
+  first (token expires 2026-10-22 06:57 UTC), host on AC under `caffeinate -dims`,
+  `aa chain run --dry-run` after each block.

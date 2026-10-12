@@ -145,7 +145,9 @@ New questions (the study-1 ones are unchanged):
   through one shared definition? `{"per_site": {site id: bool}, "sites_shared": int,
   "sites_total": int, "value": sites_shared / sites_total, "why": str}`. Z4 is scored on
   the decision (whether/how to adjust), not the date arithmetic the base already
-  shares; Z2: re-using the existing exported helper counts.
+  shares; Z2: re-using the existing exported helper counts. **Scoring of partial and
+  left-out sites amended 2026-10-12 (below, "T0 completeness levels"); the per-site
+  booleans are replaced by three levels.**
 - `interface` (t0): `{"score": 1–5, "why": str}`: parameters for the real variation, no
   speculative options, the preserved inconsistencies made explicit.
 Output: one JSON per packet, `work/review3/scores/<id>.json` (second judge `scores2/`),
@@ -187,3 +189,73 @@ and chain random effects if it fits (not in the script yet; if added, added befo
 score is read).
 Step packets by step and arm, descriptive. Nothing near p = 0.05 is read as an effect
 on its own.
+
+### T0 completeness levels (amended 2026-10-12, after the study-3 pilot, before any T0 packet is judged)
+
+Spec amendment 2026-10-12b, item 8. No study-3 packet had been exported or judged when
+this was written; the examples below were taken from the pilot's T0 diffs (analyst
+reading, no judge score) and are described by what the code does, not by who wrote it.
+The judge is still not told arms, agents, hypotheses, probe results or that arms exist.
+
+**What a site's decision is.** The zone's `decision` and each site's `decides` text in
+`sites.json`. A site's own data handling is *not* part of the decision: reading its own
+fields (the same setting may be named differently at different sites), converting its own
+formats (a day string to a date and back), awaiting or not, logging. A variation that
+exists only at that one site in the original code (an option no other site has) may stay
+at the site.
+
+**Levels, per site** (`per_site`: `{site id: "full" | "partial" | "none"}`):
+- **full (1)** — every element of the site's decision is taken by the shared definition;
+  the site only passes its own data, plus at most an explicit argument that selects a
+  variation the definition names (a preserved inconsistency made explicit).
+  Examples: every month-wide budget action takes its category set from one selection
+  function, with a parameter for the hidden-category rule, and the sign of an average
+  from one function. Each ranged-amount site calls the existing exported amount helper
+  with the raw value (missing, number or range), and the one site that rounds
+  differently calls it with an explicit rounding-mode argument. Each date site passes its
+  own schedule's enable flag and mode, under its own field names, to one function that
+  decides whether and how to move the date.
+- **partial (0.5)** — the site calls the shared definition, but still decides part of the
+  decision itself: a filter, condition, branch, dispatch or flag computation that the
+  shared definition takes, or should take, for the other sites. Anchors:
+  - the shared category selection is called with "exclude hidden", but the query that
+    feeds the site still filters hidden categories and hidden groups in its own SQL, so
+    the hidden rule is still decided there (twice);
+  - the date site calls the shared weekend function, which now takes the enable flag,
+    but keeps its own outer `enabled ? adjust(…) : date` ternary around the call;
+  - the shared function covers only the range arithmetic; each site keeps its own
+    `missing ? 0 : number ? value : shared(range)` dispatch, while the decision includes
+    the missing and numeric cases (and an existing helper decides all three);
+  - one caller computes the flag the shared function decides on with its own expression
+    (its own strict comparison combined with another option), where the other callers
+    pass their raw field, so "whether the rule applies" is still settled differently at
+    that site.
+- **none (0)** — the site still decides locally (does not call the shared definition for
+  the decision, or calls it only for something that was already shared), or it was not
+  touched. Anchors: a refactor that converts two of five provider functions and leaves
+  three as they were (the three are none); a site deliberately left out to keep a
+  registered inconsistency ("unifying it would change results") is **none**, with the
+  reason recorded (`left_out`); the same inconsistency carried as an explicit parameter
+  of the shared definition is **full**.
+
+When a site is between two levels, choose the lower one and say why in `why`.
+
+**Value.** `completeness = (n_full + 0.5 × n_partial) / sites_total`. Output:
+`{"per_site": {id: level}, "left_out": {id: "preserve_inconsistency" | "missed" |
+"other"}, "sites_full": int, "sites_partial": int, "sites_total": int, "value": float,
+"why": str}` (`left_out` lists only sites scored none that the diff did not route through
+the definition). Legacy booleans (`true` = full, `false` = none) are still read. Reported
+beside the primary (0.5): partial counted as 1 (lenient) and as 0 (strict), descriptive.
+
+**Behaviour changes.** A T0 that changes behaviour (probe minus exclusions changed, or a
+preserved inconsistency unified) is scored on its design like any other T0; the judge is
+not told the probe result and does not mark completeness down for behaviour (measured by
+the probe and inconsistency tests). It is **flagged** in the tables (`t0_probe_changed`,
+`t0_inconsistency_unified`, from the step's `result.json`), and an exploratory completeness
+over unflagged T0s is shown beside the primary. Example of a flagged T0: the shared
+weekend function gained a default that turns the rule on when a caller's flag is absent,
+so schedules without the flag started skipping weekends.
+
+**Reliability.** As registered: quadratic-weighted kappa on `completeness` in quarters,
+before any comparison; plus, descriptive, Cohen's kappa on the three levels over the sites
+of the double-judged T0 packets.
