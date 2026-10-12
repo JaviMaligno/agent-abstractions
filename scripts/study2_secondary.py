@@ -5,11 +5,14 @@ total misses the registered missed-copy definition excludes); (b) chains with a 
 regression (an earlier test that passed at its own step fails later), as opposed to
 carried failures that never passed; (c) correctness per agent; (d) pooled Bayesian
 mixed logistic over the three agents (agent and zone fixed, chain random).
+Correct = tables2.is_correct (timed-out steps not correct; fixed 2026-10-12, the first
+version read the raw `correct` flag).
 Run: uv run python scripts/study2_secondary.py > out/study2/secondary.txt"""
 import collections, glob, json, math, warnings
 import pandas as pd
 from scipy.stats import fisher_exact
 from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
+from aa.tables2 import is_correct  # status == "ok" and hidden tests passed (timeout = not correct)
 warnings.filterwarnings("ignore")
 
 def wilson(k, n, z=1.96):
@@ -25,7 +28,7 @@ AG = ("claude", "codex", "haiku")
 anyf = collections.defaultdict(lambda: [0, 0]); corr = collections.defaultdict(lambda: [0, 0])
 for r in R:
     k = (r["agent"], r["cond"])
-    corr[k][1] += 1; corr[k][0] += bool(r["correct"])
+    corr[k][1] += 1; corr[k][0] += is_correct(r)
     if r["kind"] == "rule" and r.get("consumers_preexisting_total"):
         anyf[k][1] += 1
         anyf[k][0] += r["consumers_preexisting_passed"] < r["consumers_preexisting_total"]
@@ -53,7 +56,7 @@ for a in AG:
 print("\n## (d) pooled mixed logistic, F coefficient (log-odds, posterior sd)")
 df = pd.DataFrame([{"agent": r["agent"], "F": int(r["cond"] == "F"), "zone": r["zone"],
                     "chain": f"{r['agent']}{r['cond']}{r['zone']}{r['chain']}",
-                    "correct": int(bool(r["correct"])),
+                    "correct": int(is_correct(r)),
                     "miss": int(bool(r.get("missed_copy_preexisting"))),
                     "rule": r["kind"] == "rule"} for r in R])
 for name, y, sub in (("missed copy (registered), 3 agents", "miss", df[df.rule]),

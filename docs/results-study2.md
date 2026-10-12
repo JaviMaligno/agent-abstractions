@@ -79,7 +79,8 @@ Timeouts count as not correct (§4.6; the first version counted timed-out steps 
 hidden tests passed: Sonnet R 113, Codex F 85, Haiku R 123 and F 127, Fisher p = 0.002,
 0.90, 0.21).
 
-Pooled (exploratory) F = +0.80 (sd 0.20); without Codex +2.52 (sd 0.59). The Sonnet gap
+Pooled (exploratory) F = +0.75 (sd 0.19); without Codex +2.20 (sd 0.51) (refitted on the
+registered counts, §4.6). The Sonnet gap
 is concentrated in Z2 (R 66 % vs F 94 %) and has a mechanism not captured by the
 registered missed-copy measure (§5.4): in R, the consumer added at T2 gets attached to the
 wrong copy (the display helper) or becomes a new copy, and the T3 rule change routes
@@ -117,7 +118,11 @@ around it.
    R 1 and F 1; one Codex F timeout was incorrect) counted as correct, against this
    report's own rule (timeouts are not correct, as in `out/study2/tables2.md`). §3 now
    gives the registered count; the first version's counts are kept beside it. The pooled
-   coefficients below the table were not refitted.
+   coefficients below the table were refitted on 2026-10-12 with the same model
+   (`scripts/study2_secondary.py`, which now uses `tables2.is_correct`; same
+   `BinomialBayesMixedGLM`, agent and zone fixed, chain random): 3 agents F = +0.80
+   (sd 0.20) → +0.75 (sd 0.19); without Codex +2.52 (sd 0.59) → +2.20 (sd 0.51). Same sign,
+   both still ~4 sd above 0; no conclusion changes.
 
 ## 5. What the traces show
 
