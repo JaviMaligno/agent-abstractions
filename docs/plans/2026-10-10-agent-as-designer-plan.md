@@ -221,3 +221,12 @@ from its T0 tree; T0..T4 secondary; T0 packets with `sites.json`), `work/review3
   T0 completeness scores sites full / partial (0.5) / none. Run protocol: Codex block
   first (token expires 2026-10-22 06:57 UTC), host on AC under `caffeinate -dims`,
   `aa chain run --dry-run` after each block.
+
+- Note (2026-10-12, spec amendment 2026-10-12c): the 2026-10-12b follow-ups are built:
+  `agents_md_explicit_read` written by the evaluator and reported (descriptive) by
+  `aa tables3`; the calibration benchmark of ratchet firing (`aa tables3 --calibration`,
+  "off" cells); `ratchet_trip_clones` (evaluator, `aa chain rederive-trips`) and the H4
+  decomposition table. Re-derivations now log chain.json status changes and every
+  rewritten chain summary; `aa chain record-summaries` added retrospective records for
+  the 2026-10-12 rewrites (runs2 192 chains, pilot 48). Pilot and study-2 reports
+  annotated with the re-derived values.

@@ -19,6 +19,23 @@ starting trees that are duplicated by construction. Fixed in `f65078b` (basename
 against the scanned file list; 0 ambiguous names in runs2) and re-read from the reports
 already on disk (`rescan_duplication`); no agent or evaluation re-run.
 
+**Usage re-parsed (2026-10-12, after this report was first written).** The study-3 pilot
+found that the transcript parser kept only the last `result` event of a Claude Code
+stream, so a step in which background tasks woke the agent again recorded only its last
+segment's tokens and turns; and a Codex step killed before `turn.completed` recorded 0
+tokens instead of missing (study-3 spec, amendment 2026-10-12, items 2-3). `aa chain
+reparse --runs runs2` re-derived 16 of 512 Claude-engine steps (summed over every
+`result`) and 3 Codex steps (now missing), with a record per step in result.json
+(`rederived`) and `runs2/rederive-log.jsonl`; no agent or evaluation re-run. The tables
+were regenerated (`d13930c`), and the H2 token row, the H2 bullet and §6 point 5 below
+now give the re-parsed values. Before the re-parse they read: Sonnet 324k vs 299k
+(p=0.57), Codex 578k vs 569k (p=0.53), Haiku 1.18M vs 1.04M (p=0.028), and Haiku turns
+25.5 vs 22 (p=0.043). After it: Sonnet 336k vs 331k (p=0.85), Codex 578k vs 578k (F n=125,
+3 missing; p=0.76), Haiku 1.18M vs 1.07M (p=0.126), Haiku turns 26 vs 23 (p=0.171). Cost
+growth (T4 / T1 tokens per chain) moved for Sonnet (R 0.738 → 0.875, F 0.761 → 0.698) and
+Haiku F (0.64 → 0.536). "H2 not supported" is unchanged, and stronger: no token difference
+is near threshold any more.
+
 ## 2. Pre-registered hypotheses
 
 | | Claude Sonnet | Codex | Claude Haiku |
@@ -26,21 +43,25 @@ already on disk (`rescan_duplication`); no agent or evaluation re-run.
 | **H1** missed copy T1+T3, R vs F | 6% vs 2% | 28% vs 22% | 5% vs 0% |
 | mixed logistic, F (log-odds, sd) | −1.59 (0.82) | −0.65 (0.38) | −2.39 (1.12) |
 | **H2** lines added / step (median) | 43 vs 41.5, p=0.27 | 56.5 vs 58, p=0.65 | 104 vs 106.5, p=0.19 |
-| **H2** tokens / step (median) | 324k vs 299k, p=0.57 | 578k vs 569k, p=0.53 | 1.18M vs 1.04M, p=0.028 |
+| **H2** tokens / step (median) † | 336k vs 331k, p=0.85 | 578k vs 578k, p=0.76 (F: 3 missing) | 1.18M vs 1.07M, p=0.13 |
 | **H3** dup. lines T0 → T4 (mean) | R 138→163, F 88→93 | R 138→156, F 88→94 | R 138→154, F 88→93 |
 | **H3** F × step, duplication | −6.3 (1.3), p<0.001 | −4.1 (1.1), p<0.001 | −4.0 (1.3), p=0.001 |
 | **H4** maintainability, step diffs R vs F | 3.69 vs 4.07, p<0.001 | 3.26 vs 3.61, p<0.001 | 4.24 vs 4.38, p=0.07 |
 | **H4** maintainability, chain diffs R vs F | 2.94 vs 3.56, p<0.001 | 2.59 vs 2.97, p=0.10 | 3.72 vs 4.09, p=0.007 |
+
+† Re-parsed usage (§1, 2026-10-12); the first version of this row was computed with the
+under-counted usage.
 
 - **H1: direction supported in all three agents, no single agent conclusive.** Each
   agent's F coefficient is 1.7–2.1 sd below 0. Pooled over agents (exploratory, not
   registered: agent and zone fixed, chain random) F = −1.06 (sd 0.33). The registered
   null reading does not apply (R is not ~0), but the rival ("agents grep every copy")
   holds for Sonnet and Haiku most of the time: their absolute rates are ≤6 % in R.
-- **H2: not supported.** No difference in lines; Haiku's token difference (p=0.028; F
-  median lower in 4/4 zones, sign test p=0.125) is the only one near threshold and is not
-  read as an effect on its own. Where it comes from (§5.5): R needs one edit per inlined
-  copy and more reads before writing a new consumer.
+- **H2: not supported.** No difference in lines or tokens. Haiku's F median is lower in
+  4/4 zones (sign test p=0.125), but with the re-parsed usage (§1) its token difference is
+  p=0.126 (first version, under-counted: p=0.028, then the only one near threshold) and
+  its turns p=0.171 (was 0.043). Where the direction comes from (§5.5): R needs one edit
+  per inlined copy and more reads before writing a new consumer.
 - **H3: duplication supported; carried defects not as registered.** R accumulates
   duplicated lines along the chain, F barely does, in all three agents. The registered
   carried-defects measure turned out to count the *same* unfixed failure again at every
@@ -50,9 +71,13 @@ already on disk (`rescan_duplication`); no agent or evaluation re-run.
 
 | | R | F | Fisher |
 |---|---|---|---|
-| Sonnet | 113/128 (88%) | 126/128 (98%) | p = 0.002 |
-| Codex | 83/128 (65%) | 85/128 (66%) | p = 0.90 |
-| Haiku | 123/128 (96%) | 127/128 (99%) | p = 0.21 |
+| Sonnet | 111/128 (87%) | 126/128 (98%) | p < 0.001 |
+| Codex | 83/128 (65%) | 84/128 (66%) | p = 1.00 |
+| Haiku | 122/128 (95%) | 126/128 (98%) | p = 0.28 |
+
+Timeouts count as not correct (§4.6; the first version counted timed-out steps whose
+hidden tests passed: Sonnet R 113, Codex F 85, Haiku R 123 and F 127, Fisher p = 0.002,
+0.90, 0.21).
 
 Pooled (exploratory) F = +0.80 (sd 0.20); without Codex +2.52 (sd 0.59). The Sonnet gap
 is concentrated in Z2 (R 66 % vs F 94 %) and has a mechanism not captured by the
@@ -75,8 +100,24 @@ around it.
    to consumer `next-date`, but it checks the separate `schedule-template.ts` copy. It
    changes attribution (Codex Z4 failures show as total misses, not missed copies), not
    correctness. Z4 was already marked weak contrast.
-4. **`turns` is unreliable for Claude Code runs that use background tasks** (e.g. Haiku
-   F/Z1/0/T1: turns=2, 27 tool calls); read tool calls instead.
+4. **`turns` was unreliable for Claude Code runs that use background tasks** (e.g. Haiku
+   F/Z1/0/T1: turns=2, 27 tool calls): the parser read only the last `result` event.
+   Fixed by the re-parse of §1 (that step now has 29 turns); tool calls remain the safer
+   count.
+5. **One Codex step would be `infra` under study 3's run-status rule.** `runs2/codex/F/Z2/0/T1`
+   ended `ok` with exit 1, `correct = true` and no recorded usage, its transcript ending in
+   `workspace routing discovery timed out` reconnects and `turn.failed`. The study-3 rule
+   (spec of study 3, amendment 2026-10-12) classifies a transcript that ends in transport
+   errors as `infra` and re-runs it; study 2 keeps its registered classification, so the
+   two studies treat this situation differently (pending confirmation). Sensitivity with
+   that chain's four steps excluded (as study 3 would until the re-run): Codex F correct
+   82/124 instead of 84/128, registered missed copy 13/62 instead of 14/64.
+6. **Correctness counts and timeouts.** The table of §3 counted the `correct` field of
+   every step, so 4 timed-out steps whose hidden tests passed (Sonnet R 2, Codex F 1, Haiku
+   R 1 and F 1; one Codex F timeout was incorrect) counted as correct, against this
+   report's own rule (timeouts are not correct, as in `out/study2/tables2.md`). §3 now
+   gives the registered count; the first version's counts are kept beside it. The pooled
+   coefficients below the table were not refitted.
 
 ## 5. What the traces show
 
@@ -151,7 +192,8 @@ filter). R's single failure is the same invented column. n=8: read as chance.
    the change is local after one search; they happen in both conditions at similar rates.
    Sonnet and Haiku find most copies in R; F still lowers their residual misses and
    (Sonnet) raises correctness.
-5. **No efficiency effect** in lines; tokens only for Haiku, near threshold.
+5. **No efficiency effect** in lines or tokens (re-parsed usage, §1; the first version
+   had Haiku's tokens near threshold, p=0.028, now p=0.126).
 6. Duplication grows in R and not in F for all three agents. Agents seldom consolidate R
    on their own: chains ending with less duplication than they started with are Sonnet
    4/32, Codex 4/32, Haiku 8/32, all small (10–29 lines).

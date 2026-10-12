@@ -13,12 +13,54 @@ steps), and differences between arms at that size are not evidence of anything.
 Agents: `codex` (gpt-6-luna), `claude` (Sonnet 5.5), `haiku` (Haiku 5.5). Arms: R, RG
 (written rule), RL (duplication ratchet), RC (T0 refactor step, then T1–T4).
 
+> **Re-derivation note (2026-10-12, after this report).** The blocking fixes of §6
+> (spec amendments 2026-10-12, 2026-10-12b and 2026-10-12c) were applied to `runs3-pilot/`
+> through harness commands, each with a record in `runs3-pilot/rederive-log.jsonl`; no
+> agent was re-run and no transcript or diff was edited. Statements below that they
+> supersede are marked **[superseded, see note]**; the current values are:
+>
+> 1. **Status (§1, §4.1).** `codex/R/Z3/0/T1` and `codex/RC/Z3/0/T2` are now `infra`
+>    (`aa chain reclassify`, transport stall; agent.json keeps the old value in
+>    `status_reclassified.from`), their usage is missing (None), not 0, and `aa tables3`
+>    excludes them and the steps built on their trees (`after_infra`: R/Z3 T2–T4, RC/Z3
+>    T3–T4) until the two chains are re-run. Final status 202 `ok`, 2 `infra`. Codex
+>    correct T1–T4 is therefore R 4/12 and RC 7/13 (RG 10/16, RL 11/16 unchanged); the
+>    report's 7/16 and 9/16 counted the two killed steps as incorrect and kept their
+>    chains.
+> 2. **Usage (§6 item 2).** `aa chain reparse` re-derived the 5 multi-result
+>    Claude-engine steps and the 2 Codex steps (missing). Checked against the report: §5's
+>    chain-token medians (claude RC 1,763,936 vs R 1,315,089) involve none of the re-parsed
+>    steps and are unchanged; §7's projected quota already uses the re-parsed values
+>    (claude 197M input, 178M before the re-parse; haiku 638M, 628M before).
+> 3. **Trip kinds (§3.2, measurement defect).** Fixed (`aa chain rederive-trips`, trips
+>    matched against the start tree as at the trip, `ratchet_trip_basis` per trip;
+>    approximate where the clone is gone from the post tree, amendment 2026-10-12).
+>    `ratchet_split` at T1 is now Z1: R `PPP`, RG `PPP`, RL `NPP` (claude RL Z1 T1 never
+>    saw a trip, so its split is its final tree's kind); Z3: R `PPP`, RG `PPP`, RL `PPP`
+>    (claude, codex, haiku; P = `touches_preexisting_only`, N = `adds_new_clone_side`).
+> 4. **H4 decomposition (§3.2, "what agents did after a trip").** Now derived
+>    (`ratchet_trip_clones`, amendment 2026-10-12c) and reported by `aa tables3`; it
+>    reproduces the trace reading of the 12 fired non-blind steps: (a) consolidation 6,
+>    (b) edit moved outside the clone 2 (codex Z3 T1: 7 of 7 listed clones remain; haiku
+>    Z3 T1: 1 of 1), (c) seen, not fixed 2, (d) never seen 2 (claude Z1 T1 d0, codex Z1
+>    T4 d1), (g) 0, (u) 0.
+> 5. **Behaviour outside T0 (§3.2, §6 item 9).** The behaviour check (`aa chain
+>    behaviour-check`, Z3's three T0 inconsistency tests on every T1–T4 post tree) finds
+>    more than the trace reading: **haiku RL Z3 T2–T4** unify `akahu-changed-tables` *and*
+>    `gocardless-mask-official-name` (the report noted only the Akahu change, from the
+>    agent's own message), and **haiku RG Z3 T2–T4** unify `akahu-changed-tables`
+>    (an RG consolidation, not ratchet-driven). Claude and Codex unify none in any arm (the
+>    Codex chains R/Z3 and RC/Z3 only up to their infra step). The statement that only
+>    haiku RL Z3 T2 unified an inconsistency is superseded. Of the RL H4 successes, 1
+>    (haiku Z3 T2) unified inconsistencies.
+
 ## 1. What ran
 
 - **48 chains, 204 steps**: 3 agents × 4 arms × 4 zones × 4 steps (T1–T4) = 192, plus 12
   RC T0 steps. Every step has `agent.json` and `result.json`; every chain has
   `chain_result.json`.
 - Final agent status: 202 `ok`, 2 `timeout` (both are really infrastructure, see below).
+  **[superseded, see note: now 202 `ok`, 2 `infra`]**
   No `harness_error`, `setup_error`, `eval_error` (0/204) or ratchet error. `docker_rc` = 0
   in 204/204 steps; no OOM, `Killed`, exit 137, ENOMEM or disk messages anywhere under
   `runs3-pilot/`.
@@ -37,7 +79,7 @@ Agents: `codex` (gpt-6-luna), `claude` (Sonnet 5.5), `haiku` (Haiku 5.5). Arms: 
    `stderr.log` shows `failed to lookup address information: Name does not resolve`, and the
    transcripts end in 25 and 23 `Reconnecting... waiting for network` events. Both were
    killed at the 1,500 s wall limit (1,513.4 s and 1,511.6 s, exit 124) with 0 tokens
-   recorded. Their parsed outcome was `infra`, but `runner.classify_status`
+   recorded **[superseded, see note: reclassified `infra`, usage missing]**. Their parsed outcome was `infra`, but `runner.classify_status`
    (`src/aa/runner.py:276`) gives exit 124 priority, so they were stored as `timeout`. The
    chain runner carries `timeout` forward (`CARRIED = ("ok", "timeout")`,
    `src/aa/chain_runner.py:95`), so both chains continued from those trees. Both agents had
@@ -68,7 +110,7 @@ Agents: `codex` (gpt-6-luna), `claude` (Sonnet 5.5), `haiku` (Haiku 5.5). Arms: 
 | T0 sanity: probe and inconsistency tests pass on R and F, fail on seeded breakages | **Pass** (pre-pilot) | `tasks3/Z{1..4}/T0/sanity.json`: `untouched` R and F `all_pass = true`, every seed `ok`, `all_ok = true` in 4/4 zones (Z4 has a behaviour seed only: 46 template cases flagged). `reference_check.json` `ok = true` in 4/4 on image `f9bfc01`. In the pilot itself the probe flagged the one real behaviour change (Codex Z4, §3.1). |
 | Ratchet fires where calibration says it should | **Pass at T1 and in the counterfactual arms; not testable for RL T2–T4** | See §3.2. Z1 T1 fired 3/3 in RL, R and RG (calibration 100 %); Z3 T1 3/3 (100 %); Z2 T1 0/3 (8 %); Z4 T1 RL 0/3, R 1/3, RG 2/3 (29 %). R/RG counterfactuals match calibration at T2–T4 too, except R Z4 T2 (2/3 vs 12 %). RL T2–T4 firing depends on what the agent did at T1, so calibration (on R trees) is not its benchmark. |
 | T0 fits its limits (Z3 especially) | **Pass** | Max 519 s of 2,400 s (22 %, haiku Z4) and 25 of 90 turns (28 %, haiku Z2). Z3: claude 209 s / 9 turns, codex 104 s / 20 turns, haiku 372 s / 24 turns. No T0 timed out. T1–T4 (not a §9 check, 25 min / 60 turns): two RL steps came close, haiku RL Z3 T2 at 59/60 turns (`classify_status` would have made 60 a `timeout`) and claude RL Z4 T1 at 1,365/1,500 s. |
-| Chains run end to end | **Pass, with two defects** | 48/48 chains complete, every T1 starts from the expected tree (RC: T1 `start_tree` = T0 `post_tree`, `carry.exact = true`, `tree_fallback = false` in 12/12). Defects: network stalls recorded as agent timeouts (§1, item 2) and Claude multi-result token under-count (§6). |
+| Chains run end to end | **Pass, with two defects** (both fixed since, see note) | 48/48 chains complete, every T1 starts from the expected tree (RC: T1 `start_tree` = T0 `post_tree`, `carry.exact = true`, `tree_fallback = false` in 12/12). Defects: network stalls recorded as agent timeouts (§1, item 2) and Claude multi-result token under-count (§6). |
 | Traces of every 0 % / 100 % cell read | **Done** | §4.3. All extreme cells are real except: the registered missed copy is 0 % partly by definition, and `rule_quoted` is 0 % because the measure cannot see the rule (§3.3). |
 | Estimate repeated | **Done** | §7. |
 
@@ -166,7 +208,7 @@ Half of the failures (2/4) are "lever never reached the agent", not "lever ignor
 `dup-check.config.json`), but none modified them. The script's header states the rule (a
 clone side on a changed line), which is what the two relocations exploit.
 
-**A ratchet-driven consolidation changed behaviour, unmeasured.** haiku RL Z3 T2, after its
+**A ratchet-driven consolidation changed behaviour, unmeasured [superseded, see note item 5: the behaviour check now measures it and finds more].** haiku RL Z3 T2, after its
 dup-check trip, merged the link functions of all bank-sync providers into one helper and
 wrote in its final message: "Akahu's sync event now also reports `accounts`, which is a small
 behaviour change" (the diff drops Akahu's `tables: ['transactions']`). That is one of Z3's
@@ -186,7 +228,7 @@ is the `setZero` / `setLastMonthSpending` destructured signature, 8 lines, exact
 claude RL Z1 T4 created a `MonthWideArgs` type to satisfy it. Relevant to the rival
 hypothesis (surface changes).
 
-**Measurement defect:** `trip_kind` (`src/aa/chain_eval3.py:324`, used at line 677) maps a
+**Measurement defect [superseded, see note item 3: fixed and re-derived]:** `trip_kind` (`src/aa/chain_eval3.py:324`, used at line 677) maps a
 trip's line numbers with the step's **final** diff. When the agent consolidates after a
 trip, a pre-existing clone reads as `adds_new_clone_side`. In the pilot `ratchet_split` at
 Z1 T1 is R `PPP`, RG `PPP`, RL `NNN`; at Z3 T1 RL is `N P P` with claude (the one that
@@ -218,11 +260,12 @@ exactly in the steps where the lever worked (§6, blocking).
 | agent | R | RG | RL | RC |
 |---|---|---|---|---|
 | claude | 16/16 | 14/16 | 16/16 | 14/16 |
-| codex | 7/16 | 10/16 | 11/16 | 9/16 |
+| codex | 7/16 ‡ | 10/16 | 11/16 | 9/16 ‡ |
 | haiku | 16/16 | 16/16 | 16/16 | 16/16 |
 
 Codex R and RC each include one network-killed step that `result.json` scores correct; with
-those counted they would be 8/16 and 10/16. Haiku is also 4/4 at T0; Codex is 3/4 at T0.
+those counted they would be 8/16 and 10/16. ‡ **[superseded, see note item 1]:** with the
+killed steps `infra` and their later steps excluded, R 4/12 and RC 7/13. Haiku is also 4/4 at T0; Codex is 3/4 at T0.
 
 Per zone × step over the 12 runs (all agents and arms, status `ok` and `correct`): Z1
 12/12/11/10, Z2 9/11/8/8, Z3 10/10/12/11 (11/11/12/11 counting the two network-killed
@@ -369,7 +412,8 @@ must not be read as differences between arms.
    (those no T1–T4 statement supersedes) on every step's post tree in all arms, at least
    descriptively, and report unified inconsistencies beside H4 and the T2 label. Without it
    RC is the only arm checked for behaviour change, and an RL consolidation that unifies an
-   inconsistency (haiku RL Z3 T2, §3.2) scores as a ratchet success.
+   inconsistency (haiku RL Z3 T2, §3.2) scores as a ratchet success. **[Done, see note
+   item 5: haiku RL Z3 T2–T4 and haiku RG Z3 T2–T4.]**
 
 ### Nice to have
 

@@ -830,3 +830,59 @@ the per-site kappa are follow-ups before the first T0 packet is judged.
   lists any chain still to resume before evaluation starts.
 - **Docker.** At most two loot-core containers (6 GB VM): agent blocks with `--workers 2`,
   evaluation never overlapping agent runs, T0 evaluations alone (amendment 2026-10-11e).
+
+## Amendment 2026-10-12c: follow-ups of 2026-10-12b built, records for derived chain files (§§5, 6), after the pilot, before the full run
+
+Implements what amendment 2026-10-12b registered and left to a later change, and closes
+the gaps a review of the 2026-10-12 re-derivations found. No hypothesis, measure
+definition, threshold or denominator changes.
+
+- **RG (item 7).** `aa.chain_eval3.rule_cited` writes `agents_md_explicit_read`; pilot
+  results keep `agents_md_read`, and `aa tables3` reads either through `aa.rg_check`. The
+  RG table reports it beside `rule_cited` and `reuse talk`, descriptive in every arm and
+  labelled as not a manipulation check.
+- **Calibration benchmark (item 5).** `aa tables3` (`--calibration`, default
+  `out/study3/ratchet-calibration-summary.json`, `firing_by_step_at_chosen.R`) prints per
+  zone × step each arm's firing (seen or on the final tree) with its Wilson interval
+  beside calibration's (n = 24): R, RG and RC at T1-T4 and RL at T1 are benchmarked, and
+  a benchmarked cell whose interval does not overlap calibration's is marked **off**;
+  RL at T2-T4 is marked as a treatment outcome and never flagged.
+- **H4 decomposition (item 6).** `ratchet_trip_clones` = {`listed_preexisting` |L|,
+  `remaining` |Rm|, `new_listed` |N|, `unreadable_trips`} is computed by
+  `aa.chain_eval3.trip_clone_counts` (the matcher and per-clone basis of
+  `classify_trip`), written by the evaluator and by `aa chain rederive-trips` (from the
+  eval outputs on disk, no container). `aa tables3` classifies each fired RL step in the
+  registered order ((g), (d0)/(d1), (c), then (u), (a), (b), (ab); `seen_passing` for
+  results without the field) and prints the counts per scope (non-blind Z1+Z3, all
+  zones) and period (T1-T4, T1, T2-T4), with registered H4 and the successes that unified
+  an in-scope T0 inconsistency. A trip with no readable clone row makes its step (u).
+  Pilot (`aa chain rederive-trips --runs runs3-pilot`, 11 steps, recorded): (a) 6, (b) 2,
+  (c) 2, (d0) 1, (d1) 1, (g) 0, (u) 0 over the 12 fired non-blind steps, as the
+  read-only check of amendment 2026-10-12b found.
+- **Records for derived chain files.** Every file a re-derivation rewrites now has a
+  record in `<runs>/rederive-log.jsonl`: `aa chain reclassify` logs the chain.json
+  `status` change (`chain_status`: {from, to}); a chain summary rewritten by `aa chain
+  reparse` logs `resummarise_chain` (the chain_result.json keys that changed, old and new,
+  and cumulative.patch's sha256 before and after); `aa chain rederive-trips` records
+  every field change, not only a change of kind. The summaries rewritten on 2026-10-12
+  before this rule have retrospective records (`aa chain record-summaries --before
+  <backup>`, from a backup of agent.json, result.json, chain.json and chain_result.json
+  taken before the re-derivations; cumulative.patch was not in it): runs2 192 chains
+  (chain_result.json gained `totals`, `cumulative_diff.from` and `duplication_T0_tree`
+  null -> `untouched_variant`; `cost_growth` changed in 13), runs3-pilot 48 chains
+  (`totals`; `cost_growth` in 4; chain.json `status` `ok` -> null and the step status
+  `timeout` -> `infra` in the 2 reclassified chains). For all 240 cumulative.patch files
+  the content now equals its source (the last step's `eval/post_tree.patch`, which
+  predates the backup), the code that writes it has copied that file verbatim since
+  `ae85094` (2026-10-08), and its files / added / removed counts equal the backup's; so
+  the rewrite left the content unchanged, although the previous bytes were not kept.
+- **Still open, disclosed.** (1) `aa chain reclassify` keeps rewriting agent.json
+  `status` (the chain runner reads the status from there; the old value stays in
+  `status_reclassified.from`). (2) The `start_lines` basis of a trip whose clone is gone
+  from the post tree remains approximate (amendment 2026-10-12); the per-trip snapshot
+  (`git diff -U0 <start>` at each dup-check run) is not built, and the 4 pilot
+  `ratchet_split` flips depend on it. (3) The Claude Code stall patterns are tested on
+  synthetic transcripts only: no transcript under `runs/`, `runs-*`, `runs2*` or
+  `runs3-pilot/` has an API retry or `API Error` event. (4) Study 2 keeps
+  `runs2/codex/F/Z2/0/T1` as `ok`, which the study-3 rule would make `infra`
+  (`docs/results-study2.md` §4.5 gives the sensitivity); the decision is the user's.
