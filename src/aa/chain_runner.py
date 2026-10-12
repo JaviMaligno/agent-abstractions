@@ -73,7 +73,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from aa import config, runner
-from aa.agents import detect_contamination, parse_stream
+from aa.agents import detect_contamination, parse_stream, transport_stalled
 from aa.chains import Chain, T0_ID, load_arm_chain
 
 RUNS2 = config.ROOT / os.environ.get("AA_RUNS2_DIR", "runs2")
@@ -476,7 +476,8 @@ def _run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int, cdir:
     lines = transcript.read_text(errors="replace").splitlines() if transcript.exists() else []
     usage, outcome = parse_stream(agent, lines)
     status = runner.classify_setup((out / "setup_ok").exists(), docker_rc) \
-        or runner.classify_status(outcome, exit_code, usage, turn_limit)
+        or runner.classify_status(outcome, exit_code, usage, turn_limit,
+                                  stalled=transport_stalled(agent, lines))
     start_tree = _read_text(out / "start_tree")
     expected = plan["expected_start_tree"]
     carry_exact = None if expected is None or start_tree is None else start_tree == expected
@@ -597,6 +598,42 @@ def run_chain(agent: str, cond: str, zone: str, chain_idx: int,
             return ChainResult(st, last)
     _write_chain_json(cdir, agent, cond, chain, chain_idx, study)
     return ChainResult("ok", last)
+
+
+def resume_plan(cdir: Path, step_ids: Iterable[str]) -> dict:
+    """What :func:`run_chain` would do with this chain dir, without running anything:
+    ``resume_from`` (the first step that is not carried: missing, ``infra``,
+    ``infra_exhausted``, ``harness_error``; None when the chain is complete or stopped at a
+    ``setup_error``), its current ``status`` and ``discard`` (the later step dirs that
+    exist and that the re-run removes, since they were built on the old tree)."""
+    ids = list(step_ids)
+    for k, sid in enumerate(ids):
+        st = runner.read_status(cdir / sid)
+        if st in CARRIED:
+            continue
+        if st == "setup_error":
+            return {"resume_from": None, "status": st, "stopped_at": sid, "discard": []}
+        return {"resume_from": sid, "status": st,
+                "discard": [later for later in ids[k + 1:] if (cdir / later).exists()]}
+    return {"resume_from": None, "status": "ok", "discard": []}
+
+
+def plan_all_chains(agent: str, conds: Iterable[str], zones: Iterable[str],
+                    chains: Iterable[int], runs_root: Path | None = None,
+                    tasks_root: Path | None = None, study: int | None = None,
+                    t0_root: Path | None = None) -> list[tuple[ChainJob, dict]]:
+    """``aa chain run --dry-run``: the scheduler's queue with each chain's
+    :func:`resume_plan`, in dispatch order."""
+    conds = list(conds)
+    study = study_of(conds, study)
+    runs_root = runs_root or STUDY_RUNS[study]
+    q = (build_chain_queue3 if study == 3 else build_chain_queue)(agent, conds, zones, chains)
+    out = []
+    for j in q:
+        chain = load_arm_chain(j.zone, j.cond, tasks_root, t0_root)
+        out.append((j, resume_plan(chain_dir(j.agent, j.cond, j.zone, j.chain_idx, runs_root),
+                                   chain.step_ids)))
+    return out
 
 
 # --------------------------------------------------------------------------- scheduler

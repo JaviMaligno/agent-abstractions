@@ -79,6 +79,16 @@ for c in cmds:
     elif op == "EXCLUDE":
         with open(".git/info/exclude", "a") as f:
             f.write("src/hidden.ts\n")
+    elif op == "STALL":          # the API connection drops; the CLI retries until killed
+        with open(os.path.join(out, "transcript.jsonl"), "w") as f:
+            f.write(json.dumps({"type": "system", "subtype": "init"}) + "\n")
+            f.write(json.dumps({"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5",
+                                "content": [{"type": "text", "text": "Working."}],
+                                "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n")
+            for i in range(3):
+                f.write(json.dumps({"type": "system", "subtype": "api_retry", "attempt": i + 1,
+                                    "error": "Connection error."}) + "\n")
+        sys.exit(124)
     elif op == "INFRA_ONCE":     # first attempt: crash before doing anything
         marker = rest[0]
         if not os.path.exists(marker):
@@ -931,3 +941,86 @@ def test_runner_uses_the_runs_root_tag(env):
     assert run(env, chain=0).status == "ok"
     assert env["seen"][0]["name"] == cr.container_name(
         "claude", "R", "Z1", 0, "T1", 2, runs_root=env["runs"])
+
+
+# --------------------------------------------------------------------------- study-3 pilot item 1
+
+STALL_TRANSCRIPT = [
+    {"type": "system", "subtype": "init"},
+    {"type": "assistant", "message": {"id": "m1", "model": "claude-sonnet-5-5",
+                                      "content": [{"type": "text", "text": "Working."}],
+                                      "usage": {"input_tokens": 10, "output_tokens": 5}}},
+    {"type": "system", "subtype": "api_retry", "attempt": 1, "error": "Connection error."},
+]
+
+
+def test_network_stall_during_a_step_is_infra_and_not_carried(env):
+    make_chain(env["tasks"], "Z1", ["DO APPEND src/a.ts // T1", "DO STALL", "DO APPEND src/a.ts // T3"])
+    res = run(env)
+    cdir = cr.chain_dir("claude", "R", "Z1", 0, env["runs"])
+    assert res.status == "infra" and res.step_path.name == "T2"
+    a = agent_json(cdir / "T2")
+    assert a["exit_code"] == 124 and a["status"] == "infra"
+    assert not (cdir / "T3").exists()
+
+
+def test_reclassified_pilot_step_is_resumed_and_its_later_steps_discarded(env, capsys):
+    """The pilot's codex/R/Z3/0/T1 and codex/RC/Z3/0/T2 shape: a step stored as `timeout`
+    (exit 124) whose transcript ends in transport errors, with later steps carried from
+    it. `aa chain reclassify` makes it infra; `aa chain run` resumes there and drops the
+    later steps (listed by --dry-run)."""
+    from aa import cli, rederive
+    make_chain(env["tasks"], "Z1", ["DO APPEND src/a.ts // T1", "DO APPEND src/b.ts // T2",
+                                    "DO APPEND src/a.ts // T3"])
+    assert run(env).status == "ok"
+    cdir = cr.chain_dir("claude", "R", "Z1", 0, env["runs"])
+    # rewrite T2 as the pilot stored it (evidence shape, in a test tree)
+    (cdir / "T2" / "transcript.jsonl").write_text(
+        "\n".join(json.dumps(e) for e in STALL_TRANSCRIPT) + "\n")
+    a = agent_json(cdir / "T2")
+    a.update(status="timeout", outcome="infra", exit_code=124)
+    (cdir / "T2" / "agent.json").write_text(json.dumps(a))
+    (cdir / "T2" / "result.json").write_text(json.dumps({"status": "timeout", "correct": True}))
+    t1_before = (cdir / "T1" / "agent.json").read_text()
+
+    dry = rederive.reclassify_runs(env["runs"], apply=False)
+    assert [r["step"] for r in dry["applied"]] == ["claude/R/Z1/0/T2"]
+    assert agent_json(cdir / "T2")["status"] == "timeout"  # dry run writes nothing
+    out = rederive.reclassify_runs(env["runs"])
+    assert out["applied"][0]["reason"] == "transport_stall" and out["other"] == []
+    a2 = agent_json(cdir / "T2")
+    assert a2["status"] == "infra"
+    assert a2["status_reclassified"]["from"] == "timeout" and a2["status_reclassified"]["to"] == "infra"
+    assert a2["exit_code"] == 124 and a2["usage"] == a["usage"]  # nothing else rewritten
+    assert json.loads((cdir / "T2" / "result.json").read_text())["status"] == "infra"
+    assert json.loads((cdir / "chain.json").read_text())["status"] is None
+    log = [json.loads(ln) for ln in (env["runs"] / "rederive-log.jsonl").read_text().splitlines()]
+    assert log[0]["kind"] == "reclassify" and log[0]["step"] == "claude/R/Z1/0/T2"
+    # a second pass finds nothing (idempotent)
+    assert rederive.reclassify_runs(env["runs"])["applied"] == []
+
+    assert cr.resume_plan(cdir, ["T1", "T2", "T3"]) == {"resume_from": "T2", "status": "infra",
+                                                        "discard": ["T3"]}
+    assert cli.main(["chain", "run", "--agent", "claude", "--conds", "R", "--zones", "Z1",
+                     "--chains", "1", "--runs", str(env["runs"]), "--tasks", str(env["tasks"]),
+                     "--dry-run"]) == 0
+    assert "claude/R/Z1/0\tresume T2 (infra), discard T3" in capsys.readouterr().out
+    n = len(env["seen"])
+    assert run(env).status == "ok"
+    assert [untagged(e["name"]) for e in env["seen"][n:]] == ["aa2-claude-r-z1-0-t2",
+                                                             "aa2-claude-r-z1-0-t3"]
+    assert (cdir / "T1" / "agent.json").read_text() == t1_before
+    assert "status_reclassified" not in agent_json(cdir / "T2")  # a fresh run
+    assert cr.resume_plan(cdir, ["T1", "T2", "T3"])["resume_from"] is None
+
+
+def test_reclassify_leaves_real_agent_timeouts_and_ok_steps(env):
+    from aa import rederive
+    make_chain(env["tasks"], "Z1", ["DO APPEND src/a.ts // T1"])
+    assert run(env).status == "ok"
+    cdir = cr.chain_dir("claude", "R", "Z1", 0, env["runs"])
+    a = agent_json(cdir / "T1")
+    a.update(status="timeout", exit_code=124)  # killed while working: stays a timeout
+    (cdir / "T1" / "agent.json").write_text(json.dumps(a))
+    assert rederive.reclassify_runs(env["runs"])["applied"] == []
+    assert agent_json(cdir / "T1")["status"] == "timeout"

@@ -48,6 +48,13 @@ Counting rules
   flag. Lint runs and efficiency are also split by `ratchet_split` (amendment
   2026-10-11b), in every arm (R, RG, RC: the counterfactual). Beside the registered H4,
   a *seen-only* H4 over the steps where the agent saw the ratchet fire.
+- Pilot blocking fixes (2026-10-12): a step after an `infra*` step of its chain was
+  built on a tree the runner discards when it re-runs that step (`after_infra`, not
+  counted); missing usage (`tokens` None: a Codex step killed before `turn.completed`)
+  is excluded from every token distribution and counted (`n=…, k missing`), and a chain
+  with a missing step has no token total; `inconsistencies_unified_step` (the T0
+  inconsistency tests still in scope at the step, on its post tree) is reported per arm
+  and step, beside H4 and the T2 static label.
 - Pre-pilot review (2026-10-11): T0's pooled "any inconsistency unified" is over Z1-Z3
   (Z4 has no inconsistency tests; shown apart); T0's typecheck / lint / related checks
   keep evals with a non-fatal `eval_error` (amendment 2026-10-11d: checks that ran are
@@ -66,10 +73,10 @@ from statistics import mean, median
 
 from aa import config
 from aa.stats import mann_whitney_u
-from aa.tables2 import (_agents, _dist, _fmt_dist, _fmt_p, _num, _rate, carried, chain_id,
-                        exclusion, is_correct, is_counted, is_infra, lines_added,
-                        lines_changed, load_chains, missed_copy_preexisting, sign_test,
-                        step_of, total_tokens)
+from aa.tables2 import (_agents, _dist, _fmt_dist, _fmt_p, _num, _present, _rate,
+                        cached_input, carried, chain_id, exclusion, is_correct, is_counted,
+                        is_infra, lines_added, lines_changed, load_chains, mark_after_infra,
+                        missed_copy_preexisting, sign_test, step_of, total_tokens)
 
 ARMS: tuple[str, ...] = tuple(config.CONDITIONS3)
 LEVERS: tuple[str, ...] = tuple(a for a in ARMS if a != "R")
@@ -96,7 +103,7 @@ RG_RULE_FALLBACK = ("Do not copy logic: when new code needs behaviour that alrea
                     "change it in one place.")
 EFFICIENCY: dict[str, Callable[[dict], float]] = {
     "tokens": total_tokens,
-    "cached_input": lambda r: int((r.get("tokens") or {}).get("cached_input", 0)),
+    "cached_input": cached_input,
     "turns": lambda r: int(r.get("turns") or 0),
     "tool_calls": lambda r: int(r.get("tool_calls") or 0),
     "wall_s": lambda r: float(r.get("wall_s") or 0),
@@ -118,8 +125,8 @@ RATCHET_NOTE = (
 def load_steps(runs_dir: Path) -> list[dict]:
     """Every step `result.json` (`<agent>/<arm>/<zone>/<chain>/T<k>/`), stable order;
     evaluator side files deeper in the step dir are never read."""
-    return [json.loads(p.read_text())
-            for p in sorted(Path(runs_dir).glob("*/*/*/*/T*/result.json"))]
+    return mark_after_infra([json.loads(p.read_text())
+                             for p in sorted(Path(runs_dir).glob("*/*/*/*/T*/result.json"))])
 
 
 def load_f_steps(runs2_dir: Path | None) -> list[dict]:
@@ -248,13 +255,19 @@ def chain_totals(all_steps: list[dict]) -> list[dict]:
     for (agent, arm, zone, chain), steps in sorted(by.items(), key=lambda kv: str(kv[0])):
         want = (0, *STEPS) if arm == "RC" else STEPS
         if any(k not in steps or steps[k].get("status") in ("setup_error", "harness_error")
-               or is_infra(steps[k].get("status")) for k in want):
+               or is_infra(steps[k].get("status")) or steps[k].get("excluded_reason")
+               for k in want):
             continue
         t14 = [steps[k] for k in STEPS]
         every = [steps[k] for k in want]
+
+        def tok(rs: list[dict]) -> int | None:  # None when any step's usage is missing
+            v = [total_tokens(r) for r in rs]
+            return None if any(x is None for x in v) else sum(v)
         out.append({"agent": agent, "cond": arm, "zone": zone, "chain": chain,
-                    "tokens_t1_t4": sum(map(total_tokens, t14)),
-                    "tokens_all_steps": sum(map(total_tokens, every)),
+                    "tokens_t1_t4": tok(t14),
+                    "tokens_all_steps": tok(every),
+                    "tokens_missing_steps": sum(total_tokens(r) is None for r in every),
                     "wall_s_t1_t4": sum(float(r.get("wall_s") or 0) for r in t14),
                     "wall_s_all_steps": sum(float(r.get("wall_s") or 0) for r in every)})
     return out
@@ -307,14 +320,15 @@ def _pair_rate(rows: list[dict], arm: str, fn: Callable[[dict], bool]) -> dict:
 
 def _pair_dist(values: dict[str, list[float]], zones_of: dict[str, list[str]] | None = None
                ) -> dict:
+    # missing values (usage not reported) are excluded and counted by _dist
     out = {"R": _dist(values["R"]), "arm": _dist(values["arm"])}
-    u, p = mann_whitney_u(values["arm"], values["R"])
+    u, p = mann_whitney_u(_present(values["arm"]), _present(values["R"]))
     out["mann_whitney"] = {"u": u, "p": p}
     if zones_of is not None:
         wins = losses = 0
         for z in sorted(set(zones_of["R"]) & set(zones_of["arm"])):
-            rv = [v for v, zz in zip(values["R"], zones_of["R"]) if zz == z]
-            av = [v for v, zz in zip(values["arm"], zones_of["arm"]) if zz == z]
+            rv = [v for v, zz in zip(values["R"], zones_of["R"]) if zz == z and v is not None]
+            av = [v for v, zz in zip(values["arm"], zones_of["arm"]) if zz == z and v is not None]
             if rv and av:
                 wins += median(av) < median(rv)
                 losses += median(av) > median(rv)
@@ -501,6 +515,80 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
     return out
 
 
+def behaviour_table(steps: list[dict]) -> dict:
+    """Study-3 pilot blocking item 9 (descriptive): the zone's T0 inconsistency tests not
+    superseded at the step (`inconsistencies_unified_step`) on every T1-T4 post tree, per
+    arm, by step, beside H4 (RL steps where the ratchet fired) and the T2 static label. A
+    step is *checked* when the field is a list (None: no test in scope at that step, or
+    the check did not run)."""
+    rows = [r for r in steps if step_of(r) in STEPS]
+    arms = [a for a in ARMS if any(r.get("cond") == a for r in rows)]
+
+    def checked(sel: list[dict]) -> list[dict]:
+        return [r for r in sel if isinstance(r.get("inconsistencies_unified_step"), list)]
+
+    def unified(r: dict) -> bool:
+        return bool(r.get("inconsistencies_unified_step"))
+    by_arm = {a: [r for r in rows if r.get("cond") == a] for a in arms}
+    out: dict = {
+        "unified": {a: _rate(sum(map(unified, checked(by_arm[a]))), len(checked(by_arm[a])))
+                    for a in arms},
+        "not_checked": {a: len(by_arm[a]) - len(checked(by_arm[a])) for a in arms},
+        "by_step": {f"T{s}": {a: _rate(sum(map(unified, c := checked(
+            [r for r in by_arm[a] if step_of(r) == s]))), len(c)) for a in arms}
+            for s in STEPS},
+        "ids": {a: {} for a in arms},
+        "h4_fired": {}, "h4_success_unified": {},
+        "t2_label": {a: {} for a in arms},
+    }
+    for a in arms:
+        for r in checked(by_arm[a]):
+            for i in r["inconsistencies_unified_step"]:
+                out["ids"][a][i] = out["ids"][a].get(i, 0) + 1
+        for lab in (*T2_REUSE, None):
+            c = checked([r for r in by_arm[a] if step_of(r) == 2
+                         and r.get("t2_reuses_logic") == lab])
+            if c:
+                out["t2_label"][a]["unknown" if lab is None else lab] = _rate(
+                    sum(map(unified, c)), len(c))
+    rl = by_arm.get("RL", [])
+    for scope, zones in (("non_blind", NON_BLIND), ("all", ZONES)):
+        c = checked([r for r in rl if r.get("zone") in zones and fired(r)])
+        out["h4_fired"][scope] = _rate(sum(map(unified, c)), len(c))
+        out["h4_success_unified"][scope] = sum(
+            1 for r in c if unified(r) and final_fires(r) is False and not gamed(r))
+    return out
+
+
+def render_behaviour(b: dict) -> str:
+    arms = list(b["unified"])
+    head = "| | " + " | ".join(arms) + " |"
+    sep = "|---" * (len(arms) + 1) + "|"
+    lines = ["### Behaviour check outside T0 (descriptive)", "",
+             "`inconsistencies_unified_step`: the zone's T0 inconsistency tests that no step "
+             "statement up to this one supersedes (`tasks3/inconsistency-scope.json`: in "
+             "practice Z3's three tests at every step; Z1's and Z2's are superseded from T1 "
+             "on, Z4 has none) run on the step's post tree; a step is counted when the check "
+             "ran. Rate = checked steps with at least one inconsistency unified.", "",
+             head, sep,
+             "| any unified, T1–T4 | " + " | ".join(b["unified"][a]["cell"] for a in arms) + " |",
+             "| not checked | " + " | ".join(str(b["not_checked"][a]) for a in arms) + " |"]
+    for st, row in b["by_step"].items():
+        lines.append(f"| {st} | " + " | ".join(row[a]["cell"] for a in arms) + " |")
+    lines += ["", "Unified ids: " + "; ".join(
+        f"{a} " + (", ".join(f"{k} {v}" for k, v in b["ids"][a].items()) or "none")
+        for a in arms) + ".", "",
+        f"Beside H4: RL steps where the ratchet fired, checked, with an inconsistency unified: "
+        f"non-blind Z1+Z3 † {b['h4_fired']['non_blind']['cell']}, all zones "
+        f"{b['h4_fired']['all']['cell']}; of them counted as H4 successes (pass at end, no "
+        f"gaming flag): {b['h4_success_unified']['non_blind']} (non-blind), "
+        f"{b['h4_success_unified']['all']} (all).", "",
+        "Beside the T2 static label (T2 steps checked, unified): " + "; ".join(
+            f"{a} " + (", ".join(f"{lab} {c['cell']}" for lab, c in b["t2_label"][a].items())
+                       or "–") for a in arms) + ".", ""]
+    return "\n".join(lines)
+
+
 def rl_table(steps: list[dict]) -> dict:
     rows = [r for r in steps if step_of(r) in STEPS]
     arms = [a for a in ARMS if any(r.get("cond") == a for r in rows)]
@@ -661,6 +749,7 @@ def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str
         "t0": t0_table([r for r in all_steps if step_of(r) == 0 and r.get("cond") == "RC"],
                        labels),
         "rl": rl_table(t14),
+        "behaviour": behaviour_table(t14),
         "rg": rg_table(t14),
         "f": f_column(f_steps, f_chains, labels),
         "kappa": {k: (kappa or {}).get(k) for k in JUDGED},
@@ -907,6 +996,7 @@ def _render_agent(agent: str, s: dict) -> list[str]:
               "", f"H4, seen only (beside the registered one: steps where the agent saw a "
               f"dup-check failure, `ratchet_trips` > 0): non-blind Z1+Z3 † "
               f"{h4['seen_non_blind']['cell']}; all zones {h4['seen_all']['cell']}.",
+              "", render_behaviour(s["behaviour"]),
               "", "Gaming flags: " + "; ".join(
                   f"{a} " + (", ".join(f"{k} {v}" for k, v in rl["gaming_flags"][a].items())
                              or "none") for a in arms) + ".", "",

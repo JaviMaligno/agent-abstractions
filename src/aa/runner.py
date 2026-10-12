@@ -35,7 +35,7 @@ from pathlib import Path
 
 from aa import config
 from aa.agents import (BLOCKED_HOSTS, Outcome, Usage, detect_contamination, parse_stream,
-                       task_refs)
+                       task_refs, transport_stalled)
 
 DOCKERFILE = config.ROOT / "substrate" / "docker" / "Dockerfile"
 INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
@@ -268,13 +268,28 @@ def run_dir(agent: str, cond: str, task_id: str, pass_idx: int) -> Path:
     return config.RUNS / agent / cond / task_id / str(pass_idx)
 
 
+def no_agent_activity(usage: Usage) -> bool:
+    """No turn, no tool call and no token reported (missing tokens count as none)."""
+    return not usage.turns and not usage.tool_calls and not usage.input_tokens \
+        and not usage.output_tokens
+
+
 def classify_status(outcome: Outcome, exit_code: int | None, usage: Usage,
-                    turn_limit: int = config.TURN_LIMIT) -> str:
-    """Final run status from the parsed stream plus the agent's exit code."""
+                    turn_limit: int = config.TURN_LIMIT, stalled: bool = False) -> str:
+    """Final run status from the parsed stream plus the agent's exit code.
+
+    ``stalled`` (:func:`aa.agents.transport_stalled`: the transcript ends in transport
+    errors with no agent progress after them) is ``infra`` whatever the exit code, and
+    so is a wall-clock kill with no agent activity at all (study-3 pilot, blocking
+    item 1: a network outage is re-run, never carried as an agent timeout). Codex
+    reports tokens only at ``turn.completed``, so missing usage alone is not "no
+    activity" (a Codex step killed while it worked has tool calls and turns)."""
+    if stalled:
+        return "infra"
     # A wall-clock kill truncates the stream (the parser then says infra), so
-    # exit 124 takes precedence.
+    # exit 124 takes precedence over the parsed outcome.
     if exit_code == 124:
-        return "timeout"
+        return "infra" if no_agent_activity(usage) else "timeout"
     if outcome == "infra":
         return "infra"
     if outcome == "timeout" or usage.turns >= turn_limit:
@@ -366,7 +381,7 @@ def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: i
     lines = transcript.read_text(errors="replace").splitlines() if transcript.exists() else []
     usage, outcome = parse_stream(agent, lines)
     status = classify_setup((out / "setup_ok").exists(), docker_rc) \
-        or classify_status(outcome, exit_code, usage)
+        or classify_status(outcome, exit_code, usage, stalled=transport_stalled(agent, lines))
     hits = detect_contamination(agent, lines, task_refs(task_meta(task_id, tasks_root)))
     _write_agent_json(out, base | {
         "status": status, "outcome": outcome, "exit_code": exit_code,

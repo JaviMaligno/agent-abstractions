@@ -1146,8 +1146,10 @@ def test_rc_chain_summary_keeps_t1_t4_apart_from_t0(tmp_path):
     assert out["duplication_T0_tree"] == "agent_t0_post"
     assert out["duplication"]["start"]["clones"] == 5 and out["duplication"]["T0"]["clones"] == 1
     assert out["cost_growth"]["t1_tokens"] == 110          # T1..T4 only
-    assert out["totals"]["t1_tn"] == {"tokens": 1040, "wall_s": 240.0, "steps": 4}
-    assert out["totals"]["all_steps"] == {"tokens": 2030, "wall_s": 840.0, "steps": 5}
+    assert out["totals"]["t1_tn"] == {"tokens": 1040, "wall_s": 240.0, "steps": 4,
+                                      "tokens_missing_steps": 0}
+    assert out["totals"]["all_steps"] == {"tokens": 2030, "wall_s": 840.0, "steps": 5,
+                                          "tokens_missing_steps": 0}
     assert out["cumulative_diff"]["from"] == "T0"
     assert (cdir / "cumulative.patch").read_text() == "T0..T4\n"
 

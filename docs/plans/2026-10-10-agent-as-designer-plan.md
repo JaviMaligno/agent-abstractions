@@ -198,3 +198,14 @@ from its T0 tree; T0..T4 secondary; T0 packets with `sites.json`), `work/review3
   login left (`--min-codex-auth-hours`), and the scheduler stops dispatching (status
   `auth_expired`, no infra attempts spent) when < 2 h remain. Re-login before the full run
   if it could end within 24 h of expiry.
+
+- Note (2026-10-12, pilot blocking items 1-4 and 9; spec amendment 2026-10-12): network
+  stalls are `infra` (`aa chain reclassify`, `aa chain run --dry-run`), Claude usage is
+  summed over every `result` and Codex usage is missing without `turn.completed`
+  (`aa chain reparse`), RL trips are classified against the start tree as at the trip
+  (`aa chain rederive-trips`), and the in-scope T0 inconsistency tests run on every T1-T4
+  post tree (`tasks3/inconsistency-scope.json`, `aa chain scope-sanity`, `aa chain
+  behaviour-check`). Before the full run, re-run the two reclassified pilot Codex chains
+  (`aa chain run --agent codex --study 3 --pilot --chains 1` resumes `R/Z3/0` at T1 and
+  `RC/Z3/0` at T2, discarding their later steps) only if the pilot tables are to be
+  completed; the full run uses the fixed runner and evaluator directly.

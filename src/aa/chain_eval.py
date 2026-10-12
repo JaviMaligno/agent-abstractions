@@ -352,7 +352,8 @@ def carry_plan(step_dir: Path, meta: dict, index: int) -> dict:
 def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests: list[str],
                       zone_files: list[str], static_checks: bool = True,
                       zone_dirs: list[str] | None = None, study3: bool = False,
-                      t0: bool = False, tests: bool = True) -> str:
+                      t0: bool = False, tests: bool = True,
+                      scope_tests: Iterable[str] = (), behaviour_only: bool = False) -> str:
     """Bash run inside the eval container. Mounts: /chain (ro, the chain dir: every
     step's diff.patch / tree.tar), /checker (ro, substrate/checker), /out (rw; staged
     hidden tests in /out/hidden_src). ``plan``: :func:`carry_plan`. ``agent_tree``:
@@ -366,9 +367,18 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     scans the ratchet on the start and post trees and dumps the post tree's zone files;
     ``t0`` (RC's T0, needs /probe) replaces the static checks and the vitest pass by
     ``aa chain t0-reference``'s checks (``hidden_tests`` = the zone's T0 tests, may be
-    empty); ``tests=False`` stops after the static checks (no vitest, no probe)."""
+    empty); ``tests=False`` stops after the static checks (no vitest, no probe).
+
+    ``scope_tests`` (study-3 pilot, blocking item 9): the zone's T0 inconsistency test
+    files whose tests this step must still pass, staged (from /out/hidden_src) after the
+    hidden tests ran and run on their own (/out/scope_tests.json, /out/scope_rc).
+    ``behaviour_only``: only rebuild the post tree and run ``scope_tests`` (the
+    behaviour check re-derived on an evaluated step: no jscpd, ratchet, lint, typecheck
+    or hidden tests)."""
     from aa import chain_eval3 as ce3
     study3 = study3 or t0
+    scope_tests = list(scope_tests)
+    full = not behaviour_only
     q = shlex.quote
     if zone_dirs is None:
         zone_dirs = sorted({f.rsplit("/", 1)[0] for f in zone_files if "/" in f})
@@ -395,9 +405,9 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         "{ git add -A && git write-tree > /out/start_tree "
         f"&& git diff --cached --binary HEAD > /out/{PRE_IMAGE}; }} 2>> /out/apply.log "
         "|| { echo pre_image > /out/eval_error; exit 0; }",
-        *(ce3.start_commit_lines() if study3 else ()),
-        *_jscpd_lines(zone_files, "jscpd_pre", zone_dirs),
-        *(ce3.ratchet_scan_lines("start") if study3 else ()),
+        *(ce3.start_commit_lines() if study3 and full else ()),
+        *(_jscpd_lines(zone_files, "jscpd_pre", zone_dirs) if full else ()),
+        *(ce3.ratchet_scan_lines("start") if study3 and full else ()),
     ]
     sd = f"/chain/{q(step_id)}"
     if agent_tree == "tar":
@@ -413,11 +423,13 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         f"&& git diff --cached --binary HEAD > /out/{POST_TREE} "
         f'&& git diff --binary "$(cat /out/start_tree)" "$(cat /out/post_tree)" > /out/{STEP_PATCH} '
         "&& git reset -q; } 2>> /out/apply.log || { echo post_tree > /out/eval_error; exit 0; }",
-        *_jscpd_lines(zone_files, "jscpd_post", zone_dirs),
+        *(_jscpd_lines(zone_files, "jscpd_post", zone_dirs) if full else ()),
     ]
-    if study3:
+    if study3 and full:
         lines += [*ce3.ratchet_scan_lines("post"), *ce3.zone_dump_lines()]
-    if t0:
+    if behaviour_only:
+        lines.append(f"cd {config.LOOT}")
+    elif t0:
         # aa chain t0-reference's checks, on the tree exactly as the agent left it
         lines += [*chain_tasks.t0_typecheck_lines(), *chain_tasks.t0_lint_lines(ce3.START_GIT_ENV),
                   ce3.related_files_line(), f"cd {config.LOOT}"]
@@ -462,9 +474,20 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     if t0:
         lines += [*(chain_tasks.t0_tests_lines(hidden_tests) if hidden_tests else ()),
                   *chain_tasks.t0_probe_lines()]
-    else:
+    elif full:
         lines += [f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
                   "echo $? > /out/vitest_rc"]
+    if scope_tests and not t0:
+        # the T0 inconsistency tests still in scope at this step, on their own
+        rel_scope = [t[len(config.LOOT) + 1:] for t in scope_tests]
+        scmd = " ".join(q(a) for a in vitest_clean_cmd("/out/scope_tests.json", rel_scope))
+        lines += [
+            f"( cd /work/actual && for t in {' '.join(q(t) for t in scope_tests)}; do "
+            f'rm -rf "$t" && mkdir -p "$(dirname "$t")" && cp /out/{HIDDEN_SRC}/"$t" "$t" '
+            "|| exit 1; done ) 2>> /out/apply.log || echo 1 > /out/scope_stage_error",
+            f"[ -f /out/scope_stage_error ] || {{ ENV=node timeout {STEP_TIMEOUT_S} {scmd} "
+            "> /out/scope_tests.log 2>&1; echo $? > /out/scope_rc; }",
+            f"rm -f {' '.join(q(r) for r in rel_scope)}"]
     lines += [f"echo done > /out/{CLEAN_DONE}", "echo done > /out/eval_done"]
     return "\n".join(lines) + "\n"
 
@@ -740,6 +763,55 @@ def _chain_value(v: Any) -> Any:
         return v
 
 
+USAGE_KEYS = ("input_tokens", "output_tokens", "cached_input_tokens", "turns", "tool_calls")
+
+
+def _opt_int(v: Any) -> int | None:
+    return None if v is None else int(v)
+
+
+def usage_fields(meta: dict, transcript: list[str]) -> dict[str, Any]:
+    """A step's efficiency fields for result.json: ``tokens`` ({input, output,
+    cached_input}, None when the stream never reported them: study-3 pilot, blocking
+    item 3), ``turns``, ``tool_calls``, ``usage_missing``, ``usage_source``.
+
+    Parsed from the transcript with the current parser (:func:`aa.agents.parse_stream`:
+    Claude usage summed over every ``result``, blocking item 2) when there is one, else
+    agent.json's ``usage`` as the runner recorded it. When the parse differs from the
+    runner's record, both are kept (``usage_reparsed``); agent.json is never rewritten."""
+    from dataclasses import asdict
+
+    from aa.agents import parse_stream
+    recorded = meta.get("usage") or {}
+    if transcript:
+        parsed = asdict(parse_stream(meta["agent"], transcript)[0])
+        source = "transcript"
+    else:
+        parsed = {k: recorded.get(k) for k in USAGE_KEYS}
+        source = "agent_json"
+    tokens = {"input": _opt_int(parsed.get("input_tokens")),
+              "output": _opt_int(parsed.get("output_tokens")),
+              "cached_input": _opt_int(parsed.get("cached_input_tokens"))}
+    out: dict[str, Any] = {
+        "tokens": tokens, "turns": int(parsed.get("turns") or 0),
+        "tool_calls": int(parsed.get("tool_calls") or 0),
+        "usage_missing": tokens["input"] is None or tokens["output"] is None,
+        "usage_source": source, "usage_reparsed": None}
+    if source == "transcript" and recorded and any(
+            recorded.get(k) != parsed.get(k) for k in USAGE_KEYS):
+        out["usage_reparsed"] = {"agent_json": {k: recorded.get(k) for k in USAGE_KEYS},
+                                 "parsed": {k: parsed.get(k) for k in USAGE_KEYS}}
+    return out
+
+
+def step_tokens(r: dict) -> int | None:
+    """Input + output tokens of a step result; None when missing."""
+    t = r.get("tokens") or {}
+    if t.get("input") is None or t.get("output") is None:
+        return None
+    return int(t["input"]) + int(t["output"])
+
+
 def _carried_text(chain_dir: Path | None, plan: dict | None) -> str:
     """The carried patches' text (for the test-infra flag of the pre-image)."""
     if chain_dir is None or not plan:
@@ -756,7 +828,6 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
     ``{"start": <start_tree>, "post": <post_tree>}`` as the runner recorded them."""
     agent, cond = meta["agent"], meta["cond"]
     step = chain.step(_step_id(meta["step"]))
-    usage = meta.get("usage") or {}
     status = meta.get("status")
     files = chain.files_for(cond)
     result: dict[str, Any] = {
@@ -774,10 +845,7 @@ def assemble_step_result(meta: dict, chain: Chain, diff_text: str, eval_dir: Pat
         "new_carried_defects": None,
         "test_status": None,
         "lint_ok": None, "typecheck_ok": None,
-        "tokens": {"input": int(usage.get("input_tokens") or 0),
-                   "output": int(usage.get("output_tokens") or 0),
-                   "cached_input": int(usage.get("cached_input_tokens") or 0)},
-        "turns": int(usage.get("turns") or 0), "tool_calls": int(usage.get("tool_calls") or 0),
+        **usage_fields(meta, transcript),
         "wall_s": meta.get("wall_s"),
         "diff": diff_stats(diff_text),
         "agent_touched_test_infra": touches_test_infra(diff_text),
@@ -962,12 +1030,18 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
             every_hidden: list[str] = []
             for s in chain.steps[:step.index]:
                 every_hidden += stage_hidden_tests(s.dir, s.hidden, meta["cond"], eval_dir)
+            scope_files: list[str] = []
+            if study3:  # pilot blocking item 9: T0 inconsistency tests still in scope
+                t0_task, in_scope = ce3.step_scope(chain.zone, step.id, t0_root)
+                if in_scope:
+                    scope_files = stage_hidden_tests(t0_task.dir, list(t0_task.hidden),
+                                                     meta["cond"], eval_dir)
             tar = not (step_dir / "diff_ok").exists() and (step_dir / "tree.tar").exists()
             script = chain_eval_script(step.id, plan, agent_tree="tar" if tar else "diff",
                                        hidden_tests=every_hidden,
                                        zone_files=chain.files_for(meta["cond"]),
                                        zone_dirs=chain.dirs_for(meta["cond"]),
-                                       study3=study3, tests=tests)
+                                       study3=study3, tests=tests, scope_tests=scope_files)
             argv = chain_eval_docker_argv(meta["cond"], step_dir, eval_dir, script, checker_dir)
         except (OSError, KeyError, ValueError) as exc:
             eval_error = f"setup:{type(exc).__name__}: {exc}"[:300]
@@ -993,6 +1067,10 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
         ce3.study3_fields(result, meta=meta, chain=chain, step=step, eval_dir=eval_dir,
                           diff_text=diff_text, transcript=transcript, sites=sites,
                           runner_trees=runner_trees)
+        if eval_dir is not None and tests and result.get("eval_error") is None:
+            _, in_scope = ce3.step_scope(chain.zone, step.id, t0_root)
+            result["inconsistencies_unified_step"], result["inconsistency_scope_detail"] = \
+                ce3.scope_outcome(eval_dir, in_scope)
     _write_json(step_dir / "result.json", result)
     return result
 
@@ -1062,10 +1140,9 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
     }
     t1, tn = results.get(first.id), results.get(last.id)
     if t1 and tn:
-        a = t1["tokens"]["input"] + t1["tokens"]["output"]
-        b = tn["tokens"]["input"] + tn["tokens"]["output"]
+        a, b = step_tokens(t1), step_tokens(tn)
         out["cost_growth"] = {"t1_tokens": a, "last_tokens": b,
-                              "ratio": round(b / a, 4) if a else None}
+                              "ratio": round(b / a, 4) if a and b is not None else None}
     if has_t0:
         out["t0"] = None if t0 is None else {k: t0.get(k) for k in (
             "status", "correct", "probe_unchanged", "probe_changed_cases",
@@ -1076,7 +1153,10 @@ def summarise_chain(chain_dir: Path, chain: Chain) -> dict:
     t1_tn = [results[s.id] for s in chain.steps if s.id in results]
 
     def total(rs: list[dict]) -> dict[str, Any]:
-        return {"tokens": sum(r["tokens"]["input"] + r["tokens"]["output"] for r in rs),
+        # tokens None when any step's usage is missing (blocking item 3): not a sum of 0s
+        toks = [step_tokens(r) for r in rs]
+        return {"tokens": None if any(t is None for t in toks) else sum(toks),
+                "tokens_missing_steps": sum(t is None for t in toks),
                 "wall_s": round(sum(float(r.get("wall_s") or 0) for r in rs), 1),
                 "steps": len(rs)}
     out["totals"] = {"all_steps": total(every), "t1_tn": total(t1_tn)}

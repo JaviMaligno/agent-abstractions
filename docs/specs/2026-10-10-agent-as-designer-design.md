@@ -605,3 +605,78 @@ in that run (sensitivity, not a false failure).
 runs2-pilot/). Agent-run container names (`aa3-<tag>-…`) and t0-sanity / t0-reference
 container names carry a short hash of their runs root / work dir, as the evaluator's
 already did.
+
+## Amendment 2026-10-12: pilot blocking fixes 1-4 and 9 (§§6, 7, 9), after the pilot, before the full run
+
+Registered with the fixes of `docs/study3-pilot-report.md` §6, blocking items 1-4 and 9.
+Unlike the earlier amendments this one is written **after** the pilot's outcomes were
+seen (n = 1 per cell, not effect estimates); no primary hypothesis or measure definition
+changes, only how runs are classified, how usage is read, how RL trips are split and one
+added descriptive measure. Re-derivations of existing step dirs go through harness
+commands that rewrite only derived fields, each with a record on the rewritten file and
+in `<runs>/rederive-log.jsonl`; transcripts, diffs and stderr are never edited.
+
+**Run status (item 1).** A step whose transcript ends in transport / connection errors
+with no agent progress after them (Codex `Reconnecting...`, `stream disconnected`, DNS
+`Name does not resolve`; Claude Code API retry notices or a synthetic `API Error:
+Connection error.`) is `infra` whatever its exit code (`aa.agents.transport_stalled`,
+`aa.runner.classify_status`), and so is a wall-clock kill with no agent activity at all
+(no turn, tool call or token). Missing usage alone is not "no activity": Codex reports
+tokens only at `turn.completed`, so every Codex wall-clock kill has missing usage,
+including real agent timeouts (study 2 `codex/F/Z3/1/T1`, `codex/F/Z4/0/T1` were killed
+while running commands). `infra` is re-queued and never carried; the chain runner
+resumes at that step and removes the later steps built on its tree (unchanged rule).
+`aa chain reclassify --runs DIR` applies the rule to finished steps (only changes to
+`infra`; agent.json `status` + `status_reclassified`, result.json and chain.json
+follow); `aa chain run --dry-run` lists what each chain would re-run and discard.
+`aa tables3` does not count a step that follows an `infra` step of its chain
+(`after_infra`) until the chain is re-run. Pilot: `codex/R/Z3/0/T1` and
+`codex/RC/Z3/0/T2` reclassified (`timeout` -> `infra`, transport stall); their chains
+resume there and discard T2-T4 / T3-T4. Study 2 was **not** reclassified: the rule would
+also flip `runs2/codex/F/Z2/0/T1` (`ok`, exit 1, `workspace routing discovery timed out`
+reconnects, `correct = true`), a registered study-2 result left as it is.
+
+**Usage (items 2, 3).** Claude usage and turns are the sum over every `result` event of
+the stream (Claude Code writes one per wake after background tasks), plus any assistant
+message after the last `result`; a Codex stream without `turn.completed` has missing
+tokens (None), not 0 (turns and tool calls are still counted from the stream). The
+evaluator re-parses the transcript for result.json's `tokens` / `turns` / `tool_calls`
+(`usage_source`, `usage_missing`; the runner's agent.json record is kept, and a
+difference is kept as `usage_reparsed`); `aa chain reparse --runs DIR` re-derives
+existing results and chain summaries. Every token distribution (tables2, tables3: H5,
+efficiency, chain totals, cost growth) excludes missing values and reports their count;
+a chain with a missing step has no token total. The turn limit is checked on the summed
+turns (no pilot or study-2 step reaches it). Re-parsed: pilot 5/136 Claude-engine steps
+and 2 Codex steps (missing), study 2 16/512 Claude-engine steps and 3 Codex steps.
+
+**RL trip kinds (item 4).** Each clone a dup-check trip lists is matched against the
+step's start tree as the tree was at that trip (`aa.chain_eval3.classify_trip`), not
+through the final diff whatever happened after: when the clone is still a clone of the
+post tree at exactly the same lines, the final diff maps it (exact); otherwise the agent
+changed those lines after the trip (typically it consolidated what the trip showed) and
+the trip's line numbers are read as start-tree lines, pre-existing when its two files
+hold a start-tree clone whose sides overlap the trip's (approximate: lines inserted above
+the clone before the trip shift it; only the overlap absorbs that). The basis is
+recorded per trip (`ratchet_trip_basis`: `final_tree`, `start_lines`, `mixed`). The
+runner keeps no snapshot of the tree at a trip and the transcripts cannot rebuild one
+(Codex `file_change` items carry no content; agents also edit through shell scripts);
+an exact per-trip snapshot would need the runner to record `git diff -U0 <start>` at
+each dup-check run (not built). `aa chain rederive-trips --runs DIR` re-derives the
+trip fields from the eval outputs on disk (no container); `ratchet_split` follows.
+
+**Behaviour check outside T0 (item 9, descriptive).** The zone's T0 inconsistency tests
+that no step statement supersedes run on every T1-T4 post tree in every arm
+(`inconsistencies_unified_step`: ids whose test did not pass; None when no test is in
+scope at that step or the check did not run). Which tests a step supersedes is decided
+per test in `tasks3/inconsistency-scope.json` with reasons: Z1's `setzero-writes-hidden`
+and Z2's `template-half-of-rounded-sum` are superseded from T1 on (T1's statements
+redefine the hidden-category rule and the ranged amount for every consumer), Z3's three
+tests are in scope at every step, Z4 has none; so in practice the check covers Z3.
+Checked against the chains' reference trees (`aa chain scope-sanity`,
+`tasks3/<zone>/T0/scope_sanity.json`): in R and F the Z3 tests pass after each reference
+step T1-T4, and the Z1 / Z2 tests fail from T1 on, as the statements require. The full
+evaluation runs them after the hidden tests (`/out/scope_tests.json`); `aa chain
+behaviour-check --runs DIR` adds the field to evaluated steps (post tree rebuilt in a
+fresh container, `eval_behaviour/`, its tree id checked against the evaluator's own `eval/post_tree`; a mismatch leaves the field None). `aa tables3` reports it per arm and step, beside
+H4 (fired RL steps; how many counted as H4 successes unified an inconsistency) and the
+T2 static label. Not a hypothesis; H4 is unchanged.

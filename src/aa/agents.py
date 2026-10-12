@@ -20,11 +20,18 @@ Outcome = Literal["ok", "timeout", "infra"]
 
 @dataclass
 class Usage:
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cached_input_tokens: int = 0
+    """Token fields are None when the stream never reported them (a killed ``codex
+    exec`` emits no ``turn.completed``): missing, not zero (study-3 pilot, blocking
+    item 3). ``turns`` and ``tool_calls`` are counted from the stream itself."""
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    cached_input_tokens: int | None = 0
     turns: int = 0
     tool_calls: int = 0
+
+    @property
+    def tokens_missing(self) -> bool:
+        return self.input_tokens is None or self.output_tokens is None
 
 
 _INFRA_PATTERNS = [
@@ -114,6 +121,13 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     streaming snapshots (lower than the final count), so the `result` usage is
     authoritative; the per-message sum (de-duplicated by message id) is only a
     fallback for streams cut before `result`.
+
+    When background tasks finish after the answer, Claude Code wakes the agent and
+    writes one more `result` per wake, each with that segment's own `usage` and
+    `num_turns` (study-3 pilot, blocking item 2: e.g. 23 + 3 + 2 turns). Usage and
+    turns are the sum over every `result`, plus the per-message usage of assistant
+    messages after the last `result` (a segment cut before its own `result`). The
+    outcome is read from the last `result`.
     """
     evs = _events(lines)
     per_msg: dict[str, tuple[int, int, int]] = {}
@@ -122,6 +136,8 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     last_assistant_text = ""
     last_assistant_synthetic = False
     result: dict[str, Any] | None = None
+    results: list[dict[str, Any]] = []
+    after_last: set[str] = set()  # assistant message ids after the last result
     rate_rejected = False
     for i, ev in enumerate(evs):
         t = ev.get("type")
@@ -136,6 +152,8 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
                 per_msg[mid] = _claude_usage_fields(msg["usage"])
             else:
                 per_msg.setdefault(mid, (0, 0, 0))
+            if msg.get("model") != "<synthetic>":
+                after_last.add(mid)
             for b in msg.get("content") or []:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
                     if b.get("id"):
@@ -148,17 +166,24 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
                 last_assistant_synthetic = msg.get("model") == "<synthetic>"
         elif t == "result":
             result = ev
+            results.append(ev)
+            after_last = set()
 
     usage = Usage(tool_calls=len(tool_ids) + anon_tools)
-    if result is not None and isinstance(result.get("usage"), dict):
-        usage.input_tokens, usage.output_tokens, usage.cached_input_tokens = \
-            _claude_usage_fields(result["usage"])
+    with_usage = [r for r in results if isinstance(r.get("usage"), dict)]
+    if with_usage:
+        fields = [_claude_usage_fields(r["usage"]) for r in with_usage]
+        fields += [per_msg[m] for m in after_last if m in per_msg]
+        usage.input_tokens = sum(f[0] for f in fields)
+        usage.output_tokens = sum(f[1] for f in fields)
+        usage.cached_input_tokens = sum(f[2] for f in fields)
     else:
         usage.input_tokens = sum(v[0] for v in per_msg.values())
         usage.output_tokens = sum(v[1] for v in per_msg.values())
         usage.cached_input_tokens = sum(v[2] for v in per_msg.values())
-    if result is not None and result.get("num_turns") is not None:
-        usage.turns = int(result["num_turns"])
+    counted = [r for r in results if r.get("num_turns") is not None]
+    if counted:
+        usage.turns = sum(int(r["num_turns"]) for r in counted) + len(after_last)
     else:
         usage.turns = len(per_msg)
 
@@ -243,6 +268,9 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
             elif it == "error":
                 warnings.append(str(item.get("message") or ""))
     usage.turns = usage.tool_calls + agent_msgs
+    if not completed:
+        # usage arrives only with turn.completed: a killed or failed run reports none
+        usage.input_tokens = usage.output_tokens = usage.cached_input_tokens = None
     fatal = " ".join(errors)
     warn = " ".join(warnings)
     if not completed and not failed:
@@ -254,9 +282,78 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
         # A failed turn that is not a recognised infra error (e.g. context
         # window exceeded) still ends the agent's attempt; evaluation decides.
         return usage, "ok"
-    if classify_infra(fatal + " " + warn) and usage.output_tokens == 0:
+    if classify_infra(fatal + " " + warn) and not usage.output_tokens:
         return usage, "infra"
     return usage, "ok"
+
+
+# --------------------------------------------------------------------------- stalls
+
+# Transport / connection failures between the CLI and its model API (study-3 pilot,
+# blocking item 1: a DNS outage left two Codex steps reconnecting until the wall limit).
+_TRANSPORT_PATTERNS = [
+    r"reconnecting\.\.\.",
+    r"stream disconnected",
+    r"waiting for network",
+    r"name does not resolve|failed to lookup address|getaddrinfo|enotfound|eai_again",
+    r"connection (?:failed|refused|reset|error)|econnreset|econnrefused|error sending request",
+    r"fetch failed|socket hang up|request timed out|etimedout|network (?:error|is unreachable)",
+]
+_TRANSPORT_RE = re.compile("|".join(f"(?:{p})" for p in _TRANSPORT_PATTERNS), re.IGNORECASE)
+
+
+def _stall_kind(agent: str, ev: dict[str, Any]) -> str | None:
+    """``progress`` (the agent did something), ``transport`` (a connection error the
+    CLI reported) or None (neutral: notifications, warnings, bookkeeping)."""
+    t = ev.get("type")
+    if config.engine(agent) == "codex":
+        if t == "error":
+            return "transport" if _TRANSPORT_RE.search(str(ev.get("message") or "")) else None
+        if t in ("item.started", "item.updated", "item.completed"):
+            item = ev.get("item") or {}
+            if item.get("type") == "error":
+                return "transport" if _TRANSPORT_RE.search(str(item.get("message") or "")) \
+                    else None
+            return "progress"
+        if t == "turn.failed":
+            err = ev.get("error") or {}
+            msg = err.get("message") if isinstance(err, dict) else err
+            return "transport" if _TRANSPORT_RE.search(str(msg or "")) else None
+        if t == "turn.completed":
+            return "progress"
+        return None
+    # Claude Code
+    if t == "system":
+        sub = str(ev.get("subtype") or "")
+        if "retry" in sub or "api_error" in sub:
+            return "transport"
+        return None
+    if t == "assistant":
+        msg = ev.get("message") or {}
+        if msg.get("model") == "<synthetic>":
+            return "transport" if _TRANSPORT_RE.search(_text_of(msg.get("content"))) else None
+        return "progress"
+    if t == "user":
+        return "progress"
+    if t == "result":
+        text = str(ev.get("result") or "") + " " + " ".join(str(e) for e in ev.get("errors") or [])
+        if ev.get("is_error") and _TRANSPORT_RE.search(text):
+            return "transport"
+        return "progress"
+    return None
+
+
+def transport_stalled(agent: str, lines: Iterable[str]) -> bool:
+    """True when the transcript ends in transport / connection errors with no agent
+    progress after them (Codex ``Reconnecting... waiting for network``, ``stream
+    disconnected``, DNS ``Name does not resolve``; Claude Code API retry notices or a
+    synthetic ``API Error: Connection error.``): the CLI was waiting for the network, not
+    the agent working. The runner then records ``infra`` (re-queued, never carried)
+    whatever the exit code (:func:`aa.runner.classify_status`)."""
+    kinds = [k for k in (_stall_kind(agent, ev) for ev in _events(lines)) if k]
+    if not kinds or kinds[-1] != "transport":
+        return False
+    return True
 
 
 def parse_stream(agent: str, lines: Iterable[str]) -> tuple[Usage, Outcome]:

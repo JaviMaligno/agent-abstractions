@@ -535,6 +535,43 @@ def load_t0(zone: str, root: Path | None = None) -> T0Task:
                   sites=sites, seeds=seeds)
 
 
+# Study-3 pilot blocking item 9: which T0 inconsistency tests still hold after each
+# T1..T4 step (``<root>/inconsistency-scope.json``: {"zones": {zone: {id: {"superseded_at":
+# ["T1", ...], "reason": ...}}}}).
+INCONSISTENCY_SCOPE_FILE = "inconsistency-scope.json"
+CHAIN_STEP_IDS = ("T1", "T2", "T3", "T4")
+
+
+def load_inconsistency_scope(root: Path | None = None) -> dict[str, dict[str, dict]]:
+    """{zone: {inconsistency id: {"superseded_at": [step ids], "reason": str}}}; every
+    entry needs a reason and only T1..T4 step ids."""
+    p = (root or TASKS3) / INCONSISTENCY_SCOPE_FILE
+    try:
+        zones = json.loads(p.read_text())["zones"]
+    except (OSError, ValueError, KeyError) as e:
+        raise T0Error(f"{p}: {e}") from e
+    for z, ids in zones.items():
+        for i, v in ids.items():
+            if not isinstance(v, dict) or not str(v.get("reason") or "").strip():
+                raise T0Error(f"{p}: {z}/{i}: a reason is required")
+            bad = [s for s in v.get("superseded_at") or [] if s not in CHAIN_STEP_IDS]
+            if bad:
+                raise T0Error(f"{p}: {z}/{i}: unknown steps {bad}")
+    return zones
+
+
+def scope_tests(t0: "T0Task", step_id: str, scope: dict[str, dict[str, dict]]) -> dict[str, str]:
+    """{vitest fullName: inconsistency id} of ``t0``'s tests that ``step_id``'s post tree
+    must still pass (not superseded at that step). An id missing from the scope file is
+    an error (every test must be decided)."""
+    zone = scope.get(t0.zone, {})
+    missing = sorted(set(t0.inconsistencies) - set(zone))
+    if missing:
+        raise T0Error(f"{t0.zone}: inconsistencies without a scope decision: {missing}")
+    return {n: i for n, i in t0.tests.items()
+            if step_id not in (zone[i].get("superseded_at") or [])}
+
+
 T0_KIND = "refactor"
 # The arm whose chains start with the T0 directed refactor (spec section 2).
 T0_ARM = "RC"
@@ -924,6 +961,75 @@ def t0_sanity(zones: list[str] | None = None, *, root: Path | None = None,
                          and all(s["ok"] for s in seeds.values()))
         if write:
             (t.dir / T0_SANITY_FILE).write_text(json.dumps(res, indent=2) + "\n")
+        out_all[z] = res
+    return out_all
+
+
+SCOPE_SANITY_FILE = "scope_sanity.json"
+
+
+def scope_sanity(zones: list[str] | None = None, conds: tuple[str, ...] = ("R", "F"), *,
+                 root: Path | None = None, tasks_root: Path | None = None,
+                 work: Path | None = None, runner: Any = None,
+                 write: bool = True) -> dict[str, Any]:
+    """Study-3 pilot blocking item 9: check ``inconsistency-scope.json`` against the
+    chains' reference trees. Per zone with T0 tests and per cond, one container applies
+    ``tasks2/<zone>/T<k>/reference.<cond>.patch`` cumulatively and runs the zone's T0
+    inconsistency tests after each step. A test in scope at a step must pass on that
+    reference tree (``ok``); a superseded one is reported (it is expected to fail where
+    the statement changed the behaviour). Writes ``<zone>/T0/scope_sanity.json``.
+    Containers run one at a time."""
+    import datetime
+    import subprocess
+    import tempfile
+
+    from aa.chain_eval import load_chain as eval_chain
+    from aa.evaluate import stage_hidden_tests
+    run = runner or (lambda argv, t: subprocess.run(argv, capture_output=True, text=True,
+                                                     timeout=t).returncode)
+    scope = load_inconsistency_scope(root)
+    work = Path(work or tempfile.mkdtemp(prefix="aa-scope-sanity-")).resolve()
+    out_all: dict[str, Any] = {}
+    for z in zones or list_t0_zones(root):
+        t0 = load_t0(z, root)
+        if not t0.tests:
+            continue
+        ch = eval_chain(z, tasks_root)
+        res: dict[str, Any] = {"zone": z, "date": datetime.date.today().isoformat(),
+                               "images": {c: _image_id(c) for c in conds}, "conds": {}}
+        for cond in conds:
+            out = work / z / cond
+            refs = out / "refs"
+            refs.mkdir(parents=True, exist_ok=True)
+            hidden = stage_hidden_tests(t0.dir, list(t0.hidden), cond, out)
+            for st in ch.steps:
+                src = st.dir / f"reference.{cond}.patch"
+                (refs / f"{st.id}.patch").write_text(src.read_text() if src.exists() else "")
+            script = reference_script([hidden] + [[] for _ in ch.steps[1:]],
+                                      static_checks=False)
+            rc = run(_docker(cond, f"aa-scope-sanity-{z}-{cond}", out, script,
+                             ["-v", f"{refs}:/refs:ro"]), REFERENCE_TIMEOUT_S)
+            steps: dict[str, Any] = {}
+            for st in ch.steps:
+                d = out / st.id
+                in_scope = scope_tests(t0, st.id, scope)
+                if not d.exists() or (d / "apply_error").exists():
+                    steps[st.id] = {"ok": False, "why": "reference does not apply"
+                                    if (d / "apply_error").exists() else "not reached"}
+                    continue
+                results = t0_test_results(_load_report(d / "report.json"), t0.tests)
+                steps[st.id] = {
+                    "results": {t0.tests[n]: v for n, v in results.items()},
+                    "in_scope": sorted(set(in_scope.values())),
+                    "ok": all(results[n] == "passed" for n in in_scope),
+                    "superseded_failing": sorted({t0.tests[n] for n, v in results.items()
+                                                  if n not in in_scope and v != "passed"}),
+                }
+            res["conds"][cond] = {"docker_rc": rc, "steps": steps,
+                                  "ok": all(v["ok"] for v in steps.values())}
+        res["all_ok"] = all(c["ok"] for c in res["conds"].values())
+        if write:
+            (t0.dir / SCOPE_SANITY_FILE).write_text(json.dumps(res, indent=2) + "\n")
         out_all[z] = res
     return out_all
 

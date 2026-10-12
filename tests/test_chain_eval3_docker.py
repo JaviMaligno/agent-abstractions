@@ -175,3 +175,41 @@ def test_t0_evaluation_in_the_rc_image(tmp_path, t0_reference, seed, unified, pr
     assert r["duplication_pre"] is not None and r["duplication_post"] is not None
     assert r["ratchet_error"] is None
     assert (sd / r["t0_packet"] / "sites.json").exists()
+
+
+# --------------------------------------------------------------- pilot blocking item 9
+
+def _z3_step(runs: Path, chain: str, diff: str) -> Path:
+    d = runs / "claude" / "R" / "Z3" / chain / "T1"
+    d.mkdir(parents=True)
+    plan = {"from": "image", "patches": [], "expected_start_tree": None}
+    (d / "start.json").write_text(json.dumps(plan))
+    (d / "agent.json").write_text(json.dumps({
+        "agent": "claude", "cond": "R", "zone": "Z3", "chain": int(chain), "step": "T1",
+        "study": 3, "status": "ok", "carry": plan}))
+    (d / "diff.patch").write_text(diff)
+    (d / "diff_ok").write_text("")
+    (d / "result.json").write_text(json.dumps({
+        "agent": "claude", "cond": "R", "zone": "Z3", "chain": int(chain), "step": 1,
+        "step_id": "T1", "study": 3, "status": "ok", "eval_error": None}))
+    return d
+
+
+@pytest.mark.integration
+def test_behaviour_check_on_a_t1_post_tree_in_the_r_image(tmp_path):
+    """The in-scope Z3 T0 inconsistency tests on a T1 post tree: an untouched tree keeps
+    all three differences; the seeded Akahu unification (tasks3 sanity seed) is caught as
+    akahu-changed-tables. Serial: one container at a time."""
+    from aa import rederive
+    from aa.chains import TASKS3
+    _docker_or_skip("aa-actual:R")
+    seed = (TASKS3 / "Z3" / "T0" / "sanity" / "z3-akahu-reports-accounts.patch").read_text()
+    runs = tmp_path / "runs3"
+    plain, unified = _z3_step(runs, "0", ""), _z3_step(runs, "1", seed)
+    got = {}
+    for name, d in (("plain", plain), ("unified", unified)):
+        got[name] = rederive.behaviour_check_step(d)[1]
+    assert got["plain"]["inconsistencies_unified_step"] == [], got["plain"]
+    assert got["unified"]["inconsistencies_unified_step"] == ["akahu-changed-tables"], \
+        got["unified"]
+    assert set(got["plain"]["inconsistency_scope_detail"]["results"].values()) == {"passed"}

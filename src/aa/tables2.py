@@ -111,8 +111,30 @@ def is_infra(status: object) -> bool:
     return str(status).startswith("infra")
 
 
+def mark_after_infra(steps: list[dict]) -> list[dict]:
+    """In memory only: a step that comes after an `infra*` step of its chain was built on
+    a tree the chain runner would discard when it re-runs that step (study-3 pilot,
+    blocking item 1: steps carried from a network-stalled step); it gets
+    `excluded_reason` = `after_infra` and is not counted."""
+    by: dict[tuple, list[dict]] = {}
+    for r in steps:
+        by.setdefault((r.get("agent"), r.get("cond"), r.get("zone"), str(r.get("chain"))),
+                      []).append(r)
+    for rows in by.values():
+        infra = [step_of(r) for r in rows if is_infra(r.get("status"))]
+        if infra:
+            first = min(infra)
+            for r in rows:
+                if step_of(r) > first and not is_infra(r.get("status")):
+                    r["excluded_reason"] = "after_infra"
+    return steps
+
+
 def exclusion(r: dict) -> str | None:
-    """Why a step is not counted (None = counted): its status, or `eval_error`."""
+    """Why a step is not counted (None = counted): its status, `after_infra`
+    (:func:`mark_after_infra`), or `eval_error`."""
+    if r.get("excluded_reason"):
+        return str(r["excluded_reason"])
     status = r.get("status")
     if status in EXCLUDED_STATUSES or is_infra(status):
         return str(status)
@@ -178,10 +200,19 @@ def lines_added(r: dict) -> int:
     return int((r.get("diff") or {}).get("added", 0))
 
 
-def total_tokens(r: dict) -> int:
-    """Input + output tokens (cached input reported separately, as study 1)."""
+def total_tokens(r: dict) -> int | None:
+    """Input + output tokens (cached input reported separately, as study 1); None when
+    the step's usage is missing (a Codex step killed before `turn.completed`: study-3
+    pilot, blocking item 3), which every distribution excludes and counts."""
     t = r.get("tokens") or {}
+    if t.get("input", 0) is None or t.get("output", 0) is None:
+        return None
     return int(t.get("input", 0)) + int(t.get("output", 0))
+
+
+def cached_input(r: dict) -> int | None:
+    v = (r.get("tokens") or {}).get("cached_input", 0)
+    return None if v is None else int(v)
 
 
 # --- small helpers ------------------------------------------------------------------
@@ -209,22 +240,31 @@ def _num(x: float) -> float | int:
     return int(x) if float(x).is_integer() else round(float(x), 3)
 
 
-def _dist(values: list[float]) -> dict:
-    vals = sorted(values)
+def _present(values: list) -> list:
+    return [v for v in values if v is not None]
+
+
+def _dist(values: list[float | None]) -> dict:
+    """Median [IQR] over the values present; None values (missing usage) are excluded
+    and counted (`missing`)."""
+    vals = sorted(_present(values))
+    missing = len(values) - len(vals)
     if not vals:
-        return {"n": 0, "median": None, "iqr": None}
+        return {"n": 0, "median": None, "iqr": None, "missing": missing}
     if len(vals) == 1:
         iqr = [vals[0], vals[0]]
     else:
         q = quantiles(vals, n=4, method="inclusive")
         iqr = [q[0], q[2]]
-    return {"n": len(vals), "median": _num(median(vals)), "iqr": [_num(v) for v in iqr]}
+    return {"n": len(vals), "median": _num(median(vals)), "iqr": [_num(v) for v in iqr],
+            "missing": missing}
 
 
 def _fmt_dist(d: dict) -> str:
+    miss = f", {d['missing']} missing" if d.get("missing") else ""
     if not d["n"]:
-        return "–"
-    return f"{d['median']} [{d['iqr'][0]}–{d['iqr'][1]}] (n={d['n']})"
+        return f"– ({d['missing']} missing)" if d.get("missing") else "–"
+    return f"{d['median']} [{d['iqr'][0]}–{d['iqr'][1]}] (n={d['n']}{miss})"
 
 
 def sign_test(wins: int, losses: int) -> float:
@@ -369,21 +409,20 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
     efficiency = {}
     for name, fn in (("lines_added", lines_added), ("lines_changed", lines_changed),
                      ("tokens", total_tokens),
-                     ("cached_input", lambda r: int((r.get("tokens") or {})
-                                                    .get("cached_input", 0))),
+                     ("cached_input", cached_input),
                      ("turns", lambda r: int(r.get("turns") or 0)),
                      ("tool_calls", lambda r: int(r.get("tool_calls") or 0)),
                      ("wall_s", lambda r: float(r.get("wall_s") or 0))):
         per_step = {f"T{s}": {c: _dist([fn(r) for r in by[c] if step_of(r) == s])
                               for c in CONDITIONS2} for s in STEPS}
         allc = {c: _dist([fn(r) for r in by[c]]) for c in CONDITIONS2}
-        u, p = mann_whitney_u([fn(r) for r in by.get("R", [])],
-                              [fn(r) for r in by.get("F", [])])
+        u, p = mann_whitney_u(_present([fn(r) for r in by.get("R", [])]),
+                              _present([fn(r) for r in by.get("F", [])]))
         # Per-zone sign test: in how many zones is F's median below R's.
         wins = losses = 0
         for z in sorted({r.get("zone") for r in steps}):
-            rv = [fn(r) for r in by.get("R", []) if r.get("zone") == z]
-            fv = [fn(r) for r in by.get("F", []) if r.get("zone") == z]
+            rv = _present([fn(r) for r in by.get("R", []) if r.get("zone") == z])
+            fv = _present([fn(r) for r in by.get("F", []) if r.get("zone") == z])
             if rv and fv:
                 mr, mf = median(rv), median(fv)
                 wins += mf < mr
@@ -400,7 +439,7 @@ def _summarise_agent(steps: list[dict], chains: list[dict], all_steps: list[dict
         for cid in sorted({chain_id(r) for r in by[c]}):
             t1 = [total_tokens(r) for r in by[c] if chain_id(r) == cid and step_of(r) == 1]
             t4 = [total_tokens(r) for r in by[c] if chain_id(r) == cid and step_of(r) == 4]
-            if t1 and t4 and t1[0] > 0:
+            if t1 and t4 and t1[0] and t4[0] is not None:
                 ratios.append(t4[0] / t1[0])
         growth[c] = _dist(ratios)
 

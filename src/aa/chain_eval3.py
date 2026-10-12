@@ -34,8 +34,10 @@ Every study-3 step (all arms, T0..T4)
   when it is similar (difflib ratio >= :data:`MODIFIED_SIMILARITY`) to a line the block
   removed, else *added*; blocks without removed lines are wholly added. In RL the agent
   may see the ratchet fire and fix it, so each dup-check failure in the transcript is
-  classified too (``ratchet_trip_kinds``, :func:`trip_kind`: the same matcher, the
-  trip's lines mapped with the step's final diff); ``ratchet_split`` (the variable
+  classified too (``ratchet_trip_kinds``, :func:`classify_trip`: the same matcher, each
+  clone against the start tree as the tree was at that trip: through the final diff
+  when the clone is still in the post tree at those lines, else read as start-tree
+  lines; ``ratchet_trip_basis``; pilot blocking item 4); ``ratchet_split`` (the variable
   H-RL analyses are split by) is the first trip's kind, else ``ratchet_kind``, else
   ``no_fire``.
 - ``lint_runs``: lint invocations in the transcript (``yarn|npm|pnpm [workspace X] [run]
@@ -335,6 +337,50 @@ def trip_kind(output: str, start_clones: list[Clone], lmap: "LineMap | None" = N
     if all(matches_start_clone(r, start_clones, lmap) for r in reported):
         return "touches_preexisting_only"
     return "adds_new_clone_side"
+
+
+def _same_clone(r: tuple[str, int, int, str, int, int], c: Clone) -> bool:
+    t = _as_tuple(c)
+    return r == t or r == (t[3], t[4], t[5], t[0], t[1], t[2])
+
+
+def classify_trip(output: str, start_clones: list[Clone], post_clones: list[Clone],
+                  lmap: "LineMap | None" = None) -> tuple[str | None, str | None]:
+    """Study-3 pilot, blocking item 4: (kind, basis) of an RL trip, each clone it lists
+    matched against the step's **start** tree with the tree as it was at that dup-check
+    run, not the final one. The runner keeps no snapshot of the tree at a trip and the
+    transcripts cannot rebuild it (Codex ``file_change`` items carry no content; agents
+    also edit through shell scripts), so per clone:
+
+    - ``final_tree``: the clone is still a clone of the post tree at exactly the same
+      lines, so the tree at the trip is the final one there: its lines map to start
+      lines through the step's final diff (``lmap``), exactly (a copy pasted right
+      against an old side stays new, amendment 2026-10-11d);
+    - ``start_lines``: otherwise the agent changed those lines after the trip (typically
+      it consolidated the clone the trip showed); the trip's line numbers are read as
+      start-tree lines, and the clone is pre-existing when its two files hold a clone
+      of the start tree whose sides overlap the trip's (:func:`matches_start_clone`
+      without a diff). Approximate: lines the agent inserted above a clone before the
+      trip shift it, and only the overlap absorbs that.
+
+    ``touches_preexisting_only`` when every listed clone is pre-existing, else
+    ``adds_new_clone_side``; None when no clone could be read. ``basis``:
+    ``final_tree``, ``start_lines`` or ``mixed``."""
+    reported = trip_clones(output)
+    if not reported:
+        return None, None
+    lmap = lmap or LineMap()
+    ident = LineMap()
+    pre, bases = [], set()
+    for r in reported:
+        if any(_same_clone(r, c) for c in post_clones):
+            bases.add("final_tree")
+            pre.append(matches_start_clone(r, start_clones, lmap))
+        else:
+            bases.add("start_lines")
+            pre.append(matches_start_clone(r, start_clones, ident))
+    basis = bases.pop() if len(bases) == 1 else "mixed"
+    return ("touches_preexisting_only" if all(pre) else "adds_new_clone_side"), basis
 
 
 def ratchet_split(trip_kinds: list[str | None], final_kind: str | None) -> str:
@@ -645,6 +691,7 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
     trips = list(trips)
     out: dict[str, Any] = {"ratchet_final": None, "ratchet_start_fires": None,
                            "ratchet_kind": None, "ratchet_trip_kinds": None,
+                           "ratchet_trip_basis": None,
                            "ratchet_split": None, "ratchet_error": None}
     start_rep, post_rep = _report(eval_dir, "start"), _report(eval_dir, "post")
     diff_p = eval_dir / "ratchet_diff.patch"
@@ -695,7 +742,9 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
         "unresolved": {"start": start_unres, "post": post_unres}}
     out["ratchet_kind"] = ratchet_kind(final, added, bool(start_touched), pre)
     out["ratchet_final"]["preexisting"] = [pre(c) for c in final[:50]]
-    out["ratchet_trip_kinds"] = [trip_kind(t, start_clones, lmap) for t in trips]
+    classified = [classify_trip(t, start_clones, post_clones, lmap) for t in trips]
+    out["ratchet_trip_kinds"] = [k for k, _ in classified]
+    out["ratchet_trip_basis"] = [b for _, b in classified]
     out["ratchet_split"] = ratchet_split(out["ratchet_trip_kinds"], out["ratchet_kind"])
     return out
 
@@ -972,9 +1021,13 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
         "gaming_flags": step_gaming_flags(diff_text, meta),
         "rule_cited": cited, "rule_cited_detail": cited_detail,
         "ratchet_final": None, "ratchet_start_fires": None, "ratchet_kind": None,
-        "ratchet_trip_kinds": None, "ratchet_split": None, "ratchet_error": None,
+        "ratchet_trip_kinds": None, "ratchet_trip_basis": None, "ratchet_split": None,
+        "ratchet_error": None,
         "rule_sites_touched": None, "rule_sites_detail": None,
     })
+    if step.kind != chain_tasks.T0_KIND:
+        result.setdefault("inconsistencies_unified_step", None)
+        result.setdefault("inconsistency_scope_detail", None)
     if step.kind == "consumer":
         # study 3's T2 label is the static3 one; study 2's (on R's helper list for every
         # study-3 arm, aa.chain_eval.zone_cond) is kept only as detail, so a step where
@@ -1015,6 +1068,48 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
         result["rule_sites_touched"], result["rule_sites_detail"] = rule_sites_touched(
             idx, step_patch, sites)
     return result
+
+
+# =========================================================================== behaviour check
+
+SCOPE_REPORT = "scope_tests.json"
+
+
+def scope_outcome(eval_dir: Path, in_scope: dict[str, str]) -> tuple[list[str] | None, dict]:
+    """Study-3 pilot, blocking item 9: (``inconsistencies_unified_step``, detail) from a
+    step's run of the zone's T0 inconsistency tests still in scope at that step
+    (:func:`aa.chains.scope_tests`, ``tasks3/inconsistency-scope.json``). The ids whose
+    test did not pass on the post tree; None when no test is in scope or the run did not
+    happen (missing, not "nothing unified")."""
+    detail: dict[str, Any] = {"in_scope": dict(in_scope)}
+    if not in_scope:
+        return None, {**detail, "reason": "no_test_in_scope"}
+    rep_p = Path(eval_dir) / SCOPE_REPORT
+    try:
+        report = json.loads(rep_p.read_text())
+    except (OSError, ValueError):
+        reason = "stage_error" if (Path(eval_dir) / "scope_stage_error").exists() else "not_run"
+        return None, {**detail, "reason": reason}
+    results = chain_tasks.t0_test_results(report, in_scope)
+    detail["results"] = results
+    if any(v == "missing" for v in results.values()):
+        detail["reason"] = "test_missing_in_report"
+        return None, detail
+    return sorted({in_scope[n] for n, v in results.items() if v != "passed"}), detail
+
+
+def step_scope(zone: str, step_id: str, t0_root: Path | None = None,
+               ) -> tuple[chain_tasks.T0Task | None, dict[str, str]]:
+    """(the zone's T0 task, its tests in scope at ``step_id``); (None, {}) for a zone
+    without T0 tests."""
+    try:
+        t0 = chain_tasks.load_t0(zone, t0_root)
+    except chain_tasks.T0Error:
+        return None, {}
+    if not t0.tests:
+        return t0, {}
+    return t0, chain_tasks.scope_tests(t0, step_id,
+                                       chain_tasks.load_inconsistency_scope(t0_root))
 
 
 # =========================================================================== T0
@@ -1157,11 +1252,11 @@ def assemble_t0_result(meta: dict, chain: Any, t0: chain_tasks.T0Task, diff_text
                        exclusions: list[dict] = ()) -> dict:
     """Pure: RC's T0 ``result.json`` (``step`` 0, ``kind`` refactor; nothing here is a
     T1..T4 metric) from agent.json, the agent's diff and the eval outputs."""
-    from aa.chain_eval import EVAL_ERRORS_NOTHING_RAN, DIFF_APPLIED, _chain_value, read_jscpd
+    from aa.chain_eval import (EVAL_ERRORS_NOTHING_RAN, DIFF_APPLIED, _chain_value, read_jscpd,
+                               usage_fields)
     from aa.evaluate import (EVALUATED, contamination, diff_files, diff_stats, extract_trace,
                              touches_test_infra)
     agent, cond = meta["agent"], meta["cond"]
-    usage = meta.get("usage") or {}
     status = meta.get("status")
     files = chain.files_for(cond)
     result: dict[str, Any] = {
@@ -1172,10 +1267,7 @@ def assemble_t0_result(meta: dict, chain: Any, t0: chain_tasks.T0Task, diff_text
         "probe_passed": None, "t0_tests": None, "inconsistencies_unified": None,
         "typecheck_ok": None, "typecheck_full_ok": None, "lint_ok": None, "lint_root_ok": None,
         "related": None, "related_ok": None,
-        "tokens": {"input": int(usage.get("input_tokens") or 0),
-                   "output": int(usage.get("output_tokens") or 0),
-                   "cached_input": int(usage.get("cached_input_tokens") or 0)},
-        "turns": int(usage.get("turns") or 0), "tool_calls": int(usage.get("tool_calls") or 0),
+        **usage_fields(meta, transcript),
         "wall_s": meta.get("wall_s"),
         "diff": diff_stats(diff_text),
         "agent_touched_test_infra": touches_test_infra(diff_text),

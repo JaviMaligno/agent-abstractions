@@ -493,11 +493,24 @@ def _cmd_chain_run(args: argparse.Namespace) -> int:
     if sel is None:
         return 2
     study, conds, zones = sel
-    if config.engine(args.agent) == "codex":
+    if config.engine(args.agent) == "codex" and not args.dry_run:
         problem = runner.codex_auth_problem(args.min_codex_auth_hours)
         if problem:
             print(problem, file=sys.stderr)
             return 2
+    if args.dry_run:
+        for job, plan in cr.plan_all_chains(args.agent, conds, zones,
+                                            cr.parse_indices(args.chains),
+                                            runs_root=_chain_runs(args, study),
+                                            tasks_root=args.tasks.resolve(), study=study,
+                                            t0_root=args.t0_tasks.resolve()):
+            what = ("complete" if plan["resume_from"] is None and plan["status"] == "ok"
+                    else f"stopped at {plan.get('stopped_at')} ({plan['status']})"
+                    if plan["resume_from"] is None
+                    else f"resume {plan['resume_from']} ({plan['status'] or 'not run'})"
+                    + (f", discard {','.join(plan['discard'])}" if plan["discard"] else ""))
+            print(f"{job.agent}/{job.cond}/{job.zone}/{job.chain_idx}\t{what}")
+        return 0
     workers = args.workers if args.workers is not None else cr.STUDY_WORKERS[study]
     results = cr.run_all_chains(args.agent, conds, zones, cr.parse_indices(args.chains),
                                 workers=workers, runs_root=_chain_runs(args, study),
@@ -660,6 +673,68 @@ def _cmd_chain_t0_reference(args: argparse.Namespace) -> int:
     return 0 if all(r["ok"] for r in res.values()) else 1
 
 
+def _cmd_chain_reclassify(args: argparse.Namespace) -> int:
+    """Study-3 pilot blocking item 1: re-apply the run-status rule (network stall / no
+    agent activity at the wall limit = infra) to finished steps (aa.rederive)."""
+    from aa.rederive import reclassify_runs
+    out = reclassify_runs(Path(args.runs), apply=not args.dry_run)
+    print(f"{len(out['applied'])} step(s) -> infra"
+          + (" (dry run, nothing written)" if args.dry_run else "")
+          + f"; {len(out['other'])} other status difference(s) not applied")
+    return 0
+
+
+def _cmd_chain_reparse(args: argparse.Namespace) -> int:
+    """Study-3 pilot blocking items 2-3: re-parse the transcripts' usage into result.json
+    (Claude summed over every result; Codex missing without turn.completed)."""
+    from aa.rederive import reparse_runs, usage_change_summary
+    engines = tuple(args.engines.split(",")) if args.engines else None
+    changed = reparse_runs(Path(args.runs), apply=not args.dry_run, tasks_root=args.tasks,
+                           engines=engines)
+    for agent, v in usage_change_summary(changed).items():
+        print(f"{agent}\tsteps={v['steps']}\tnow_missing={v['now_missing']}\t"
+              f"input_delta={v['input_delta']}\toutput_delta={v['output_delta']}\t"
+              f"turns_delta={v['turns_delta']}")
+    print(f"{len(changed)} step(s) changed" + (" (dry run)" if args.dry_run else ""))
+    return 0
+
+
+def _cmd_chain_rederive_trips(args: argparse.Namespace) -> int:
+    """Study-3 pilot blocking item 4: re-classify RL trips from the eval outputs already
+    on disk (no container)."""
+    from aa.rederive import retrip_runs
+    changed = retrip_runs(Path(args.runs), apply=not args.dry_run)
+    print(f"{len(changed)} step(s) changed" + (" (dry run)" if args.dry_run else ""))
+    return 0
+
+
+def _cmd_chain_behaviour_check(args: argparse.Namespace) -> int:
+    """Study-3 pilot blocking item 9: the zone's in-scope T0 inconsistency tests on every
+    evaluated T1-T4 post tree (one container at a time)."""
+    from aa.rederive import behaviour_check_runs
+    zones = tuple(args.zones.split(",")) if args.zones else None
+    out = behaviour_check_runs(Path(args.runs).resolve(), apply=not args.dry_run, zones=zones,
+                               tasks_root=args.tasks, t0_root=args.tasks3)
+    unified = [r for r in out if r["new"]]
+    print(f"{len(out)} step(s) checked, {len(unified)} with an inconsistency unified"
+          + (" (dry run)" if args.dry_run else ""))
+    return 0
+
+
+def _cmd_chain_scope_sanity(args: argparse.Namespace) -> int:
+    """Study 3 (pilot blocking item 9): the T0 inconsistency tests on the chains'
+    reference trees, step by step (Docker, one container at a time)."""
+    from aa.chains import scope_sanity
+    res = scope_sanity(args.zones or None, root=args.tasks3, tasks_root=args.tasks,
+                       work=args.work)
+    for z, r in res.items():
+        for cond, c in r["conds"].items():
+            for st, v in c["steps"].items():
+                print(f"{z}\t{cond}\t{st}\tok={v['ok']}\t"
+                      f"superseded_failing={v.get('superseded_failing')}")
+    return 0 if all(r["all_ok"] for r in res.values()) else 1
+
+
 def _chain_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersAction:
     """The `aa chain` group (created by the chain runner's CLI when present)."""
     parent = sub.choices.get("chain")
@@ -726,6 +801,41 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     ct0.add_argument("--work", type=Path, default=config.WORK / "sanity3")
     ct0.add_argument("--workers", type=int, default=2)  # Docker VM: <= 2 loot-core containers
     ct0.set_defaults(func=_cmd_chain_t0_sanity)
+    crc = chs.add_parser("reclassify", help="re-apply the run-status rule (network stall or "
+                         "no activity at the wall limit = infra) to finished steps; rewrites "
+                         "status fields only, with a record (status_reclassified)")
+    crc.add_argument("--runs", type=Path, required=True)
+    crc.add_argument("--dry-run", action="store_true")
+    crc.set_defaults(func=_cmd_chain_reclassify)
+    crp = chs.add_parser("reparse", help="re-parse step transcripts' usage into result.json "
+                         "(and chain_result.json totals), with a record")
+    crp.add_argument("--runs", type=Path, required=True)
+    crp.add_argument("--tasks", type=Path, default=TASKS2)
+    crp.add_argument("--engines", default=None, help="comma list: claude,codex (default all)")
+    crp.add_argument("--dry-run", action="store_true")
+    crp.set_defaults(func=_cmd_chain_reparse)
+    crt = chs.add_parser("rederive-trips", help="study 3: re-classify RL dup-check trips "
+                         "against the start tree from the eval outputs on disk (no container)")
+    crt.add_argument("--runs", type=Path, required=True)
+    crt.add_argument("--dry-run", action="store_true")
+    crt.set_defaults(func=_cmd_chain_rederive_trips)
+    cbc = chs.add_parser("behaviour-check", help="study 3: the zone's T0 inconsistency tests "
+                         "still in scope (tasks3/inconsistency-scope.json) on every evaluated "
+                         "T1-T4 post tree, one container at a time")
+    cbc.add_argument("--runs", type=Path, required=True)
+    cbc.add_argument("--zones", default=None)
+    cbc.add_argument("--tasks", type=Path, default=TASKS2)
+    cbc.add_argument("--tasks3", type=Path, default=TASKS3)
+    cbc.add_argument("--dry-run", action="store_true")
+    cbc.set_defaults(func=_cmd_chain_behaviour_check)
+    css = chs.add_parser("scope-sanity", help="study 3: the T0 inconsistency tests on the "
+                         "chains' reference trees, step by step (checks "
+                         "tasks3/inconsistency-scope.json; Docker, one container at a time)")
+    css.add_argument("zones", nargs="*")
+    css.add_argument("--tasks", type=Path, default=TASKS2)
+    css.add_argument("--tasks3", type=Path, default=TASKS3)
+    css.add_argument("--work", type=Path, default=config.WORK / "scope-sanity3")
+    css.set_defaults(func=_cmd_chain_scope_sanity)
     ctr = chs.add_parser("t0-reference", help="study 3: check the blind T0 reference "
                          "patches (typecheck, lint, tests, probe, leak audit) in Docker")
     ctr.add_argument("zones", nargs="*")
@@ -950,6 +1060,9 @@ def build_parser() -> argparse.ArgumentParser:
                      help="chains in parallel; default study 2: 3, study 3: 2 (Docker VM)")
     cr_.add_argument("--min-codex-auth-hours", type=float, default=24.0,
                      help="codex: refuse to start unless the login lasts this long")
+    cr_.add_argument("--dry-run", action="store_true",
+                     help="list what each chain would do (resume step, later step dirs "
+                     "discarded); runs nothing")
     cr_.set_defaults(func=_cmd_chain_run)
     c1 = chp.add_parser("run-one", help="one chain (resumable), or one step with --step")
     c1.add_argument("--agent", required=True, choices=config.AGENTS)
