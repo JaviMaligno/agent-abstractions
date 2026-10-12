@@ -16,10 +16,17 @@
   runner's record.
 
 Every applied change is appended to ``<runs>/rederive-log.jsonl`` and kept on the
-rewritten record (``status_reclassified``, ``rederived``).
+rewritten record (``status_reclassified``, ``rederived``). Derived chain files have a
+log record too (amendment 2026-10-12c): a reclassification records the chain.json
+``status`` change (``chain_status``), and every chain summary rewritten by a re-derivation
+(``chain_result.json`` + ``cumulative.patch``) a ``resummarise_chain`` record (changed
+keys with old/new values, the patch's sha256 before/after). ``aa chain record-summaries``
+writes the same records, marked ``retrospective``, for summaries rewritten before this
+rule, from a backup of the derived files taken before them.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable
 from dataclasses import asdict
@@ -102,15 +109,19 @@ def reclassify_step(step_dir: Path) -> dict | None:
     return rec
 
 
-def _set_chain_status(chain_dir: Path, step_id: str, status: str) -> None:
+def _set_chain_status(chain_dir: Path, step_id: str, status: str) -> dict | None:
+    """Set one step's status in chain.json; returns the chain ``status`` change
+    ({from, to}), or None when chain.json has no such step."""
     from aa.chain_runner import chain_status
     p = chain_dir / "chain.json"
     rec = _read_json(p)
     if not rec or step_id not in (rec.get("steps") or {}):
-        return
+        return None
+    before = rec.get("status")
     rec["steps"][step_id] = status
     rec["status"] = chain_status(rec["steps"])
     _write_json(p, rec)
+    return {"from": before, "to": rec["status"]}
 
 
 def reclassify_runs(root: Path, apply: bool = True,
@@ -146,10 +157,119 @@ def reclassify_runs(root: Path, apply: bool = True,
             res["status"] = "infra"
             res["status_reclassified"] = record
             _write_json(d / "result.json", res)
-        _set_chain_status(d.parent, d.name, "infra")
+        ch["chain_status"] = _set_chain_status(d.parent, d.name, "infra")
     if apply:
         _log(root, [{"kind": "reclassify", **r} for r in applied])
     return {"applied": applied, "other": other}
+
+
+# --------------------------------------------------------------------------- chain files
+
+SUMMARY_FILES = ("chain_result.json", "cumulative.patch")
+
+
+def _sha(p: Path) -> str | None:
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
+
+
+def _dict_changes(old: dict | None, new: dict | None) -> dict:
+    old, new = old or {}, new or {}
+    return {k: {"old": old.get(k), "new": new.get(k)}
+            for k in sorted(set(old) | set(new)) if old.get(k) != new.get(k)}
+
+
+def resummarise_chain(root: Path, chain_dir: Path, tasks_root: Path | None, *, by: str,
+                      rule: str) -> dict | None:
+    """Rewrite a chain's summary (:func:`aa.chain_eval.summarise_chain`:
+    ``chain_result.json`` and ``cumulative.patch``) and return its log record, or None
+    when neither file changed: the top-level keys of chain_result.json that changed
+    (old / new) and cumulative.patch's sha256 before / after."""
+    from aa import chain_eval
+    cr = chain_dir / "chain_result.json"
+    cum = chain_dir / "cumulative.patch"
+    old, sha_before = _read_json(cr), _sha(cum)
+    chain_eval.summarise_chain(chain_dir, chain_eval.load_chain(chain_dir.parts[-2], tasks_root))
+    new, sha_after = _read_json(cr), _sha(cum)
+    changed = _dict_changes(old, new)
+    if not changed and sha_before == sha_after:
+        return None
+    return {"kind": "resummarise_chain", "chain": _rel(root, chain_dir), "changed": changed,
+            "cumulative_patch": {"sha256_before": sha_before, "sha256_after": sha_after,
+                                 "changed": sha_before != sha_after},
+            "at": _now(), "by": by, "rule": rule}
+
+
+SUMMARY_RULE = ("aa.chain_eval.summarise_chain: chain_result.json and cumulative.patch "
+                "rewritten from the chain's step results (cumulative.patch is the last "
+                "step's eval/post_tree.patch, copied verbatim since ae85094, 2026-10-08)")
+
+
+def record_past_summaries(root: Path, before: Path, *, last_step: str | None = None,
+                          tasks_root: Path | None = None,
+                          log: Callable[[str], None] = print) -> list[dict]:
+    """``aa chain record-summaries``: retrospective ``resummarise_chain`` records for chain
+    summaries rewritten without one (amendment 2026-10-12c), from ``before``, a backup of
+    the derived chain files (same relative layout) taken before the rewrite. Per chain:
+    chain_result.json and chain.json differences against the backup; cumulative.patch
+    (not in the backup) checked against its source, the last step's
+    ``eval/post_tree.patch``: equal bytes now, and the source older than the backup's
+    chain_result.json (so the content it replaced, written from the same unchanged file
+    by the same code, was the same), and its files / added / removed counts equal to
+    the backup's. A chain already recorded is skipped; nothing but the log is written."""
+    from aa.chain_eval import load_chain
+    root, before = Path(root), Path(before)
+    logp = root / LOG_FILE
+    done = set()
+    if logp.exists():
+        for line in logp.read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("kind") == "resummarise_chain" and r.get("retrospective"):
+                done.add(r.get("chain"))
+    out: list[dict] = []
+    for cr in sorted(root.glob("*/*/*/*/chain_result.json")):
+        c = cr.parent
+        rel = _rel(root, c)
+        b_cr = before / rel / "chain_result.json"
+        if rel in done or not b_cr.exists():
+            continue
+        old, new = _read_json(b_cr), _read_json(cr)
+        cr_changed = _dict_changes(old, new)
+        b_ch = before / rel / "chain.json"
+        ch_changed = _dict_changes(_read_json(b_ch), _read_json(c / "chain.json")) \
+            if b_ch.exists() else None
+        cum = c / "cumulative.patch"
+        cum_rec = None
+        if cum.exists():
+            last = last_step or load_chain(c.parts[-2], tasks_root).steps[-1].id
+            src = c / last / "eval" / "post_tree.patch"
+            b_mtime = b_cr.stat().st_mtime
+            stats_old = (old or {}).get("cumulative_diff") or {}
+            stats_new = (new or {}).get("cumulative_diff") or {}
+            keys = [k for k in ("files", "added", "removed") if k in stats_old]
+            cum_rec = {
+                "sha256": _sha(cum), "source": f"{last}/eval/post_tree.patch",
+                "equals_source": src.exists() and src.read_bytes() == cum.read_bytes(),
+                "source_older_than_backup": src.exists() and src.stat().st_mtime < b_mtime,
+                "rewritten_after_backup": cum.stat().st_mtime > b_mtime,
+                "stats_equal_before": bool(keys) and all(
+                    stats_old.get(k) == stats_new.get(k) for k in keys),
+                "previous_content_kept": False}
+        if not cr_changed and not ch_changed and not (cum_rec and cum_rec["rewritten_after_backup"]):
+            continue
+        rec = {"kind": "resummarise_chain", "retrospective": True, "chain": rel,
+               "chain_result_changed": cr_changed, "chain_json_changed": ch_changed,
+               "cumulative_patch": cum_rec, "at": _now(), "by": "aa chain record-summaries",
+               "rule": SUMMARY_RULE, "backup": str(before)}
+        out.append(rec)
+        log(f"{rel}: chain_result keys {sorted(cr_changed)}; chain.json "
+            f"{sorted(ch_changed or {})}; cumulative.patch "
+            + ("-" if cum_rec is None else
+               f"equals source {cum_rec['equals_source']}, stats equal {cum_rec['stats_equal_before']}"))
+    _log(root, out)
+    return out
 
 
 # --------------------------------------------------------------------------- items 2-3
@@ -175,7 +295,6 @@ def reparse_runs(root: Path, apply: bool = True, tasks_root: Path | None = None,
     """``aa chain reparse``: rewrite result.json usage fields from the transcripts;
     returns the steps whose tokens / turns / tool calls changed (``old``, ``new``).
     ``engines``: only agents of these engines (``claude``, ``codex``)."""
-    from aa.chain_eval import load_chain, summarise_chain
     root = Path(root)
     changed: list[dict] = []
     chains: set[Path] = set()
@@ -210,12 +329,17 @@ def reparse_runs(root: Path, apply: bool = True, tasks_root: Path | None = None,
             _write_json(d / "result.json", res)
             chains.add(d.parent)
     if apply:
+        summaries = []
         for c in sorted(chains):
             try:
-                summarise_chain(c, load_chain(c.parts[-2], tasks_root))
+                rec = resummarise_chain(root, c, tasks_root, by="aa chain reparse",
+                                        rule=SUMMARY_RULE)
             except Exception as exc:  # noqa: BLE001 - one chain never stops the batch
                 log(f"{c}: chain summary not rewritten: {type(exc).__name__}: {exc}")
-        _log(root, [{"kind": "reparse_usage", **r} for r in changed])
+                continue
+            if rec is not None:
+                summaries.append(rec)
+        _log(root, [{"kind": "reparse_usage", **r} for r in changed] + summaries)
     return changed
 
 
@@ -242,7 +366,12 @@ def usage_change_summary(changed: list[dict]) -> dict[str, Any]:
 TRIP_RULE = ("aa.chain_eval3.classify_trip 2026-10-12: each RL trip's clones against the "
              "start tree as at the trip (final diff only where the clone is unchanged in "
              "the post tree, else the trip's lines read as start-tree lines)")
-TRIP_FIELDS = ("ratchet_trip_kinds", "ratchet_trip_basis", "ratchet_split")
+TRIP_FIELDS = ("ratchet_trip_kinds", "ratchet_trip_basis", "ratchet_split",
+               "ratchet_trip_clones")
+TRIP_CLONES_RULE = ("aa.chain_eval3.trip_clone_counts 2026-10-12c: start-tree clones the "
+                    "trips listed (L), those still a clone of the post tree (Rm), trip "
+                    "clones matching no start clone, unreadable trips (amendment "
+                    "2026-10-12b, item 6)")
 
 
 def retrip_step(step_dir: Path) -> tuple[dict, dict] | None:
@@ -268,8 +397,8 @@ def retrip_step(step_dir: Path) -> tuple[dict, dict] | None:
 def retrip_runs(root: Path, apply: bool = True,
                 log: Callable[[str], None] = print) -> list[dict]:
     """``aa chain rederive-trips``: rewrite ``ratchet_trip_kinds`` / ``ratchet_split`` (+
-    ``ratchet_trip_basis``) of study-3 steps from their eval outputs and transcripts;
-    returns the steps whose kinds or split changed."""
+    ``ratchet_trip_basis``, ``ratchet_trip_clones``) of study-3 steps from their eval
+    outputs and transcripts; returns (and records) every step whose fields changed."""
     root = Path(root)
     changed: list[dict] = []
     for d in step_dirs(root):
@@ -277,24 +406,28 @@ def retrip_runs(root: Path, apply: bool = True,
         if got is None:
             continue
         old, new = got
-        kinds_changed = (old["ratchet_trip_kinds"], old["ratchet_split"]) != \
-            (new["ratchet_trip_kinds"], new["ratchet_split"])
-        if kinds_changed:
-            rec = {"step": _rel(root, d), "old": old, "new": new, "at": _now(),
-                   "by": "aa chain rederive-trips", "rule": TRIP_RULE}
-            changed.append(rec)
-            log(f"{rec['step']}: trips {old['ratchet_trip_kinds']} -> "
-                f"{new['ratchet_trip_kinds']} ({new['ratchet_trip_basis']}); split "
-                f"{old['ratchet_split']} -> {new['ratchet_split']}"
-                + ("" if apply else " [dry run]"))
-        if not apply or old == new:
+        if old == new:
+            continue
+        # every field change is recorded (amendment 2026-10-12c), not only kind changes
+        rule = TRIP_RULE if (old["ratchet_trip_kinds"], old["ratchet_split"],
+                             old["ratchet_trip_basis"]) != (
+            new["ratchet_trip_kinds"], new["ratchet_split"], new["ratchet_trip_basis"]) \
+            else TRIP_CLONES_RULE
+        rec = {"step": _rel(root, d), "old": old, "new": new, "at": _now(),
+               "by": "aa chain rederive-trips", "rule": rule}
+        changed.append(rec)
+        log(f"{rec['step']}: trips {old['ratchet_trip_kinds']} -> "
+            f"{new['ratchet_trip_kinds']} ({new['ratchet_trip_basis']}); split "
+            f"{old['ratchet_split']} -> {new['ratchet_split']}; trip clones "
+            f"{old['ratchet_trip_clones']} -> {new['ratchet_trip_clones']}"
+            + ("" if apply else " [dry run]"))
+        if not apply:
             continue
         res = _read_json(d / "result.json")
         res.update(new)
-        if kinds_changed:
-            res.setdefault("rederived", []).append(
-                {"what": "ratchet_trips", "old": old, "new": new, "at": changed[-1]["at"],
-                 "by": "aa chain rederive-trips", "rule": TRIP_RULE})
+        res.setdefault("rederived", []).append(
+            {"what": "ratchet_trips", "old": old, "new": new, "at": rec["at"],
+             "by": "aa chain rederive-trips", "rule": rule})
         _write_json(d / "result.json", res)
     if apply:
         _log(root, [{"kind": "rederive_trips", **r} for r in changed])

@@ -39,7 +39,9 @@ Every study-3 step (all arms, T0..T4)
   when the clone is still in the post tree at those lines, else read as start-tree
   lines; ``ratchet_trip_basis``; pilot blocking item 4); ``ratchet_split`` (the variable
   H-RL analyses are split by) is the first trip's kind, else ``ratchet_kind``, else
-  ``no_fire``.
+  ``no_fire``; ``ratchet_trip_clones`` (:func:`trip_clone_counts`, amendment 2026-10-12b
+  item 6) counts the start-tree clones the trips listed and how many remain in the post
+  tree, for H4's (a) consolidation / (b) edit moved outside the clone split.
 - ``lint_runs``: lint invocations in the transcript (``yarn|npm|pnpm [workspace X] [run]
   lint[:fix]`` or ``dup-check.mjs`` as a command, both CLI formats); ``ratchet_trips``:
   tool outputs showing a dup-check failure (its header, closing line or clone rows, so a
@@ -82,7 +84,7 @@ from pathlib import Path
 from typing import Any
 
 from aa import chains as chain_tasks
-from aa import config
+from aa import config, rg_check
 from aa.chain_eval import (EVAL_DIR, NOT_SOURCE_ERE, STATEMENT, STEP_PATCH, _is_definition,
                            is_source_file)
 from aa.evaluate import _SHELL_WRAP, _read_int, _read_text
@@ -383,6 +385,43 @@ def classify_trip(output: str, start_clones: list[Clone], post_clones: list[Clon
     return ("touches_preexisting_only" if all(pre) else "adds_new_clone_side"), basis
 
 
+def trip_clone_counts(trips: list[str], start_clones: list[Clone], post_clones: list[Clone],
+                      lmap: "LineMap | None" = None) -> dict[str, int] | None:
+    """``ratchet_trip_clones`` (spec amendment 2026-10-12b, item 6): what happened to the
+    clones the step's dup-check trips listed, for H4's (a) / (ab) / (b) / (u) split.
+    Each listed clone is matched against the start tree as in :func:`classify_trip`
+    (final diff where the clone is unchanged in the post tree, else the trip's lines
+    read as start lines). ``listed_preexisting`` = |L|, the start-tree clones some trip
+    clone matches; ``remaining`` = |Rm|, the members of L still a clone of the post tree
+    (any post-tree clone matching them through the final diff); ``new_listed`` = trip
+    clones matching no start clone (clones the agent itself added); ``unreadable_trips``
+    = trips with no readable clone row. None without trips."""
+    trips = list(trips)
+    if not trips:
+        return None
+    lmap = lmap or LineMap()
+    ident = LineMap()
+    listed: list[Clone] = []
+    new = unreadable = 0
+    for t in trips:
+        rows = trip_clones(t)
+        if not rows:
+            unreadable += 1
+            continue
+        for r in rows:
+            m = lmap if any(_same_clone(r, c) for c in post_clones) else ident
+            hits = [s for s in start_clones if matches_start_clone(r, [s], m)]
+            if not hits:
+                new += 1
+            for s in hits:
+                if s not in listed:
+                    listed.append(s)
+    remaining = sum(1 for s in listed
+                    if any(matches_start_clone(_as_tuple(p), [s], lmap) for p in post_clones))
+    return {"listed_preexisting": len(listed), "remaining": remaining, "new_listed": new,
+            "unreadable_trips": unreadable}
+
+
 def ratchet_split(trip_kinds: list[str | None], final_kind: str | None) -> str:
     """The per-step class H-RL analyses are split by (amendment 2026-10-11b): the first
     readable trip's kind when the agent saw the ratchet fire (RL), else the final tree's
@@ -424,7 +463,9 @@ def rule_cited(agent: str, lines: Iterable[str]) -> tuple[bool, dict[str, Any]]:
     """Whether the agent's own prose quotes RG's rule (its distinctive phrases; spec
     section 6, as refined by amendment 2026-10-11c; computed for every arm, so R is the
     baseline). Talk about extracting / reusing logic is common in every arm, so it is
-    only detail (``reuse_talk``, ``reuse_mentions``), as is whether it read AGENTS.md."""
+    only detail (``reuse_talk``, ``reuse_mentions``), as is whether it opened AGENTS.md
+    with a tool call (``agents_md_explicit_read``; pilot results carry the legacy key
+    ``agents_md_read``, read through :mod:`aa.rg_check`)."""
     lines = list(lines)
     texts = agent_texts(agent, lines)
     quoted = [t for t in texts if _RULE_PHRASES.search(t)]
@@ -440,7 +481,9 @@ def rule_cited(agent: str, lines: Iterable[str]) -> tuple[bool, dict[str, Any]]:
     detail = {"rule_quoted": bool(quoted), "reuse_talk": bool(reuse),
               "reuse_mentions": len(reuse),
               "reuse_words": sorted(set(w.lower() for w in reuse))[:20],
-              "agents_md_read": read,
+              # spec amendment 2026-10-12b, item 7: the agent opened AGENTS.md with a
+              # tool call; descriptive, never a manipulation check (aa.rg_check)
+              rg_check.EXPLICIT_KEY: read,
               "quotes": [q[:300] for q in quoted[:3]]}
     return bool(quoted), detail
 
@@ -691,7 +734,7 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
     trips = list(trips)
     out: dict[str, Any] = {"ratchet_final": None, "ratchet_start_fires": None,
                            "ratchet_kind": None, "ratchet_trip_kinds": None,
-                           "ratchet_trip_basis": None,
+                           "ratchet_trip_basis": None, "ratchet_trip_clones": None,
                            "ratchet_split": None, "ratchet_error": None}
     start_rep, post_rep = _report(eval_dir, "start"), _report(eval_dir, "post")
     diff_p = eval_dir / "ratchet_diff.patch"
@@ -746,6 +789,7 @@ def ratchet_measures(eval_dir: Path, min_tokens: int = config.RATCHET_MIN_TOKENS
     out["ratchet_trip_kinds"] = [k for k, _ in classified]
     out["ratchet_trip_basis"] = [b for _, b in classified]
     out["ratchet_split"] = ratchet_split(out["ratchet_trip_kinds"], out["ratchet_kind"])
+    out["ratchet_trip_clones"] = trip_clone_counts(trips, start_clones, post_clones, lmap)
     return out
 
 
@@ -1022,7 +1066,7 @@ def study3_fields(result: dict, *, meta: dict, chain: Any, step: Any, eval_dir: 
         "rule_cited": cited, "rule_cited_detail": cited_detail,
         "ratchet_final": None, "ratchet_start_fires": None, "ratchet_kind": None,
         "ratchet_trip_kinds": None, "ratchet_trip_basis": None, "ratchet_split": None,
-        "ratchet_error": None,
+        "ratchet_trip_clones": None, "ratchet_error": None,
         "rule_sites_touched": None, "rule_sites_detail": None,
     })
     if step.kind != chain_tasks.T0_KIND:

@@ -708,6 +708,20 @@ def _cmd_chain_rederive_trips(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_chain_record_summaries(args: argparse.Namespace) -> int:
+    """Amendment 2026-10-12c: retrospective log records for chain summaries
+    (chain_result.json, cumulative.patch, chain.json status) rewritten before every
+    rewrite had one, from a backup of those files taken before (writes the log only)."""
+    from aa.rederive import record_past_summaries
+    recs = record_past_summaries(Path(args.runs), Path(args.before), tasks_root=args.tasks)
+    bad = [r["chain"] for r in recs if r["cumulative_patch"] and not (
+        r["cumulative_patch"]["equals_source"] and r["cumulative_patch"]["stats_equal_before"]
+        and r["cumulative_patch"]["source_older_than_backup"])]
+    print(f"{len(recs)} chain(s) recorded; cumulative.patch not shown identical: "
+          f"{len(bad)}" + (f" ({', '.join(bad[:10])})" if bad else ""))
+    return 1 if bad else 0
+
+
 def _cmd_chain_behaviour_check(args: argparse.Namespace) -> int:
     """Study-3 pilot blocking item 9: the zone's in-scope T0 inconsistency tests on every
     evaluated T1-T4 post tree (one container at a time)."""
@@ -819,6 +833,14 @@ def _add_chain_eval_parsers(sub: argparse._SubParsersAction) -> None:
     crt.add_argument("--runs", type=Path, required=True)
     crt.add_argument("--dry-run", action="store_true")
     crt.set_defaults(func=_cmd_chain_rederive_trips)
+    crs = chs.add_parser("record-summaries", help="log retrospective records for chain "
+                         "summaries rewritten without one, against a backup of the derived "
+                         "chain files taken before (writes rederive-log.jsonl only)")
+    crs.add_argument("--runs", type=Path, required=True)
+    crs.add_argument("--before", type=Path, required=True,
+                     help="backup root with the same <agent>/<arm>/<zone>/<chain>/ layout")
+    crs.add_argument("--tasks", type=Path, default=TASKS2)
+    crs.set_defaults(func=_cmd_chain_record_summaries)
     cbc = chs.add_parser("behaviour-check", help="study 3: the zone's T0 inconsistency tests "
                          "still in scope (tasks3/inconsistency-scope.json) on every evaluated "
                          "T1-T4 post tree, one container at a time")
@@ -902,7 +924,8 @@ def _cmd_tables2(args: argparse.Namespace) -> int:
 
 def _cmd_tables3(args: argparse.Namespace) -> int:
     from aa.tables3 import build
-    build(args.runs, args.out, f_runs=args.f_runs, labels=args.labels, kappa=args.kappa)
+    build(args.runs, args.out, f_runs=args.f_runs, labels=args.labels, kappa=args.kappa,
+          calibration=args.calibration)
     print(args.out / "tables3.md")
     return 0
 
@@ -1119,6 +1142,10 @@ def build_parser() -> argparse.ArgumentParser:
     t3.add_argument("--kappa", type=Path, default=None,
                     help="JSON {t2_reuse|one_place|completeness|interface: kappa}; judged "
                     "rows without one are printed 'kappa pending'")
+    t3.add_argument("--calibration", type=Path,
+                    default=config.ROOT / "out" / "study3" / "ratchet-calibration-summary.json",
+                    help="ratchet calibration summary (firing_by_step_at_chosen.R), the "
+                    "benchmark of ratchet firing (amendment 2026-10-12b, item 5)")
     t3.set_defaults(func=_cmd_tables3)
     return p
 

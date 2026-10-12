@@ -229,10 +229,13 @@ def test_reparse_rewrites_result_usage_with_a_record(tmp_path):
     cr_x = json.loads((x.parent / "chain_result.json").read_text())
     assert cr_x["totals"]["t1_tn"]["tokens"] is None
     assert cr_x["totals"]["t1_tn"]["tokens_missing_steps"] == 1
-    log = (runs / "rederive-log.jsonl").read_text().splitlines()
-    assert len(log) == 2
+    log = [json.loads(x) for x in (runs / "rederive-log.jsonl").read_text().splitlines()]
+    assert [r["kind"] for r in log] == ["reparse_usage"] * 2 + ["resummarise_chain"] * 2
+    # the rewritten chain summaries are recorded too (amendment 2026-10-12c)
+    assert {r["chain"] for r in log[2:]} == {"claude/RL/Z4/0", "codex/R/Z3/0"}
     # idempotent
     assert rederive.reparse_runs(runs) == []
+    assert len((runs / "rederive-log.jsonl").read_text().splitlines()) == 4
 
 
 # --------------------------------------------------------------------------- tables

@@ -6,10 +6,11 @@ the agent's context themselves, so nobody opens it with a tool call, and the rul
 quoted in 0/48 RG steps. RG compliance is therefore measured by behaviour only
 (:data:`RG_COMPLIANCE_MEASURES`). What ``rule_cited`` recorded as ``agents_md_read`` is
 renamed ``agents_md_explicit_read``: whether the agent opened AGENTS.md with a tool call,
-descriptive and never a manipulation check. ``aa.chain_eval3.rule_cited`` writes the
-legacy key until it is renamed there; readers go through :func:`agents_md_explicit_read`
-or :func:`normalise_rule_detail`, which accept both keys, so stored ``result.json`` files
-(runs3-pilot) need no re-derivation for the rename.
+descriptive and never a manipulation check. ``aa.chain_eval3.rule_cited`` writes the new
+key (amendment 2026-10-12c); results evaluated before (runs3-pilot) keep the legacy one,
+so readers (``aa tables3``) go through :func:`agents_md_explicit_read` or
+:func:`normalise_rule_detail`, which accept both keys, and stored ``result.json`` files
+need no re-derivation for the rename.
 """
 from __future__ import annotations
 

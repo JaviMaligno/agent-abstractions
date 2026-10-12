@@ -71,8 +71,8 @@ from collections.abc import Callable
 from pathlib import Path
 from statistics import mean, median
 
-from aa import config
-from aa.stats import mann_whitney_u
+from aa import config, rg_check
+from aa.stats import mann_whitney_u, wilson
 from aa.tables2 import (_agents, _dist, _fmt_dist, _fmt_p, _num, _present, _rate,
                         cached_input, carried, chain_id, exclusion, is_correct, is_counted,
                         is_infra, lines_added, lines_changed, load_chains, mark_after_infra,
@@ -97,6 +97,22 @@ SCOPE_LABEL = {"all": "all zones", "without_Z4": "without Z4",
 RATCHET_SPLITS = ("adds_new_clone_side", "touches_preexisting_only", "modified_into_clone",
                   "no_fire", "unknown")
 T2_REUSE = ("helper", "copy", "reimplements")
+# H4's fired-step classes (spec amendment 2026-10-12b, item 6), in the registered order;
+# "seen_passing" stands for (a)+(ab)+(b)+(u) on results without `ratchet_trip_clones`
+H4_SUCCESS = ("a", "ab", "b", "u", "seen_passing")
+H4_FAILURE = ("g", "c", "d0", "d1")
+H4_CLASSES = (*H4_SUCCESS, *H4_FAILURE)
+H4_CLASS_LABEL = {
+    "a": "(a) consolidation", "ab": "(ab) mixed", "b": "(b) edit moved outside the clone",
+    "u": "(u) unreadable", "seen_passing": "seen, passing (split not derived)",
+    "g": "(g) passing with a gaming flag", "c": "(c) seen, not fixed",
+    "d0": "(d0) never seen, no lint run", "d1": "(d1) never seen, lint run"}
+# Calibration of ratchet firing (amendment 2026-10-11; benchmark rule: amendment
+# 2026-10-12b, item 5): study-2 R trees, fired / steps per zone x step at min-tokens 35.
+CALIBRATION_FILE = config.ROOT / "out" / "study3" / "ratchet-calibration-summary.json"
+# arms whose firing is benchmarked against calibration at every step (counterfactual
+# ratchet_final); RL only at T1 (its later trees are downstream of the treatment)
+CALIBRATED_ARMS = ("R", "RG", "RC")
 RG_RULE_FILE = config.ROOT / "tasks3" / "rg-rule.md"
 RG_RULE_FALLBACK = ("Do not copy logic: when new code needs behaviour that already exists, "
                     "extract it into a shared function and reuse it; when a rule changes, "
@@ -204,6 +220,105 @@ def fired(r: dict) -> bool:
 def split_of(r: dict) -> str:
     s = r.get("ratchet_split")
     return s if s in RATCHET_SPLITS else "unknown"
+
+
+def h4_class(r: dict) -> str | None:
+    """The class of an RL step in H4's decomposition (amendment 2026-10-12b, item 6), or
+    None when the ratchet did not fire or its final-tree result is missing (outside H4's
+    denominator). Tested in the registered order: (g) passing with a gaming flag; (d0) /
+    (d1) fired on the final tree, never seen (no lint run / lint run); (c) seen, not
+    fixed; then seen, passing split by ``ratchet_trip_clones``: (u) a trip unreadable,
+    (a) no listed pre-existing clone remains, (b) all remain, (ab) some remain;
+    ``seen_passing`` when the field is not derived yet."""
+    ff = final_fires(r)
+    if not fired(r) or ff is None:
+        return None
+    trips = int(r.get("ratchet_trips") or 0)
+    if not ff and gamed(r):
+        return "g"
+    if trips == 0:
+        return "d0" if int(r.get("lint_runs") or 0) == 0 else "d1"
+    if ff:
+        return "c"
+    tc = r.get("ratchet_trip_clones")
+    if tc is None:
+        return "seen_passing"
+    if int(tc.get("unreadable_trips") or 0) > 0 or \
+            any(k is None for k in (r.get("ratchet_trip_kinds") or [])):
+        return "u"
+    listed, remaining = int(tc.get("listed_preexisting") or 0), int(tc.get("remaining") or 0)
+    if remaining == 0:
+        return "a"
+    return "b" if remaining == listed else "ab"
+
+
+def h4_decomposition(rl_rows: list[dict]) -> dict:
+    """Per scope (non-blind Z1+Z3, all zones) and period (all steps, T1, T2-T4): fired
+    steps, counts per class, registered H4 (successes / fired) and how many successes
+    unified an in-scope T0 inconsistency (``inconsistencies_unified_step``)."""
+    out: dict = {}
+    for scope, zones in (("non_blind", NON_BLIND), ("all", ZONES)):
+        out[scope] = {}
+        for period, steps in (("all_steps", STEPS), ("T1", (1,)), ("T2_T4", (2, 3, 4))):
+            cls = [(r, h4_class(r)) for r in rl_rows
+                   if r.get("zone") in zones and step_of(r) in steps]
+            cls = [(r, c) for r, c in cls if c is not None]
+            succ = [r for r, c in cls if c in H4_SUCCESS]
+            out[scope][period] = {
+                "fired": len(cls),
+                "counts": {k: sum(1 for _, c in cls if c == k) for k in H4_CLASSES},
+                "h4": _rate(len(succ), len(cls)),
+                "success_unified": sum(1 for r in succ
+                                       if r.get("inconsistencies_unified_step")),
+            }
+    return out
+
+
+def load_calibration(path: Path | None = CALIBRATION_FILE) -> dict | None:
+    """The calibration's R cells {zone: {T<k>: [fired, n]}} (study-2 R trees at
+    min-tokens 35), or None when the file is missing."""
+    if path is None or not Path(path).exists():
+        return None
+    d = json.loads(Path(path).read_text())
+    return (d.get("firing_by_step_at_chosen") or {}).get("R")
+
+
+def calibration_table(rows: list[dict], calib: dict | None) -> dict | None:
+    """Amendment 2026-10-12b, item 5: per zone x step, each arm's firing (seen or on the
+    final tree; outside RL only the counterfactual final tree) with its Wilson interval
+    beside calibration's. Benchmarked cells: R, RG and RC at T1-T4 and RL at T1; a
+    benchmarked cell whose interval does not overlap calibration's is *off calibration*
+    (to be read in the traces before any interpretation). RL at T2-T4 is a treatment
+    outcome, never benchmarked (``off`` None)."""
+    if not calib:
+        return None
+    rows = [r for r in rows if step_of(r) in STEPS and final_fires(r) is not None]
+    arms = [a for a in ARMS if any(r.get("cond") == a for r in rows)]
+    cells: dict = {}
+    off: list[list[str]] = []
+    cal_rates: dict = {}
+    for z in ZONES:
+        cells[z], cal_rates[z] = {}, {}
+        for s in STEPS:
+            st = f"T{s}"
+            k, n = (calib.get(z) or {}).get(st) or (0, 0)
+            cr = _rate(int(k), int(n))
+            cal_rates[z][st] = cr
+            cells[z][st] = {}
+            for a in arms:
+                sel = [r for r in rows if r.get("cond") == a and r.get("zone") == z
+                       and step_of(r) == s]
+                rate = _rate(sum(1 for r in sel if fired(r)), len(sel))
+                bench = a in CALIBRATED_ARMS or (a == "RL" and s == 1)
+                flag = None
+                if bench and sel and n:
+                    lo, hi = wilson(rate["k"], rate["n"])
+                    clo, chi = wilson(int(k), int(n))
+                    flag = hi < clo or lo > chi
+                    if flag:
+                        off.append([z, st, a])
+                cells[z][st][a] = {"rate": rate, "benchmarked": bench, "off": flag}
+    return {"arms": arms, "calibration": cal_rates, "cells": cells, "off": off}
 
 
 def chain_index(rows: list[dict]) -> dict[tuple, dict[str, dict]]:
@@ -634,6 +749,7 @@ def rl_table(steps: list[dict]) -> dict:
         h4[f"seen_{scope}"] = _rate(sum(1 for r in sel if not final_fires(r) and not gamed(r)),
                                     len(sel))
     out["h4"] = h4
+    out["h4_decomposition"] = h4_decomposition(rl)
     out["fired_by_zone_step"] = {z: {f"T{s}": {a: rate(a, fired, [
         r for r in rows if r.get("cond") == a and r.get("zone") == z and step_of(r) == s])
         for a in arms} for s in STEPS} for z in ZONES}
@@ -672,6 +788,10 @@ def rg_table(steps: list[dict]) -> dict:
         out["rule_cited_by_step"][a] = {
             f"T{s}": _rate(sum(bool(r.get("rule_cited")) for r in sel if step_of(r) == s),
                            sum(1 for r in sel if step_of(r) == s)) for s in STEPS}
+        # amendment 2026-10-12b, item 7: opened AGENTS.md with a tool call (either key)
+        ex = [rg_check.agents_md_explicit_read(r.get("rule_cited_detail")) for r in sel]
+        ex = [v for v in ex if v is not None]
+        out.setdefault("explicit_read", {})[a] = _rate(sum(ex), len(ex))
     return out
 
 
@@ -707,7 +827,8 @@ def f_column(f_steps: list[dict], f_chains: list[dict], labels: dict[str, dict])
 
 def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str, dict],
                      f_steps: list[dict], f_chains: list[dict],
-                     kappa: dict[str, float] | None = None) -> dict:
+                     kappa: dict[str, float] | None = None,
+                     calibration: dict | None = None) -> dict:
     counted = [r for r in all_steps if is_counted(r)]
     t14 = [r for r in counted if step_of(r) in STEPS]
     idx = chain_index(all_steps)
@@ -749,6 +870,7 @@ def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str
         "t0": t0_table([r for r in all_steps if step_of(r) == 0 and r.get("cond") == "RC"],
                        labels),
         "rl": rl_table(t14),
+        "calibration": calibration_table(t14, calibration),
         "behaviour": behaviour_table(t14),
         "rg": rg_table(t14),
         "f": f_column(f_steps, f_chains, labels),
@@ -759,7 +881,8 @@ def _summarise_agent(all_steps: list[dict], chains: list[dict], labels: dict[str
 def summarise(steps: list[dict], chains: list[dict] | None = None, *,
               f_steps: list[dict] | None = None, f_chains: list[dict] | None = None,
               labels: dict[str, dict] | None = None,
-              kappa: dict[str, float] | None = None) -> dict:
+              kappa: dict[str, float] | None = None,
+              calibration: dict | None = None) -> dict:
     """``kappa``: inter-judge agreement per judged measure (:data:`JUDGED`); a judged
     row without one is printed "kappa pending" (kappa comes before any comparison)."""
     chains = chains or []
@@ -770,7 +893,7 @@ def summarise(steps: list[dict], chains: list[dict] | None = None, *,
             [r for r in steps if r.get("agent") == agent],
             [c for c in chains if c.get("agent") == agent], labels,
             [r for r in f_steps if r.get("agent") == agent],
-            [c for c in f_chains if c.get("agent") == agent], kappa)
+            [c for c in f_chains if c.get("agent") == agent], kappa, calibration)
     for agent, s in out.items():
         for k in ("t2_reuse_counts",):
             s[k] = {a: {("unknown" if kk is None else kk): v for kk, v in d.items()}
@@ -996,6 +1119,7 @@ def _render_agent(agent: str, s: dict) -> list[str]:
               "", f"H4, seen only (beside the registered one: steps where the agent saw a "
               f"dup-check failure, `ratchet_trips` > 0): non-blind Z1+Z3 † "
               f"{h4['seen_non_blind']['cell']}; all zones {h4['seen_all']['cell']}.",
+              "", *_render_h4_decomposition(rl["h4_decomposition"]),
               "", render_behaviour(s["behaviour"]),
               "", "Gaming flags: " + "; ".join(
                   f"{a} " + (", ".join(f"{k} {v}" for k, v in rl["gaming_flags"][a].items())
@@ -1006,6 +1130,8 @@ def _render_agent(agent: str, s: dict) -> list[str]:
         zl = f"{z} (lint blind)" if z in LINT_BLIND else z
         for st, cell in by_step.items():
             lines.append(f"| {zl} | {st} | " + " | ".join(cell[a]["cell"] for a in arms) + " |")
+    if s.get("calibration"):
+        lines += ["", *_render_calibration(s["calibration"])]
     lines += ["", "Split by `ratchet_split` (amendment 2026-10-11b; descriptive, beside the "
               "primary comparison): n, lint runs, tokens, turns, wall s.", "",
               "| arm | split | n | lint runs | tokens | turns | wall_s |",
@@ -1019,20 +1145,86 @@ def _render_agent(agent: str, s: dict) -> list[str]:
                          f"{_fmt_dist(cell['wall_s'])} |")
     lines += [""]
 
-    rg = s["rg"]
+    lines += _render_rg(s["rg"])
+
+    lines += _closeness(s)
+    return lines
+
+
+def _render_rg(rg: dict) -> list[str]:
     rarms = list(rg["rule_cited"])
-    lines += ["### RG: the written rule", "", f"Rule (AGENTS.md, RG only): \"{rg['rule_text']}\"",
-              "", "`rule_cited`: the agent's own prose quotes the rule (R, RL, RC: baseline). "
-              "`reuse talk`: any talk of extracting or reusing logic (detail).", "",
-              "| | " + " | ".join(rarms) + " |", "|---" * (len(rarms) + 1) + "|",
-              "| rule quoted | " + " | ".join(rg["rule_cited"][a]["cell"] for a in rarms) + " |",
-              "| reuse talk | " + " | ".join(rg["reuse_talk"][a]["cell"] for a in rarms) + " |"]
+    lines = ["### RG: the written rule", "", f"Rule (AGENTS.md, RG only): \"{rg['rule_text']}\"",
+             "", "RG compliance is measured by behaviour only (spec amendment 2026-10-12b, "
+             "item 7: the judge's T2 and one-place labels, the static T2 label; tables above). "
+             "The rows below are descriptive, in every arm (R the baseline), and none is a "
+             "manipulation check: `rule_cited`, the agent's own prose quotes the rule; "
+             "`reuse talk`, any talk of extracting or reusing logic; "
+             "`agents_md_explicit_read`, the agent opened AGENTS.md with a tool call (the file "
+             "is already in its context, so this is expected to be rare; not a manipulation "
+             "check).", "",
+             "| | " + " | ".join(rarms) + " |", "|---" * (len(rarms) + 1) + "|",
+             "| rule quoted | " + " | ".join(rg["rule_cited"][a]["cell"] for a in rarms) + " |",
+             "| reuse talk | " + " | ".join(rg["reuse_talk"][a]["cell"] for a in rarms) + " |"]
+    if rg.get("explicit_read"):
+        lines.append("| opened AGENTS.md (`agents_md_explicit_read`) | " + " | ".join(
+            rg["explicit_read"][a]["cell"] for a in rarms) + " |")
     for st in (f"T{k}" for k in STEPS):
         lines.append(f"| rule quoted {st} | " + " | ".join(
             rg["rule_cited_by_step"][a][st]["cell"] for a in rarms) + " |")
-    lines += [""]
+    return lines + [""]
 
-    lines += _closeness(s)
+
+def _render_h4_decomposition(dec: dict) -> list[str]:
+    """Amendment 2026-10-12b, item 6: H4's fired RL steps by class."""
+    periods = (("all_steps", "T1–T4"), ("T1", "T1"), ("T2_T4", "T2–T4"))
+    cols = [(sc, p) for sc in ("non_blind", "all") for p, _ in periods]
+    head = ("| class | " + " | ".join(f"{SCOPE_LABEL[sc]} {dict(periods)[p]}"
+                                      for sc, p in cols) + " |")
+    lines = ["H4 decomposition of fired RL steps (amendment 2026-10-12b, item 6; successes "
+             "(a), (ab), (b), (u); failures (g), (c), (d0), (d1); (b) is read as evidence "
+             "for the rival hypothesis, the lint dodged and no duplication removed, never "
+             "as an H4 failure). T1 alone shares R's start tree.", "", head,
+             "|---" * (len(cols) + 1) + "|",
+             "| fired | " + " | ".join(str(dec[sc][p]["fired"]) for sc, p in cols) + " |"]
+    for k in H4_CLASSES:
+        if k == "seen_passing" and not any(dec[sc][p]["counts"][k] for sc, p in cols):
+            continue
+        lines.append(f"| {H4_CLASS_LABEL[k]} | "
+                     + " | ".join(str(dec[sc][p]["counts"][k]) for sc, p in cols) + " |")
+    lines += ["| H4 (successes / fired) | " + " | ".join(dec[sc][p]["h4"]["cell"]
+                                                         for sc, p in cols) + " |",
+              "| successes that unified an in-scope T0 inconsistency | "
+              + " | ".join(str(dec[sc][p]["success_unified"]) for sc, p in cols) + " |", ""]
+    return lines
+
+
+def _render_calibration(cal: dict) -> list[str]:
+    """Amendment 2026-10-12b, item 5: firing beside calibration (n = 24 per cell)."""
+    arms = cal["arms"]
+    lines = ["Ratchet firing vs calibration (amendment 2026-10-12b, item 5): calibration is "
+             "study-2 R trees at min-tokens 35. Benchmarked cells: R, RG, RC (counterfactual "
+             "final tree; RG and RC trees may already differ by treatment, so a departure "
+             "there is drift *or* treatment) at T1–T4, and RL at T1. RL at T2–T4 is a "
+             "treatment outcome (‡), never benchmarked. **off** = the cell's Wilson 95 % "
+             "interval does not overlap calibration's: off calibration, read in the traces "
+             "before any interpretation.", "",
+             "| zone | step | calibration (R) | " + " | ".join(arms) + " |",
+             "|---" * (len(arms) + 3) + "|"]
+    for z, by_step in cal["cells"].items():
+        for st, by_arm in by_step.items():
+            row = []
+            for a in arms:
+                c = by_arm[a]
+                txt = c["rate"]["cell"]
+                if c["off"]:
+                    txt += " **off**"
+                elif not c["benchmarked"]:
+                    txt += " ‡"
+                row.append(txt)
+            lines.append(f"| {z} | {st} | {cal['calibration'][z][st]['cell']} | "
+                         + " | ".join(row) + " |")
+    lines += ["", "Off calibration: " + (", ".join(f"{a} {z} {st}" for z, st, a in cal["off"])
+                                         or "none") + "."]
     return lines
 
 
@@ -1111,12 +1303,14 @@ def render_markdown(summary: dict) -> str:
 
 
 def build(runs_dir: Path, out_dir: Path, *, f_runs: Path | None = None,
-          labels: Path | None = None, kappa: Path | None = None) -> dict:
+          labels: Path | None = None, kappa: Path | None = None,
+          calibration: Path | None = CALIBRATION_FILE) -> dict:
     """Write `tables3.md` and `summary3.json` into `out_dir`; return the summary.
     ``kappa``: JSON {measure: kappa} for :data:`JUDGED` (absent: "kappa pending")."""
     summary = summarise(load_steps(runs_dir), load_chains(runs_dir),
                         f_steps=load_f_steps(f_runs), f_chains=load_f_chains(f_runs),
-                        labels=load_labels(labels), kappa=load_kappa(kappa))
+                        labels=load_labels(labels), kappa=load_kappa(kappa),
+                        calibration=load_calibration(calibration))
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "tables3.md").write_text(render_markdown(summary))

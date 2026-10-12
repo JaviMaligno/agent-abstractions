@@ -144,7 +144,7 @@ def test_rule_cited():
             "id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'cat AGENTS.md'",
             "aggregated_output": "Do not copy logic"}})]
     cited, d = rule_cited("codex", codex)
-    assert not cited and d["agents_md_read"] and d["reuse_talk"]  # tool output is not prose
+    assert not cited and d["agents_md_explicit_read"] and d["reuse_talk"]  # tool output is not prose
     codex[0] = codex[0].replace("Consolidating the copies first.",
                                 "AGENTS.md: change it in one place, so I extract it.")
     cited, d = rule_cited("codex", codex)
