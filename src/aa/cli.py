@@ -488,10 +488,16 @@ def _chain_args(args: argparse.Namespace) -> tuple[int, list[str], list[str]] | 
 
 def _cmd_chain_run(args: argparse.Namespace) -> int:
     from aa import chain_runner as cr
+    from aa import runner
     sel = _chain_args(args)
     if sel is None:
         return 2
     study, conds, zones = sel
+    if config.engine(args.agent) == "codex":
+        problem = runner.codex_auth_problem(args.min_codex_auth_hours)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 2
     workers = args.workers if args.workers is not None else cr.STUDY_WORKERS[study]
     results = cr.run_all_chains(args.agent, conds, zones, cr.parse_indices(args.chains),
                                 workers=workers, runs_root=_chain_runs(args, study),
@@ -942,6 +948,8 @@ def build_parser() -> argparse.ArgumentParser:
                      help="count ('8' = 0..7) or indices ('0,2-3')")
     cr_.add_argument("--workers", type=int, default=None,
                      help="chains in parallel; default study 2: 3, study 3: 2 (Docker VM)")
+    cr_.add_argument("--min-codex-auth-hours", type=float, default=24.0,
+                     help="codex: refuse to start unless the login lasts this long")
     cr_.set_defaults(func=_cmd_chain_run)
     c1 = chp.add_parser("run-one", help="one chain (resumable), or one step with --step")
     c1.add_argument("--agent", required=True, choices=config.AGENTS)

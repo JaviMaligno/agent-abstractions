@@ -677,6 +677,9 @@ class ChainScheduler:
     sleep: Callable[[float], None] = time.sleep
     max_infra_attempts: int | None = runner.MAX_INFRA_ATTEMPTS
     log: Callable[[str], None] = print
+    # Checked before each dispatch; a message stops dispatching and marks the job and
+    # every pending one ``auth_expired`` (no infra attempt is spent; rerun to resume).
+    preflight: Callable[[ChainJob], str | None] | None = None
 
     def execute(self) -> dict[ChainJob, str]:
         done = ("ok", "setup_error")
@@ -693,6 +696,13 @@ class ChainScheduler:
                     if not pending:
                         return
                     job = pending.pop(0)
+                    problem = self.preflight(job) if self.preflight else None
+                    if problem:
+                        for j in [job, *pending]:
+                            results[j] = "auth_expired"
+                        pending.clear()
+                        self.log(f"{job}: stopped dispatching: {problem}")
+                        return
                     wait = pause_until[0] - time.monotonic()
                 if wait > 0:
                     self.sleep(wait)
@@ -762,4 +772,13 @@ def run_all_chains(agent: str, conds: Iterable[str], zones: Iterable[str],
         q, workers=workers,
         run=lambda j: run_chain(j.agent, j.cond, j.zone, j.chain_idx, runs_root, tasks_root,
                                 study=study, t0_root=t0_root),
-        status_of=_default_status_of(runs_root, tasks_root, t0_root)).execute()
+        status_of=_default_status_of(runs_root, tasks_root, t0_root),
+        preflight=_codex_preflight if config.engine(agent) == "codex" else None).execute()
+
+
+# A T0 step lasts up to 40 min plus evaluation-free grace; keep a margin.
+CODEX_MIN_HOURS_PER_JOB = 2.0
+
+
+def _codex_preflight(job: ChainJob) -> str | None:
+    return runner.codex_auth_problem(CODEX_MIN_HOURS_PER_JOB)

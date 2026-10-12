@@ -188,3 +188,13 @@ from its T0 tree; T0..T4 secondary; T0 packets with `sites.json`), `work/review3
 > `tree.txt`); a batch holds at most one packet per chain; `aa chain packets --study 3`
 > runs the study-3 exporter; T0 related tests retry failing files once (spec amendment
 > 2026-10-11f).
+
+- Note (2026-10-12, pilot): 7 Codex pilot chains ended `infra_exhausted` overnight. The
+  host `~/.codex/auth.json` (logged in 2026-10-01) is copied into each container and
+  container-side refreshes are never written back; when the 10-day access token expired,
+  parallel containers raced on the single-use refresh token and every later step got 401.
+  Not an agent failure (classified infra; the chains resume from the failed step after a
+  re-login). Guard added: `aa chain run --agent codex` refuses to start with < 24 h of
+  login left (`--min-codex-auth-hours`), and the scheduler stops dispatching (status
+  `auth_expired`, no infra attempts spent) when < 2 h remain. Re-login before the full run
+  if it could end within 24 h of expiry.

@@ -42,6 +42,36 @@ INSTALL_SCRIPT = config.ROOT / "substrate" / "docker" / "install-lint-deps.sh"
 PROMPT_TEMPLATE = Path(__file__).with_name("prompt.md")
 CLAUDE_TOKEN_FILE = Path.home() / ".aa-claude-token"
 CODEX_AUTH = Path.home() / ".codex" / "auth.json"
+CODEX_LOGIN_CMD = "codex logout; codex login  (nvm: ~/.nvm/versions/node/v22.14.0/bin/codex)"
+
+
+def codex_auth_hours_left(path: Path | None = None, now: float | None = None) -> float | None:
+    """Hours until the access token in the host's Codex auth.json expires (JWT ``exp``);
+    None when the file is missing or unreadable. Containers get a copy of this file and
+    their token refreshes are never written back, so a token that expires mid-run makes
+    parallel containers race on the single-use refresh token (all then fail with 401)."""
+    import base64
+    try:
+        tok = json.loads((path or CODEX_AUTH).read_text())["tokens"]["access_token"]
+        payload = tok.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload))["exp"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+    return (exp - (time.time() if now is None else now)) / 3600
+
+
+def codex_auth_problem(min_hours: float, path: Path | None = None) -> str | None:
+    """None if the Codex login lasts at least ``min_hours``; else a message saying how to log in."""
+    left = codex_auth_hours_left(path)
+    if left is None:
+        return f"codex auth.json missing or unreadable; run: {CODEX_LOGIN_CMD}"
+    if left < min_hours:
+        return (f"codex access token expires in {left:.1f} h (< {min_hours:g} h); "
+                f"run: {CODEX_LOGIN_CMD}")
+    return None
+
+
 CLI_VERSIONS = {"claude": "2.1.289", "haiku": "2.1.289", "codex": "0.159.3"}
 CPUS = "2"
 MEMORY = "6g"
