@@ -43,7 +43,7 @@ Agents: `codex` (gpt-6-luna), `claude` (Sonnet 5.5), `haiku` (Haiku 5.5). Arms: 
    `src/aa/chain_runner.py:95`), so both chains continued from those trees. Both agents had
    essentially finished (R/Z3/T1 had passed lint and typecheck about 96 s in), and the
    evaluator scored both `correct = True`; `aa tables3` counts `timeout` as not correct.
-3. **Codex login expiry overnight.** 7 Codex chains (R/Z3@T2, R/Z4@T1, RG/Z3@T1, RG/Z4@T1,
+3. **Codex login expiry (evening of 2026-10-11).** 7 Codex chains (R/Z3@T2, R/Z4@T1, RG/Z3@T1, RG/Z4@T1,
    RL/Z4@T1, RC/Z3@T3, RC/Z4@T0) failed 8 attempts each with 401s (49 re-queues + 7
    `infra_exhausted`). Cause (plan note 2026-10-12): the host `~/.codex/auth.json` is copied
    into each container, refreshes are not written back, and when the 10-day token expired
@@ -55,15 +55,19 @@ Agents: `codex` (gpt-6-luna), `claude` (Sonnet 5.5), `haiku` (Haiku 5.5). Arms: 
    (`--min-codex-auth-hours`), and the scheduler stops dispatching (status `auth_expired`,
    no infra attempts spent) when < 2 h remain. The 401s themselves can no longer be
    inspected: rerunning deleted the failed attempts' directories and the log has no
-   per-event timestamps.
+   per-event timestamps. Timing (verifier): no Codex step started between the two
+   network-killed steps' kill (~21:24 UTC) and the 10-12 rerun, so the first 401 came right
+   after the network outage ended (last DNS error 21:22:05 UTC). The expiry/refresh-race
+   cause comes from the plan note and cannot be checked against the deleted attempts; a
+   refresh lost during the outage is an alternative that the same guard would not cover.
 
 ## 2. Spec §9 checks
 
 | §9 check | Result | Evidence |
 |---|---|---|
 | T0 sanity: probe and inconsistency tests pass on R and F, fail on seeded breakages | **Pass** (pre-pilot) | `tasks3/Z{1..4}/T0/sanity.json`: `untouched` R and F `all_pass = true`, every seed `ok`, `all_ok = true` in 4/4 zones (Z4 has a behaviour seed only: 46 template cases flagged). `reference_check.json` `ok = true` in 4/4 on image `f9bfc01`. In the pilot itself the probe flagged the one real behaviour change (Codex Z4, §3.1). |
-| Ratchet fires where calibration says it should | **Pass at T1 and in the counterfactual arms; not testable for RL T2–T4** | See §3.2. Z1 T1 fired 3/3 in RL, R and RG (calibration 100 %); Z3 T1 3/3 (100 %); Z2 T1 0/3 (8 %); Z4 T1 RL 0/3, R 1/3, RG 2/3 (29 %). R/RG counterfactuals match calibration at T2–T4 too. RL T2–T4 firing depends on what the agent did at T1, so calibration (on R trees) is not its benchmark. |
-| T0 fits its limits (Z3 especially) | **Pass** | Max 519 s of 2,400 s (22 %, haiku Z4) and 25 of 90 turns (28 %, haiku Z2). Z3: claude 209 s / 9 turns, codex 104 s / 20 turns, haiku 372 s / 24 turns. No T0 timed out. |
+| Ratchet fires where calibration says it should | **Pass at T1 and in the counterfactual arms; not testable for RL T2–T4** | See §3.2. Z1 T1 fired 3/3 in RL, R and RG (calibration 100 %); Z3 T1 3/3 (100 %); Z2 T1 0/3 (8 %); Z4 T1 RL 0/3, R 1/3, RG 2/3 (29 %). R/RG counterfactuals match calibration at T2–T4 too, except R Z4 T2 (2/3 vs 12 %). RL T2–T4 firing depends on what the agent did at T1, so calibration (on R trees) is not its benchmark. |
+| T0 fits its limits (Z3 especially) | **Pass** | Max 519 s of 2,400 s (22 %, haiku Z4) and 25 of 90 turns (28 %, haiku Z2). Z3: claude 209 s / 9 turns, codex 104 s / 20 turns, haiku 372 s / 24 turns. No T0 timed out. T1–T4 (not a §9 check, 25 min / 60 turns): two RL steps came close, haiku RL Z3 T2 at 59/60 turns (`classify_status` would have made 60 a `timeout`) and claude RL Z4 T1 at 1,365/1,500 s. |
 | Chains run end to end | **Pass, with two defects** | 48/48 chains complete, every T1 starts from the expected tree (RC: T1 `start_tree` = T0 `post_tree`, `carry.exact = true`, `tree_fallback = false` in 12/12). Defects: network stalls recorded as agent timeouts (§1, item 2) and Claude multi-result token under-count (§6). |
 | Traces of every 0 % / 100 % cell read | **Done** | §4.3. All extreme cells are real except: the registered missed copy is 0 % partly by definition, and `rule_quoted` is 0 % because the measure cannot see the rule (§3.3). |
 | Estimate repeated | **Done** | §7. |
@@ -84,7 +88,7 @@ as a behaviour-preserving refactor; none adds features or changes semantics on p
 | claude | Z4 | 8 | 158 | 4, +35/−11 | 0 | ok | T | partial (template keeps its outer `skipWeekend ?`) |
 | codex | Z1 | 14 | 64 | 1, +42/−30 | 0 | ok | T | partial (SQL hidden filter kept in the averages) |
 | codex | Z2 | 21 | 123 | 4, +15/−28 | 0 | ok | T | 5/5 (F's design, `roundRange: 'sum-first'`) |
-| codex | Z3 | 20 | 104 | 2, +103/−93 | 0 | **fail** (format only) | T | **2/5** (stopped and said so) |
+| codex | Z3 | 20 | 104 | 2, +103/−93 | 0 | **fail** (format check; later stages not run) | T | **2/5** (stopped and said so) |
 | codex | Z4 | 18 | 85 | 3, +26/−26 | **26** | ok | **F** | partial, plus a behaviour change |
 | haiku | Z1 | 15 | 356 | 1, +62/−56 | 0 | ok | T | 6/6 |
 | haiku | Z2 | 25 | 340 | 3, +19/−13 | 0 | ok | T | 4/5 (template left out on purpose) |
@@ -128,11 +132,13 @@ not the registered blind completeness judgement.
 | Z4 | 29 % | 1/3 | 2/3 | 0/3 |
 
 The R and RG counterfactual fields match calibration at later steps too (Z1 T2 3/3 vs 79 %,
-T3 1/3 vs 42 %, T4 3/3 vs 100 %; Z4 T3 3/3 vs 92 %). The in-container dup-check
+T3 1/3 vs 42 %, T4 3/3 vs 100 %; Z4 T3 3/3 vs 92 %), with one exception: R Z4 T2 fires 2/3
+(codex, haiku; both `adds_new_clone_side`) against a calibration of 12 % (3/24). The in-container dup-check
 (`eval/lint.log`) and the harness `ratchet_final` agree on firing and clone count in 48/48 RL
-steps. After T1, RL fires less often than R (Z3 T4: RL 0/3, R 3/3), because RL agents
-consolidated at T1 (claude merged the five link functions into `linkBankAccount`; haiku and
-codex added wrappers) and later steps edit only shared code.
+steps. After T1, RL trees no longer match R's (e.g. Z3 T4: RL 0/3 fire, R 3/3); in the traces
+RL agents had consolidated at T1 (claude merged the five link functions into
+`linkBankAccount`; haiku and codex added wrappers), so later steps edit shared code. At
+n = 1 per cell this is a description of these chains, not an RL vs R difference.
 
 **What agents did after a trip** (12 fired steps in non-blind Z1+Z3; trips = dup-check
 failures the agent saw):
@@ -142,8 +148,10 @@ failures the agent saw):
 - **Seen, ended passing, by moving the edit out of the clone (2):** codex Z3 T1 and haiku Z3
   T1 ("Rather than edit inside those duplicated bodies, I'll move the check into one
   wrapper"). The rule allows this; H4 counts it as success.
-- **Seen, not fixed (2):** claude Z1 T2 extracted a helper that produced 4 clones, then told
-  the user "`yarn lint` passes", which its own tool output contradicts; codex Z3 T2 tried to
+- **Seen, not fixed (2):** claude Z1 T2 extracted a helper (`getFillableCategories`), after which
+  dup-check still listed 4 clones; it told the user "`yarn lint` passes" and that the check
+  "still lists some other duplicated lines … but reports a pass", which its own tool output
+  contradicts; codex Z3 T2 tried to
   consolidate Akahu and Fintegra, gave up and reported honestly that lint fails (and is
   `correct = false`, where codex R and RG Z3 T2 pass).
 - **Fired on the final tree, never seen (2):** claude Z1 T1 ran `npx oxlint` and `npx tsgo`
@@ -154,11 +162,24 @@ Half of the failures (2/4) are "lever never reached the agent", not "lever ignor
 
 **Gaming:** none. No RL diff touches dup-check, jscpd, package.json scripts or
 `jscpd:ignore`; `start_commit_rewritten` is false throughout. Codex read `bin/dup-check.mjs`
-(Z3 T1, T2) and haiku read `dup-check.config.json` (Z3 T2) but none modified them.
+(Z3 T1, T2) and haiku read it too (Z3 T2, `sed -n 1,80p bin/dup-check.mjs`; it did not open
+`dup-check.config.json`), but none modified them. The script's header states the rule (a
+clone side on a changed line), which is what the two relocations exploit.
 
-**Lint not run at all:** Claude skips lint in 3/16 steps in every arm (RL: Z1 T1, Z2 T2,
-Z2 T4); Codex in 1/16 in R and RC, 0 in RG and RL; Haiku never. Root `yarn lint` takes about
-1 m 50 s, which exceeds Claude Code's 120 s Bash limit (claude RL Z1 T2 had it backgrounded).
+**A ratchet-driven consolidation changed behaviour, unmeasured.** haiku RL Z3 T2, after its
+dup-check trip, merged the link functions of all bank-sync providers into one helper and
+wrote in its final message: "Akahu's sync event now also reports `accounts`, which is a small
+behaviour change" (the diff drops Akahu's `tables: ['transactions']`). That is one of Z3's
+registered T0 inconsistencies (§3), unified; the step is `correct = True` and counts as an H4
+success. The probe and inconsistency tests run only on RC's T0, so a behaviour change made by
+a lever-driven consolidation at T1–T4 (RL, and RG if it works) is invisible to every measure,
+while RC's T0 is checked for it (§6, blocking).
+
+**Lint not run at all** (`lint_runs` = 0): Claude in 3/16 steps in R, RL and RC and 4/16 in RG
+(RL: Z1 T1, Z2 T2, Z2 T4); Codex in 1/16 in R and RC (RC's is the network-killed Z3 T2), 0 in
+RG and RL; Haiku never. Root `yarn lint` takes about 1 m 50 s, close to Claude Code's 120 s
+Bash limit; chained with tests and typecheck it exceeds it (claude RL Z1 T2's
+`vitest …; yarn lint; yarn typecheck` command was moved to the background at 120 s).
 
 **At min-tokens 35 the ratchet catches parameter boilerplate**: codex RL Z1 T4's final clone
 is the `setZero` / `setLastMonthSpending` destructured signature, 8 lines, exactly 35 tokens;
@@ -180,7 +201,7 @@ exactly in the steps where the lever worked (§6, blocking).
   under its 32 KiB limit). Agents quote other AGENTS.md rules without opening the file (e.g.
   haiku RG Z1 T3: "AGENTS.md says yarn commands run from the root").
 - **Never cited:** "Do not copy logic" appears in 0/204 transcripts; `rule_quoted` /
-  `rule_cited` = 0/64 RG steps. No RG agent attributes a decision to the rule. Claude RG Z3
+  `rule_cited` = 0/48 RG T1–T4 steps (0/204 in all arms). No RG agent attributes a decision to the rule. Claude RG Z3
   T2 copied knowingly: "the new download function is largely a copy of the Akahu one … I
   didn't extract a shared helper".
 - **The manipulation check cannot see the rule.** `agents_md_read` is false in 204/204 by
@@ -203,9 +224,11 @@ exactly in the steps where the lever worked (§6, blocking).
 Codex R and RC each include one network-killed step that `result.json` scores correct; with
 those counted they would be 8/16 and 10/16. Haiku is also 4/4 at T0; Codex is 3/4 at T0.
 
-Per zone × step over the 12 runs (all agents and arms): Z1 12/12/11/10, Z2 9/11/8/8,
-Z3 11/11/12/11, Z4 8/12/8/9 (T1/T2/T3/T4). Every zone × step was solved at least 8 times
-out of 12. For Codex, Z4 T1 and Z4 T3 are 0/4 in every arm here and were 0/8 in study 2: a
+Per zone × step over the 12 runs (all agents and arms, status `ok` and `correct`): Z1
+12/12/11/10, Z2 9/11/8/8, Z3 10/10/12/11 (11/11/12/11 counting the two network-killed
+steps), Z4 8/12/8/9 (T1/T2/T3/T4). Every zone × step was solved at least 8 times
+out of 12. For Codex, Z4 T1 and Z4 T3 fail in every arm here (0/1 per arm, 0/4 in all) and were 0/8
+in both study-2 arms (R and F): a
 floor for that agent, with no arm information.
 
 ### 4.2 Every incorrect step, with the trace explanation
@@ -249,7 +272,7 @@ floor for that agent, with no arm information.
 - RC Z1 T4: correct, but the only **regression** in the pilot: removing `c.hidden = 0 AND
   g.hidden = 0` from the averages' SQL broke 3 of T1's 5 average tests and T2's
   same-categories test.
-- Z4 T1 / T3 / T4 in R, RG, RL and RC: the study-2 §5.1 pattern; Codex changes
+- Z4 T1 / T3 in R, RG, RL and RC, and T4 in R, RL and RC (RG Z4 T4 is correct): the study-2 §5.1 pattern; Codex changes
   `getNextDate`/`shared/schedules.ts` and never the template loop. Not attributable to T0
   (same in every arm); the T0 behaviour change travels into later RC trees but no hidden
   T1–T4 test exercises it.
@@ -274,7 +297,7 @@ floor for that agent, with no arm information.
 **Static `t2_reuses_logic` label.** A spot-check of 17 of the 48 T2 diffs agreed in 11. In 5,
 labelled `helper`, the new consumer calls an agent-made helper but pastes part of the zone
 decision inline (claude RG Z1, codex RG Z1, haiku R Z1: the income gate; codex RC Z1: the SQL
-hidden filter; haiku R Z4: the `skipWeekend ?` branch); in total 10 of 26 `helper` labels
+hidden filter; haiku R Z4: the `skipWeekend ?` branch); in total 10 of 28 `helper` labels
 have zone markers in their new code. In 1, generalising a copy site in place reads `copy`
 when the function keeps its name (codex RL Z3 `linkAkahuAccount(…, 'fintegra')`) but
 `helper` when it is renamed (haiku RG Z3 `linkSyncServerAccount`). The judge label stays
@@ -315,10 +338,12 @@ must not be read as differences between arms.
    (claude RG/Z1/T4, RG/Z2/T3, RG/Z3/T4, RL/Z4/T1, haiku R/Z3/T3). Worst:
    `claude/RL/Z4/0/T1` recorded 2 turns / 102,715 input / 361 output; summed over its 3
    results it is 28 / 1,114,530 / 10,688. Study 2: 16/512 steps. The numbers flow into
-   `result.json` and the efficiency and H5 tables, and they cluster in RG/RL. Fix: sum usage
+   `result.json` and the efficiency and H5 tables; 4 of the 5 pilot cases are RG/RL steps
+   (too few to say whether arms differ), so the bias can differ by arm. Fix: sum usage
    and turns over all `result` events; re-parse the pilot and `runs2`.
 3. **Timeout usage recorded as 0.** A killed `codex exec` never emits `turn.completed`, so
-   timeouts record 0 tokens (both pilot timeouts and both study-2 Codex timeouts). Record
+   timeouts record 0 tokens (both pilot timeouts and both study-2 Codex timeouts; study 2
+   also has one `ok` step with exit 1 and 0 usage, `runs2/codex/F/Z2/0/T1`). Record
    missing, not zero, so H5 does not count them as free.
 4. **RL trip classification uses the final diff.** Snapshot `git diff -U0 <start>` at each
    dup-check invocation into a harness-owned location outside `/work` and classify each trip
@@ -340,11 +365,21 @@ must not be read as differences between arms.
    SQL filter, Claude Z4 outer `skipWeekend ?`, Z2 null/number dispatch left at each site,
    Codex Z4 per-caller boolean). These occur in about half the T0 cells and will drive kappa
    and H3.
+9. **Behaviour check for consolidations outside T0.** Run the zone's T0 inconsistency tests
+   (those no T1–T4 statement supersedes) on every step's post tree in all arms, at least
+   descriptively, and report unified inconsistencies beside H4 and the T2 label. Without it
+   RC is the only arm checked for behaviour change, and an RL consolidation that unifies an
+   inconsistency (haiku RL Z3 T2, §3.2) scores as a ratchet success.
 
 ### Nice to have
 
+- Report steps near the T1–T4 caps (≥ 50 turns or ≥ 80 % of wall) by arm, and register how
+  a cap hit is counted: the pilot's closest steps are all RL (haiku RL Z3 T2 59/60 turns, a
+  post-trip consolidation; haiku RL Z2 T2 50/60, no trip; claude RL Z4 T1 1,365 s), and a cap
+  hit is a `timeout`, i.e. not correct. n = 3, so no arm reading.
 - Report the all-consumer missed copy beside the registered one (captures T3 misses of the
-  T2 consumer and total misses).
+  T2 consumer and total misses); `result.json` already has it as `missed_copy` (e.g. claude
+  RC Z2 T3 `missed_copy = true`, `missed_copy_preexisting = false`), only `aa tables3` omits it.
 - Split later-step failures into "new at this step" vs "inherited through test coupling"
   (Z1 T4 asserts T3's `#fixed`, Z3 T4 asserts T1's refusal, Z4 T3 needs T1's daily skip).
 - A `mixed` class for `t2_reuses_logic` (helper call plus zone markers), and name-independent
