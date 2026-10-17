@@ -923,8 +923,10 @@ only the secondary missed-copy table was looked at (in the run log of 2026-10-17
   from 6 to 10 GiB on 2026-10-15 18:08 BST and the Haiku block resumed with `--workers 4`:
   146 Haiku steps in 36 chains started then. The arms are interleaved, so the remaining
   chains spread over R, RG, RL and RC; wall time of those steps is reported separately
-  (load), tokens, turns and outcomes are unaffected. The 4-worker phase had 1 timeout among
-  its steps (`haiku/RL/Z1/7/T3`, 35 turns), the 2-worker phase 15.
+  (load), tokens, turns and outcomes are unaffected by the worker count itself. Final Haiku
+  timeouts: 12 in steps started at 2 workers, 4 in steps started at 4 workers
+  (`haiku/RC/Z3/7/T2`, `haiku/RG/Z3/6/T1`, `haiku/RL/Z1/7/T1`, `haiku/RL/Z2/7/T2`);
+  timeouts are a step outcome, so this split is reported with the results.
 - **Evaluation parallelism.** `aa chain evaluate --all --study 3` ran with 4, 6, 8 and 10
   workers (Docker VM 12 GiB from 2026-10-16 13:45), restarted at each change; a step counts
   as evaluated only when its result.json is written, so a restart re-evaluates the steps in
