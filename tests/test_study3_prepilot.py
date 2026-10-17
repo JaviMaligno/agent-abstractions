@@ -220,3 +220,35 @@ def test_eval_container_names_differ_by_runs_root(tmp_path):
 def test_runs_tag_is_short_hex(study, tmp_path):
     tag = chain_eval.runs_root_tag(tmp_path / f"runs{study}" / "a" / "R" / "Z1" / "0" / "T1")
     assert len(tag) == 6 and int(tag, 16) >= 0
+
+
+# --- amendment 2026-10-17: AA_T0_SHARED lets a T0 evaluation share the gate -------------
+
+@pytest.mark.parametrize("env, mode", [(None, "exclusive"), ("1", "shared"), ("0", "exclusive")])
+def test_t0_gate_mode_follows_aa_t0_shared(tmp_path, monkeypatch, env, mode):
+    from contextlib import contextmanager
+    from aa import chain_eval3
+    held: list[str] = []
+
+    class Gate:
+        @contextmanager
+        def shared(self):
+            held.append("shared")
+            yield
+
+        @contextmanager
+        def exclusive(self):
+            held.append("exclusive")
+            yield
+
+    monkeypatch.setattr(chain_eval, "GATE", Gate())
+    monkeypatch.setattr(chain_eval3, "evaluate_t0_step", lambda *a, **k: {"ok": True})
+    if env is None:
+        monkeypatch.delenv("AA_T0_SHARED", raising=False)
+    else:
+        monkeypatch.setenv("AA_T0_SHARED", env)
+    step = tmp_path / "runs3" / "codex" / "RC" / "Z1" / "0" / "T0"
+    step.mkdir(parents=True)
+    (step / "agent.json").write_text(json.dumps({"status": "ok", "study": 3}))
+    assert chain_eval.evaluate_step(step) == {"ok": True}
+    assert held == [mode]

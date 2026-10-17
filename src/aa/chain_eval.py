@@ -998,7 +998,10 @@ def evaluate_step(step_dir: Path, *, tasks_root: Path | None = None,
     if status == "infra":
         return None
     if _step_id(meta["step"]) == chain_tasks.T0_ID:
-        with GATE.exclusive():  # T0 runs alone (reference + its container)
+        # T0 runs alone (reference + its container), unless AA_T0_SHARED=1 (12 GB VM,
+        # amendment 2026-10-16: a T0 with any failing check is re-evaluated alone after)
+        gate = GATE.shared if os.environ.get("AA_T0_SHARED") == "1" else GATE.exclusive
+        with gate():
             return ce3.evaluate_t0_step(step_dir, tasks_root=tasks_root, execute=execute,
                                         checker_dir=checker_dir, t0_root=t0_root,
                                         reference=t0_reference, tests=tests)

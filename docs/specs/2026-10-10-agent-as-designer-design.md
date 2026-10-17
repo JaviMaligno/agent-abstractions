@@ -886,3 +886,70 @@ definition, threshold or denominator changes.
   `runs3-pilot/` has an API retry or `API Error` event. (4) Study 2 keeps
   `runs2/codex/F/Z2/0/T1` as `ok`, which the study-3 rule would make `infra`
   (`docs/results-study2.md` §4.5 gives the sensitivity); the decision is the user's.
+
+## Amendment 2026-10-17: full-run execution record (§§7, 9), after the agent runs, before any comparison
+
+Written after all 384 chains ran and all 1,632 steps were evaluated, before the design
+review, the kappa or any arm comparison was read. `out/study3/tables3.md` exists but
+only the secondary missed-copy table was looked at (in the run log of 2026-10-17).
+
+- **Agent blocks.** Codex 2026-10-12 15:47 to 2026-10-13 01:54 BST, 128/128 chains, 0
+  re-queues. Sonnet to 2026-10-14 15:21, 128/128, 177 re-queues (a Claude subscription
+  session limit, HTTP 429 "You've hit your session limit", 2026-10-13 ~17:00-20:00 BST;
+  and host network loss), 0 `infra_exhausted`. Haiku to 2026-10-16 08:58, 128/128, 13
+  re-queues logged (its first 2-worker phase ran with buffered stdout and the lines of
+  that process were lost when it was stopped; the step records are complete). Final step
+  statuses: Codex 544 ok; Sonnet 540 ok, 4 timeout; Haiku 528 ok, 16 timeout. Every
+  `timeout` is a wall-clock kill with agent activity (registered rule) and none overlaps a
+  host sleep window (next item).
+- **Host sleep is `infra` (deviation).** The laptop slept with its lid closed on
+  2026-10-13 22:54 to 2026-10-14 07:35 BST and 2026-10-15 22:21 to 2026-10-16 06:14 BST
+  (`pmset -g log`: Clamshell / Thermal Emergency sleep with dark wakes). The container
+  clock kept counting while the host's monotonic clock did not, so a step could reach exit
+  124 after 581 s of host time. Four Haiku steps whose window overlaps the second sleep and
+  that were recorded `timeout` are reclassified `infra` (reason `host_sleep`) and re-run
+  from that step: `haiku/R/Z2/7/T2`, `haiku/RG/Z2/7/T2`, `haiku/RL/Z1/7/T2`,
+  `haiku/RG/Z4/7/T1` (the last had no extractable diff, so its T2 was a
+  `harness_error`). The original chain dirs are kept in
+  `runs3-archive/host-sleep-2026-10-16/`, the records in `runs3/reclassify-host-sleep.jsonl`
+  (copy in `out/study3/`); agent.json keeps `status_before_reclassify`. No step overlapping
+  a sleep window is left with a status other than `ok`: the other overlapping steps were
+  `infra` already (re-run) or `ok` (3 Sonnet, 1 Haiku; their `wall_s` includes the sleep
+  and is excluded from wall-time comparisons by the same window test). Four containers left
+  unkillable by the sleep were cleared by a Docker restart. The pilot rule (network stall
+  is `infra`) did not cover a host suspend; this extends it with the same rationale (the
+  agent did not get its wall budget) and an objective window test.
+- **Haiku's last 36 chains at 4 workers (deviation from §9 Docker).** The Docker VM went
+  from 6 to 10 GiB on 2026-10-15 18:08 BST and the Haiku block resumed with `--workers 4`:
+  146 Haiku steps in 36 chains started then. The arms are interleaved, so the remaining
+  chains spread over R, RG, RL and RC; wall time of those steps is reported separately
+  (load), tokens, turns and outcomes are unaffected. The 4-worker phase had 1 timeout among
+  its steps (`haiku/RL/Z1/7/T3`, 35 turns), the 2-worker phase 15.
+- **Evaluation parallelism.** `aa chain evaluate --all --study 3` ran with 4, 6, 8 and 10
+  workers (Docker VM 12 GiB from 2026-10-16 13:45), restarted at each change; a step counts
+  as evaluated only when its result.json is written, so a restart re-evaluates the steps in
+  flight. The host CPU was thermally limited (`pmset -g therm`, CPU_Speed_Limit 56-70) for
+  part of the evaluation.
+- **T0 evaluations shared the gate (deviation from amendment 2026-10-11e), failures
+  re-checked alone.** From 2026-10-16 15:09 BST (`START=1792159767`) the evaluation ran
+  with `AA_T0_SHARED=1`: an RC T0 evaluation takes the shared side of `chain_eval.GATE`
+  instead of the exclusive one (`aa.chain_eval.evaluate_step`; default unchanged;
+  `tests/test_study3_prepilot.py::test_t0_gate_mode_follows_aa_t0_shared`). Rationale:
+  load only produces false failures (the 20 s test timeouts of amendment 2026-10-11f), so
+  a T0 that passes every check under load is valid. Every T0 evaluated in shared mode with
+  any failing check (correct, related tests, probe, typecheck, T0 tests or eval_error;
+  `scripts/study3_t0_recheck.py`) was re-evaluated alone with `--force` (`--workers 1`, no
+  other container): 18 steps (`out/study3/t0-recheck-alone.txt`). Alone, 14 have no
+  failing check and 4 stay incorrect with probe changes (`codex/RC/Z1/6/T0` 6,
+  `codex/RC/Z3/2/T0` 8, `haiku/RC/Z3/1/T0` 12, `haiku/RC/Z3/4/T0` 12). Of the 18, one
+  changed `correct` (`haiku/RC/Z1/1/T0`: probe changes 1 under load, 0 alone) and one its
+  probe count (`haiku/RC/Z3/1/T0`: 13 -> 12): the probe has load-sensitive cases too. The
+  other 13 were flagged by a check other than `correct` (the run log keeps only correct,
+  probe changes and unified per step; the shared-mode values of related/typecheck/T0 tests
+  were overwritten by the re-check). The 33 T0 evaluated before `START` ran exclusive.
+- **Load check of T1-T4 (to do before any comparison).** T1-T4 evaluations ran beside up
+  to 9 others; no vitest log has a timeout message, and the Sonnet correct rate was the
+  same at 4 and 8 workers (54/514 vs 2/30 incorrect). Since the probe showed
+  load-sensitive cases, every T1-T4 step evaluated at 6 or more workers with
+  `correct = false` or a failing related run is re-evaluated alone before results are
+  written; any change is reported.
