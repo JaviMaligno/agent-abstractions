@@ -593,6 +593,11 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
         comp = [float(v) for r in rows
                 if (v := label(r, labels, "completeness")) is not None]
         iface = [float(v) for r in rows if (v := label(r, labels, "interface")) is not None]
+        judged = [r for r in rows if label(r, labels, "completeness") is not None]
+        # amendment 2026-10-12b item 8: a T0 whose probe changed or that unified an
+        # inconsistency is scored like any other and flagged; exploratory value without them
+        flagged = [r for r in judged if r.get("probe_unchanged") is False
+                   or bool(r.get("inconsistencies_unified"))]
         return {
             "n": len(rows),
             "probe_unchanged": _rate(sum(bool(r["probe_unchanged"]) for r in probe), len(probe)),
@@ -602,6 +607,16 @@ def t0_table(t0_rows: list[dict], labels: dict[str, dict]) -> dict | None:
             "correct": _rate(sum(is_correct(r) for r in rows), len(rows)),
             "completeness": _dist(comp),
             "completeness_ge_075": _rate(sum(v >= 0.75 for v in comp), len(comp)),
+            **{f"completeness_{k}": _dist([float(v) for r in rows if (
+                v := label(r, labels, f"completeness_{k}")) is not None])
+               for k in ("lenient", "strict")},
+            "completeness_flagged": {
+                "probe_changed": sum(r.get("probe_unchanged") is False for r in judged),
+                "inconsistency_unified": sum(bool(r.get("inconsistencies_unified"))
+                                             for r in judged),
+                "judged": len(judged)},
+            "completeness_unflagged": _dist([float(label(r, labels, "completeness"))
+                                             for r in judged if r not in flagged]),
             "interface": _dist(iface),
         }
     out = {"n": len(t0_rows), "excluded": {k: reasons.count(k) for k in sorted(set(reasons))},
@@ -1069,6 +1084,16 @@ def _render_agent(agent: str, s: dict) -> list[str]:
                   f"| completeness (judge){pending}{_kappa(s, 'completeness')} | "
                   f"{_fmt_dist(t0['completeness'])} |",
                   f"| completeness ≥ 0.75 | {t0['completeness_ge_075']['cell']} |",
+                  f"| completeness, partial = 1 (lenient, descriptive) | "
+                  f"{_fmt_dist(t0['completeness_lenient'])} |",
+                  f"| completeness, partial = 0 (strict, descriptive) | "
+                  f"{_fmt_dist(t0['completeness_strict'])} |",
+                  f"| judged T0 flagged: probe changed / inconsistency unified | "
+                  f"{t0['completeness_flagged']['probe_changed']} / "
+                  f"{t0['completeness_flagged']['inconsistency_unified']} of "
+                  f"{t0['completeness_flagged']['judged']} |",
+                  f"| completeness over unflagged T0 (exploratory) | "
+                  f"{_fmt_dist(t0['completeness_unflagged'])} |",
                   f"| probe unchanged (minus exclusions) | {t0['probe_unchanged']['cell']} |",
                   f"| any inconsistency unified (Z1–Z3; Z4 has no inconsistency tests) | "
                   f"{_cell(t0['inconsistencies_unified'])} |",

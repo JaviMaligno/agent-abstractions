@@ -365,6 +365,10 @@ T0 = the tree T1 starts from (RC: the agent's post-T0 tree); start = the untouch
 |---|---|
 | completeness (judge) (judge labels pending: plan Task 7) (kappa pending) | – |
 | completeness ≥ 0.75 | – |
+| completeness, partial = 1 (lenient, descriptive) | – |
+| completeness, partial = 0 (strict, descriptive) | – |
+| judged T0 flagged: probe changed / inconsistency unified | 0 / 0 of 0 |
+| completeness over unflagged T0 (exploratory) | – |
 | probe unchanged (minus exclusions) | 100% [89–100] |
 | any inconsistency unified (Z1–Z3; Z4 has no inconsistency tests) | 0% [0–14] |
 | correct (both clean) | 100% [89–100] |
@@ -907,6 +911,10 @@ T0 = the tree T1 starts from (RC: the agent's post-T0 tree); start = the untouch
 |---|---|
 | completeness (judge) (judge labels pending: plan Task 7) (kappa pending) | – |
 | completeness ≥ 0.75 | – |
+| completeness, partial = 1 (lenient, descriptive) | – |
+| completeness, partial = 0 (strict, descriptive) | – |
+| judged T0 flagged: probe changed / inconsistency unified | 0 / 0 of 0 |
+| completeness over unflagged T0 (exploratory) | – |
 | probe unchanged (minus exclusions) | 94% [80–98] |
 | any inconsistency unified (Z1–Z3; Z4 has no inconsistency tests) | 4% [1–20] |
 | correct (both clean) | 94% [80–98] |
@@ -1449,6 +1457,10 @@ T0 = the tree T1 starts from (RC: the agent's post-T0 tree); start = the untouch
 |---|---|
 | completeness (judge) (judge labels pending: plan Task 7) (kappa pending) | – |
 | completeness ≥ 0.75 | – |
+| completeness, partial = 1 (lenient, descriptive) | – |
+| completeness, partial = 0 (strict, descriptive) | – |
+| judged T0 flagged: probe changed / inconsistency unified | 0 / 0 of 0 |
+| completeness over unflagged T0 (exploratory) | – |
 | probe unchanged (minus exclusions) | 94% [80–98] |
 | any inconsistency unified (Z1–Z3; Z4 has no inconsistency tests) | 0% [0–14] |
 | correct (both clean) | 94% [80–98] |

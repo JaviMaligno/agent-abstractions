@@ -962,3 +962,15 @@ only the secondary missed-copy table was looked at (in the run log of 2026-10-17
   consumers, at low load; `haiku/RG/Z4/3/T4` went from 2/3 to 3/3 consumers (one
   load-sensitive hidden test). No result in runs3 has an `eval_error` now. Chain summaries
   and tables were regenerated afterwards.
+- **T0 completeness follow-ups of amendment 2026-10-12b item 8 built (before any packet is
+  judged).** `aa.review3.normalise` computes `completeness` from the judge's `per_site`
+  levels (full 1, partial 0.5, none 0; legacy booleans read as full / none), adds
+  `lenient` (partial = 1) and `strict` (partial = 0), and replaces a judge `value` that
+  disagrees with its own levels, recording `value_mismatch` {given, levels};
+  `reliability` adds `per_site` (Cohen's kappa and agreement over the sites of the
+  double-judged T0 packets); `labels_from` passes the sensitivities to `aa tables3`, whose
+  T0 table now shows lenient / strict completeness, how many judged T0s are flagged (probe
+  changed / inconsistency unified) and the exploratory completeness over unflagged T0s.
+  The other analysis follow-ups listed before the full run (`aa.rg_check` with
+  `agents_md_explicit_read`, the H4 split of `ratchet_trip_clones`, the calibration
+  comparison) were already in the code (amendment 2026-10-12c).

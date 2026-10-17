@@ -707,6 +707,36 @@ def _score(v: Any) -> dict[str, Any]:
     return {"score": v, "why": ""}
 
 
+LEVEL_WEIGHT = {"full": 1.0, "partial": 0.5, "none": 0.0}
+
+
+def _completeness_levels(per_site: Any, given: Any) -> dict[str, Any]:
+    """Amendment 2026-10-12b item 8: ``completeness = (full + 0.5 x partial) / sites``
+    from the judge's per-site levels (legacy booleans: true = full, false = none), with
+    the lenient (partial = 1) and strict (partial = 0) sensitivities. A judge ``value``
+    that disagrees with its own levels is replaced by the levels' value and recorded in
+    ``value_mismatch``."""
+    if not isinstance(per_site, dict) or not per_site:
+        raise JudgementError("completeness per_site must be a non-empty object")
+    levels: dict[str, str] = {}
+    for site, lv in per_site.items():
+        lv = {True: "full", False: "none"}.get(lv, lv) if isinstance(lv, bool) else lv
+        if lv not in LEVEL_WEIGHT:
+            raise JudgementError(f"completeness level {lv!r} for {site!r}")
+        levels[str(site)] = lv
+    n = len(levels)
+    full = sum(lv == "full" for lv in levels.values())
+    partial = sum(lv == "partial" for lv in levels.values())
+    value = (full + 0.5 * partial) / n
+    out: dict[str, Any] = {"per_site": levels, "sites_full": full, "sites_partial": partial,
+                           "sites_total": n, "value": value,
+                           "lenient": (full + partial) / n, "strict": full / n}
+    if isinstance(given, (int, float)) and not isinstance(given, bool) \
+            and abs(float(given) - value) > 1e-9:
+        out["value_mismatch"] = {"given": float(given), "levels": value}
+    return out
+
+
 def normalise(x: dict[str, Any]) -> dict[str, Any]:
     """A judge file in the rubric's shape. Tolerates study 2's abbreviated shape
     (``[score, why]`` for a dimension; ``bp`` / ``db`` / ``wm``) and the same
@@ -746,7 +776,9 @@ def normalise(x: dict[str, Any]) -> dict[str, Any]:
         elif not isinstance(c, dict):
             c = {"value": c}
         c = dict(c)
-        if c.get("value") is None and c.get("sites_total"):
+        if "per_site" in c:
+            c.update(_completeness_levels(c["per_site"], c.get("value")))
+        elif c.get("value") is None and c.get("sites_total"):
             c["value"] = c.get("sites_shared", 0) / c["sites_total"]
         v = c.get("value")
         if not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 <= v <= 1:
@@ -860,6 +892,21 @@ def reliability(a: dict[str, dict], b: dict[str, dict],
                                "kappa": None if k is None else round(k, 3),
                                "agreement": round(sum(x == y for x, y in pairs) / len(pairs), 3)
                                if pairs else None}
+    # amendment 2026-10-12b item 8: per-site agreement on the three levels over the
+    # sites of the double-judged T0 packets (Cohen's kappa, descriptive)
+    sa: list[str] = []
+    sb: list[str] = []
+    for i in common:
+        pa = (a[i].get("completeness") or {}).get("per_site")
+        pb = (b[i].get("completeness") or {}).get("per_site")
+        if pa and pb:
+            for site in sorted(set(pa) & set(pb)):
+                sa.append(pa[site])
+                sb.append(pb[site])
+    k = cohen_kappa(sa, sb)
+    out["per_site"] = {"n_sites": len(sa), "kappa": None if k is None else round(k, 3),
+                       "agreement": round(sum(x == y for x, y in zip(sa, sb)) / len(sa), 3)
+                       if sa else None}
     if mapping is not None:
         out["n_t0"] = sum(1 for i in common if mapping.get(i, {}).get("kind") == "t0")
     return out
@@ -888,6 +935,9 @@ def labels_from(judgements: dict[str, dict], mapping: dict[str, dict]) -> dict[s
             lab["one_place"] = bool(j["one_place"]["value"])
         if "completeness" in j:
             lab["completeness"] = j["completeness"]["value"]
+            for k in ("lenient", "strict"):
+                if k in j["completeness"]:
+                    lab[f"completeness_{k}"] = j["completeness"][k]
         if "interface" in j:
             lab["interface"] = j["interface"]["score"]
         for d in DIMS:

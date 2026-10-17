@@ -497,6 +497,37 @@ def test_normalise_tolerates_study2_abbreviated_shape():
             review3.normalise(bad)
 
 
+def test_completeness_from_per_site_levels():
+    """Amendment 2026-10-12b item 8: value = (full + 0.5 x partial) / sites; a judge value
+    that disagrees with its levels is replaced and recorded; lenient / strict beside it."""
+    c = review3.normalise({"completeness": {
+        "per_site": {"s1": "full", "s2": "partial", "s3": "none", "s4": True},
+        "value": 0.625}})["completeness"]
+    assert c["value"] == 0.625 and "value_mismatch" not in c
+    assert c["per_site"] == {"s1": "full", "s2": "partial", "s3": "none", "s4": "full"}
+    assert (c["lenient"], c["strict"]) == (0.75, 0.5)
+    bad = review3.normalise({"completeness": {"per_site": {"a": "partial", "b": "full"},
+                                              "value": 1.0}})["completeness"]
+    assert bad["value"] == 0.75 and bad["value_mismatch"] == {"given": 1.0, "levels": 0.75}
+    with pytest.raises(review3.JudgementError):
+        review3.normalise({"completeness": {"per_site": {"a": "most"}}})
+    with pytest.raises(review3.JudgementError):
+        review3.normalise({"completeness": {"per_site": {}}})
+
+
+def test_per_site_kappa_over_double_judged_t0():
+    def j(levels):
+        return review3.normalise({"completeness": {"per_site": levels}})
+    a = {"p": j({"x": "full", "y": "partial"}), "q": j({"x": "none", "y": "full"}),
+         "r": FULL}
+    b = {"p": j({"x": "full", "y": "none"}), "q": j({"x": "none", "y": "full"}),
+         "r": FULL}
+    ps = review3.reliability(a, b)["per_site"]
+    assert ps["n_sites"] == 4 and ps["agreement"] == 0.75
+    assert ps["kappa"] == pytest.approx(review3.cohen_kappa(
+        ["full", "partial", "none", "full"], ["full", "none", "none", "full"]), abs=1e-3)
+
+
 def test_kappas():
     assert review3.qwk([1, 2, 3], [1, 2, 3], [1, 2, 3, 4, 5]) == 1
     assert review3.qwk([1, 2], [2, 1], [1, 2]) == -1
@@ -529,6 +560,7 @@ def test_labels_match_tables3_keys():
     t2 = {"agent": "codex", "cond": "RL", "zone": "Z2", "chain": 0, "step": "T2"}
     t1 = {"agent": "codex", "cond": "R", "zone": "Z2", "chain": 0, "step": "T1"}
     assert tables3.label(t0, labels, "completeness") == 0.5
+    assert tables3.label(t0, labels, "completeness_lenient") is None   # legacy value only
     assert tables3.label(t0, labels, "interface") == 3
     assert tables3.label(t2, labels, "t2_reuse") == "copy"
     assert tables3.label(t1, labels, "one_place") is False

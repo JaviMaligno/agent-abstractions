@@ -168,8 +168,12 @@ def labels(tmp_path_factory):
     p = tmp_path_factory.mktemp("lab") / "labels.json"
     p.write_text(json.dumps({"claude/R/Z1/0/T2": {"t2_reuse": "copy"},
                              "claude/RC/Z1/0/T2": {"t2_reuse": "helper"},
-                             "claude/RC/Z1/0/T0": {"completeness": 0.8, "interface": 4},
-                             "claude/RC/Z2/0/T0": {"completeness": 0.5, "interface": 3}}))
+                             "claude/RC/Z1/0/T0": {"completeness": 0.8, "interface": 4,
+                                                   "completeness_lenient": 1.0,
+                                                   "completeness_strict": 0.6},
+                             "claude/RC/Z2/0/T0": {"completeness": 0.5, "interface": 3,
+                                                   "completeness_lenient": 0.75,
+                                                   "completeness_strict": 0.25}}))
     return p
 
 
@@ -351,6 +355,13 @@ def test_t0_table(summary):
     assert t0["excluded"] == {"eval_error": 1}
     assert t0["completeness"]["median"] == pytest.approx(0.65)
     assert t0["completeness"]["n"] == 2
+    # amendment 2026-10-12b item 8: sensitivity (partial = 1 / 0) and flagged T0s
+    assert t0["completeness_lenient"]["median"] == pytest.approx(0.875)
+    assert t0["completeness_strict"]["median"] == pytest.approx(0.425)
+    assert t0["completeness_flagged"] == {"probe_changed": 0, "inconsistency_unified": 1,
+                                          "judged": 2}
+    assert t0["completeness_unflagged"]["n"] == 1          # Z1/0 unified an inconsistency
+    assert t0["completeness_unflagged"]["median"] == pytest.approx(0.5)
     assert t0["interface"]["n"] == 2
     assert t0["tokens"]["median"] == 10000
     assert t0["per_zone"]["Z3"]["probe_unchanged"]["k"] == 1
