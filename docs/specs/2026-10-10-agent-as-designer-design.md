@@ -953,5 +953,12 @@ only the secondary missed-copy table was looked at (in the run log of 2026-10-17
   to 9 others; no vitest log has a timeout message, and the Sonnet correct rate was the
   same at 4 and 8 workers (54/514 vs 2/30 incorrect). Since the probe showed
   load-sensitive cases, every T1-T4 step evaluated at 6 or more workers with
-  `correct = false` or a failing related run is re-evaluated alone before results are
-  written; any change is reported.
+  `correct = false` is re-evaluated at low load before results are written; any change
+  is reported. **Done 2026-10-17** (`scripts/study3_load_recheck.py`, two chain-disjoint
+  shards, steps of a chain in order, later steps of a changed step re-evaluated too;
+  `out/study3/load-recheck/before-after.json`): 226 steps, 2 changed, both T4 (no later
+  step): `codex/RC/Z1/6/T4` had `eval_error = container` (its evaluator container failed
+  under load; a step with an eval error counted as incorrect) and is correct, 6/6
+  consumers, at low load; `haiku/RG/Z4/3/T4` went from 2/3 to 3/3 consumers (one
+  load-sensitive hidden test). No result in runs3 has an `eval_error` now. Chain summaries
+  and tables were regenerated afterwards.
