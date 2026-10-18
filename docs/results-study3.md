@@ -145,6 +145,40 @@ Judges (`why` texts of the chain packets, `out/study3/trace-reads/G`, `B`):
   `helper` for Codex RL overstates its reuse (static label `copy` in 7/8 Z3 runs).
 
 
+## 5b. Cross-family judge (exploratory, added after the registered review was read)
+
+Two of the three agents and the judge are Claude. GPT-6.1 Sol (Codex CLI, read-only, same
+blind judge rubric; `scripts/study3_cross_judge.py`) re-scored all 480 chain packets (H1's
+unit, F included). 150 packets read the pre-change tree from a worktree, 330 with git read
+commands on the same commit (the worktrees were CPU-bound under the host's file scanner);
+the information is the same and each score records `tree_access`. Analysis:
+`scripts/study3_cross_judge_analysis.py` → `out/study3/cross_judge.md`.
+
+- **Agreement with Opus** (quadratic kappa): maintainability 0.79, duplication 0.87, reuse
+  0.79, placement 0.67; scope 0.13 (Sol gives scope 5 almost always, mean 4.92).
+- **Own-family gap.** d = Opus − Sol on maintainability is +0.04 on Claude-written chains
+  (Sonnet and Haiku, n = 320) and −0.17 on Codex-written ones (n = 160): a relative gap of
+  +0.21 (Mann-Whitney p < 0.001). Opus favours its family's code, or Sol its own; the
+  design cannot tell which. The gap is larger in RG and RL (+0.31) than in R (+0.20), RC
+  (+0.14) or F (+0.09).
+- **H1 with Sol as the judge** (maintainability, arm vs R):
+
+| | RG | RL (Z1+Z3) | RC | F |
+|---|---|---|---|---|
+| claude, Opus | 3.09 vs 2.59, p=0.005 | 3.69 vs 2.56, p=0.001 | 3.06 vs 2.59, p=0.017 | 3.41 vs 2.59, p<0.001 |
+| claude, Sol | 3.06 vs 2.75, p=0.021 | 3.31 vs 2.88, p=0.041 | 3.09 vs 2.75, p=0.027 | 3.38 vs 2.75, p<0.001 |
+| codex, Opus | 2.16 vs 2.19, p=0.88 | 2.56 vs 2.50, p=1.0 | 2.59 vs 2.19, p=0.023 | 2.78 vs 2.19, p=0.005 |
+| codex, Sol | 2.41 vs 2.44, p=0.81 | 2.81 vs 2.75, p=0.69 | 2.69 vs 2.44, p=0.094 | 2.91 vs 2.44, p=0.012 |
+| haiku, Opus | 3.78 vs 3.56, p=0.12 | 3.69 vs 3.56, p=0.44 | 3.91 vs 3.56, p=0.025 | 3.91 vs 3.56, p=0.034 |
+| haiku, Sol | 3.69 vs 3.50, p=0.25 | 3.69 vs 3.31, p=0.071 | 3.78 vs 3.50, p=0.045 | 4.00 vs 3.50, p=0.005 |
+
+**Reading.** The comparisons are within agent, so a constant family offset cancels; the
+pattern holds under Sol: RC raises all three agents in the same direction, RG and RL do
+nothing for Codex. What depends on the judge is the size of claude's lever gains under RG
+and RL: with Sol none survives the Bonferroni threshold (0.0056), and claude's RL gain in
+Z1+Z3 shrinks from +1.13 to +0.43. Cross-agent levels (e.g. "Codex's design scores lower")
+carry the family gap and are not read.
+
 ## 6. What the traces show
 
 Seven trace readers, one per anomaly (`out/study3/trace-reads/A`–`G`).
@@ -211,13 +245,15 @@ ratchet never fired. Scoring timeouts by their hidden tests: R 128/128, RL 123/1
 
 1. **The agent can design the abstraction when asked (H3), and that is the lever that
    reaches every agent.** RC is the only arm that moves maintainability in all three
-   (p ≈ 0.02 each, same direction in 11 of 12 zones) and the only one that lowers missed
+   (p ≈ 0.02 each, same direction in 11 of 12 zones; same direction with the Sol judge,
+   §5b) and the only one that lowers missed
    copies and raises correctness (Codex past study 2's human F). Its mechanism is search:
    the refactor request makes the agent find every copy, which a rule-change task does
    not. Two costs: T0 does not pay for itself in tokens within four steps, and the agent's
    abstraction brings back F's failure mode (a named exception read as protected).
 2. **Passive levers depend on the agent.** The written rule and the ratchet improve
-   claude's judged design (surviving correction) and do nothing measurable for Codex's.
+   claude's judged design (surviving correction with Opus; smaller and not surviving it
+   with Sol, §5b) and do nothing measurable for Codex's.
    Haiku starts near the ceiling. The rule is followed without being quoted; it acts
    mostly through reuse of helpers the agent made itself.
 3. **The rival hypothesis holds for Codex under the lint**: the ratchet changes the
@@ -233,8 +269,9 @@ ratchet never fired. Scoring timeouts by their hidden tests: R 128/128, RL 123/1
 
 ## 8. Limits
 
-- Same-model judges (Claude Opus 5.5); blindness is partial (a consolidated tree is
-  recognisable).
+- The registered judge and its second pass are the same model (Claude Opus 5.5); a
+  cross-family judge (GPT-6.1 Sol) re-scored the chain packets only (§5b) and shows a
+  0.21-point own-family gap. Blindness is partial (a consolidated tree is recognisable).
 - 4 zones: the per-zone sign test cannot reach significance; no ordinal mixed model was
   added before reading (registered as optional, so none is added after).
 - RC is a directed refactor: the experimenter chose what and when. It says the agent can
