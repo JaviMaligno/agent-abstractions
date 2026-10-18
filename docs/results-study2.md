@@ -11,6 +11,16 @@ Spec: `docs/specs/2026-10-08-repetition-vs-abstraction-design.md`. Registered ta
 Every anomaly below was explained by reading the agents' transcripts and diffs before
 being interpreted (five independent trace readers; evidence quoted in §5).
 
+**Correction (2026-10-18, from study 3).** The T2 label of this study could not say
+`helper` in R (`chain_eval.T2_LABELS = {"F": "helper", "R": "copy"}`: a call to a helper
+the agent made at T1 was never checked), so "the T2 consumer is a copy in R" was built
+in. Study 3's trace read (`out/study3/trace-reads/D-r-base-reuse.md`) found the same
+behaviour in study 2's R runs that study 3 labels `helper`: e.g. all 8 Haiku Z1 chains
+call the helper Haiku created at T1, and Z2 T2 calls the existing `getScheduledAmount` in
+most chains. "Agents in R extend the repeated pattern" holds for the judged diffs
+(§7) but overstates copying in Z1, Z2 and Z4; Z3 is copy for every agent in both studies.
+The registered H1–H4 results above are unaffected.
+
 ## 1. Measurement fix before analysis
 
 jscpd 5.4 reports bare basenames (`actions.ts`), and the parser compared them with full
