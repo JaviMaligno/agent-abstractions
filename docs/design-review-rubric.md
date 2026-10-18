@@ -259,3 +259,15 @@ so schedules without the flag started skipping weekends.
 **Reliability.** As registered: quadratic-weighted kappa on `completeness` in quarters,
 before any comparison; plus, descriptive, Cohen's kappa on the three levels over the sites
 of the double-judged T0 packets.
+
+### Judge copy of the rubric (2026-10-18, before any study-3 packet is judged)
+
+The study-3 judges read `docs/design-review-rubric-judge-copy.md` (copied to
+`work/review3/judge-rubric.md`), not this file: this file names the arms, the hypotheses
+and the measures they feed, which the judges must not see. The copy holds the five
+scores, the flags, the new questions and the T0 completeness levels word for word, with
+the arm-revealing asides removed ("primary H2 measure", "so that it does not mark RL",
+"registered" inconsistency → "listed as one to preserve", "zone's decision" →
+"`decision` in `sites.json`") and the packet kinds named by what they contain (rule
+change, several changes, refactor). Batches, second judge, output paths and analysis are
+as above.
