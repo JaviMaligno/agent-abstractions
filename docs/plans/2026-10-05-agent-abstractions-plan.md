@@ -26,7 +26,7 @@ section numbers below refer to it).
 
 - Substrate: `actualbudget/actual`, package `packages/loot-core`, base commit `9732a446` (2026-10-04), frozen for the phase.
 - Conditions: exactly four — `A`, `A+L`, `A⁺`, `A⁺+L` (ids in code: `A`, `AL`, `AP`, `APL`).
-- Agents: Claude Code `claude-sonnet-5-5`; Codex `gpt-6-luna` via ChatGPT login, **no LiteLLM gateway**.
+- Agents: Claude Code `claude-sonnet-5-5`; Codex `gpt-6-luna` via ChatGPT login, **no API gateway**.
 - Agent config isolation: Claude Code gets credentials only (no global CLAUDE.md, memory, MCPs, skills, hooks); Codex gets only `auth.json`.
 - Same prompt for both agents: task statement + "leave `test` and `lint` green".
 - Per-run limits: 25 min wall clock, 60 turns. Hitting either = `timeout` (counts as failure, flagged).
