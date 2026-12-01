@@ -436,10 +436,12 @@ def run_step(agent: str, cond: str, chain: Chain, chain_idx: int, k: int,
         shutil.rmtree(out)
     out.mkdir(parents=True)
     wall, turns = step_limits(step, wall_limit_s)
+    cli_version, cli_source = runner.recorded_cli_version(agent, cond)
     base = {"agent": agent, "cond": cond, "zone": chain.zone, "chain": chain_idx,
             "step": step.id, "step_index": step_index(chain, k),
             "model": config.MODELS.get(agent),
-            "effort": config.EFFORT, "cli_version": runner.CLI_VERSIONS.get(agent),
+            "effort": config.EFFORT, "cli_version": cli_version,
+            "cli_version_source": cli_source,
             "study": study, "limits": {"wall_s": wall, "turns": turns}}
     try:
         return _run_step(agent, cond, chain, chain_idx, k, cdir, out, base, wall, turns,

@@ -110,6 +110,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("GIT_COMMITTER_NAME", "t")
     monkeypatch.setenv("GIT_COMMITTER_EMAIL", "t@t")
     monkeypatch.setattr(runner, "image_digest", lambda tag: "sha256:test")
+    monkeypatch.setattr(runner, "image_cli_versions", lambda tag: {})  # pre-bump image
     # "image": variant history (must never reach the agent) + an uncommitted
     # install-step edit + an ignored node_modules dir.
     image = tmp_path / "image"
@@ -642,6 +643,7 @@ def test_model_and_cli_version_recorded(env):
     assert run(env).status == "ok"
     rec = agent_json(cr.chain_dir("claude", "R", "Z1", 0, env["runs"]) / "T1")
     assert rec["model"] == "claude-sonnet-5-5" and rec["cli_version"] == "2.1.289"
+    assert rec["cli_version_source"] == "unlabelled_image"
     assert rec["model_reported"] == ["claude-sonnet-5-5"]
     assert rec["cli_version_reported"] == "9.9.9 (Fake Code)"
 

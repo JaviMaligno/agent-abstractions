@@ -1,16 +1,35 @@
 """Agent transcript parsers and outcome classification.
 
-Token accounting is normalised across agents:
+Token accounting is normalised across agents (kept for studies 1-3):
   input_tokens         all prompt tokens, cached ones included
   cached_input_tokens  the cached subset (Claude: cache reads; Codex: cached_input_tokens)
   output_tokens        completion tokens (Codex: reasoning tokens are part of output)
+
+Cost accounting (cost-per-task study, docs/specs/2026-12-01-cost-per-task-design.md)
+keeps every billed kind apart, since each has its own price (``aa.cost``):
+  fresh_input_tokens     prompt tokens neither read from nor written to the cache
+  cache_write_tokens     tokens written to the prompt cache (Claude cache_creation;
+                         Codex cache_write_input_tokens)
+  cache_write_5m_tokens  / cache_write_1h_tokens: Claude's split of the writes by TTL
+  cache_read_tokens      tokens read from the cache (= cached_input_tokens)
+  reasoning_output_tokens  Codex reasoning / Claude thinking, already inside output
+  cli_cost_usd           Claude Code's own ``total_cost_usd``: a running total per
+                         query() call, so the latest (highest) value, never a sum
+  requests               Claude only: per API request prompt/output split and model,
+                         used for per-request long-context price tiers
+  model_usage            Claude only: billed kinds per model for every call of the run
+                         (main loop, Task subagents, compaction and other helpers),
+                         from the results' ``modelUsage``; ``result.usage`` is the main
+                         loop only (Claude Code 2.1.333's own schema description)
+  model_usage_basis      since_last_result (summed per-result deltas) / cumulative (the
+                         latest ``modelUsage``) / per_message (no result at all) / None
 """
 from __future__ import annotations
 
 import json
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from aa import config
@@ -28,6 +47,17 @@ class Usage:
     cached_input_tokens: int | None = 0
     turns: int = 0
     tool_calls: int = 0
+    # cost-per-task study: billed kinds kept apart (see the module docstring)
+    fresh_input_tokens: int | None = 0
+    cache_write_tokens: int | None = 0
+    cache_write_5m_tokens: int | None = 0
+    cache_write_1h_tokens: int | None = 0
+    cache_read_tokens: int | None = 0
+    reasoning_output_tokens: int | None = 0
+    cli_cost_usd: float | None = None
+    requests: list[dict[str, Any]] = field(default_factory=list)
+    model_usage: dict[str, dict[str, int]] = field(default_factory=dict)
+    model_usage_basis: str | None = None
 
     @property
     def tokens_missing(self) -> bool:
@@ -98,13 +128,118 @@ def _text_of(content: Any) -> str:
     return ""
 
 
+def _int(v: Any) -> int:
+    """Token count from a stream field; anything that is not a number (a new CLI's
+    nested object, a string) counts as 0 instead of breaking the parse."""
+    if isinstance(v, bool):
+        return 0
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _float(v: Any) -> float | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 # --------------------------------------------------------------------------- Claude
 
-def _claude_usage_fields(u: dict[str, Any]) -> tuple[int, int, int]:
-    fresh = int(u.get("input_tokens") or 0)
-    created = int(u.get("cache_creation_input_tokens") or 0)
-    read = int(u.get("cache_read_input_tokens") or 0)
-    return fresh + created + read, int(u.get("output_tokens") or 0), read
+_CLAUDE_KINDS = ("fresh", "cache_write", "cache_write_5m", "cache_write_1h", "cache_read",
+                 "output", "thinking")
+
+
+def _claude_detail(u: dict[str, Any]) -> dict[str, int]:
+    """Billed kinds of one Claude ``usage`` object. ``cache_creation`` splits the writes
+    by TTL (``ephemeral_5m_input_tokens`` / ``ephemeral_1h_input_tokens``; Claude Code
+    2.1.289 wrote 1 h entries); without that split, or for a remainder it does not
+    cover, the writes count as 5 min ones (the cheaper tier: a lower bound)."""
+    fresh = _int(u.get("input_tokens"))
+    created = _int(u.get("cache_creation_input_tokens"))
+    read = _int(u.get("cache_read_input_tokens"))
+    split = u.get("cache_creation") if isinstance(u.get("cache_creation"), dict) else {}
+    w1h = min(_int(split.get("ephemeral_1h_input_tokens")), created)
+    w5m = created - w1h
+    det = u.get("output_tokens_details") if isinstance(u.get("output_tokens_details"), dict) \
+        else {}
+    return {"fresh": fresh, "cache_write": created, "cache_write_5m": w5m,
+            "cache_write_1h": w1h, "cache_read": read, "output": _int(u.get("output_tokens")),
+            "thinking": _int(det.get("thinking_tokens"))}
+
+
+_MU_KINDS = ("fresh", "cache_write", "cache_read", "output")
+
+
+def _model_usage_of(d: Any) -> dict[str, dict[str, int]]:
+    """``modelUsage`` / ``model_usage_since_last_result`` -> model -> billed kinds
+    (keyed by ``canonicalModel`` when present)."""
+    out: dict[str, dict[str, int]] = {}
+    if not isinstance(d, dict):
+        return out
+    for k, v in d.items():
+        if not isinstance(v, dict):
+            continue
+        name = str(v.get("canonicalModel") or k)
+        e = out.setdefault(name, dict.fromkeys(_MU_KINDS, 0))
+        e["fresh"] += _int(v.get("inputTokens"))
+        e["cache_write"] += _int(v.get("cacheCreationInputTokens"))
+        e["cache_read"] += _int(v.get("cacheReadInputTokens"))
+        e["output"] += _int(v.get("outputTokens"))
+    return out
+
+
+def _add_mu(into: dict[str, dict[str, int]], model: str, part: dict[str, int]) -> None:
+    e = into.setdefault(model, dict.fromkeys(_MU_KINDS, 0))
+    for k in _MU_KINDS:
+        e[k] += int(part.get(k) or 0)
+
+
+def _claude_model_usage(results: list[dict[str, Any]], per_msg: dict[str, dict[str, int]],
+                        msg_model: dict[str, str], tail: Iterable[str]
+                        ) -> tuple[dict[str, dict[str, int]], str | None]:
+    """Per-model billed kinds of every call (see ``Usage.model_usage``).
+
+    Claude Code 2.1.333 documents ``modelUsage`` as cumulative within a query() call
+    (each result carries the running total: read the latest, never sum) and
+    ``model_usage_since_last_result`` as the per-result delta that is safe to sum. The
+    deltas are summed when every result has them; otherwise the latest ``modelUsage``
+    is taken (the largest one: a crash result may carry zeroed totals). Assistant
+    messages after the last result (a segment cut before its result) are added per
+    message, by their model; with no result at all every message is."""
+    mu: dict[str, dict[str, int]] = {}
+    basis: str | None = None
+    since = [r.get("model_usage_since_last_result") for r in results]
+    if results and all(isinstance(x, dict) for x in since):
+        for x in since:
+            for m, part in _model_usage_of(x).items():
+                _add_mu(mu, m, part)
+        basis = "since_last_result"
+    else:
+        best, best_tot = None, -1
+        for r in results:
+            if isinstance(r.get("modelUsage"), dict):
+                cand = _model_usage_of(r["modelUsage"])
+                tot = sum(sum(e.values()) for e in cand.values())
+                if tot >= best_tot:
+                    best, best_tot = cand, tot
+        if best is not None:
+            mu, basis = best, "cumulative"
+    if not results:
+        basis = "per_message" if per_msg else None
+    if basis is None:
+        return {}, None
+    for m in tail:
+        model = msg_model.get(m)
+        if m in per_msg and model and model != "<synthetic>":
+            p = per_msg[m]
+            _add_mu(mu, model, {"fresh": p["fresh"], "cache_write": p["cache_write"],
+                                "cache_read": p["cache_read"], "output": p["output"]})
+    return mu, basis
 
 
 def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
@@ -117,7 +252,12 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     allowed_warning / rejected), and a final `result` with `subtype`,
     `is_error`, `num_turns`, `result` text, `api_error_status` and aggregate
     `usage` {input_tokens, cache_creation_input_tokens, cache_read_input_tokens,
-    output_tokens}. The per-message `output_tokens` in `assistant` events are
+    output_tokens, cache_creation {ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}}
+    and `total_cost_usd`. Unknown fields are ignored and non-numeric counts read as 0,
+    so newer CLIs (2.1.333) that add fields parse the same. `result.usage` covers the
+    main agent loop only; `modelUsage` (per model, cumulative) covers subagents and
+    helper calls too and feeds ``Usage.model_usage`` (priced per model by ``aa.cost``).
+    The per-message `output_tokens` in `assistant` events are
     streaming snapshots (lower than the final count), so the `result` usage is
     authoritative; the per-message sum (de-duplicated by message id) is only a
     fallback for streams cut before `result`.
@@ -130,7 +270,9 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     outcome is read from the last `result`.
     """
     evs = _events(lines)
-    per_msg: dict[str, tuple[int, int, int]] = {}
+    per_msg: dict[str, dict[str, int]] = {}
+    requests: list[str] = []  # non-synthetic message ids with usage, in stream order
+    msg_model: dict[str, str] = {}
     tool_ids: set[str] = set()
     anon_tools = 0
     last_assistant_text = ""
@@ -148,10 +290,14 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
         if t == "assistant":
             msg = ev.get("message") or {}
             mid = msg.get("id") or f"_anon{i}"
+            if msg.get("model"):
+                msg_model[mid] = str(msg["model"])
             if isinstance(msg.get("usage"), dict):
-                per_msg[mid] = _claude_usage_fields(msg["usage"])
+                per_msg[mid] = _claude_detail(msg["usage"])
+                if msg.get("model") != "<synthetic>" and mid not in requests:
+                    requests.append(mid)
             else:
-                per_msg.setdefault(mid, (0, 0, 0))
+                per_msg.setdefault(mid, dict.fromkeys(_CLAUDE_KINDS, 0))
             if msg.get("model") != "<synthetic>":
                 after_last.add(mid)
             for b in msg.get("content") or []:
@@ -172,15 +318,34 @@ def parse_claude_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     usage = Usage(tool_calls=len(tool_ids) + anon_tools)
     with_usage = [r for r in results if isinstance(r.get("usage"), dict)]
     if with_usage:
-        fields = [_claude_usage_fields(r["usage"]) for r in with_usage]
-        fields += [per_msg[m] for m in after_last if m in per_msg]
-        usage.input_tokens = sum(f[0] for f in fields)
-        usage.output_tokens = sum(f[1] for f in fields)
-        usage.cached_input_tokens = sum(f[2] for f in fields)
+        parts = [_claude_detail(r["usage"]) for r in with_usage]
+        parts += [per_msg[m] for m in after_last if m in per_msg]
     else:
-        usage.input_tokens = sum(v[0] for v in per_msg.values())
-        usage.output_tokens = sum(v[1] for v in per_msg.values())
-        usage.cached_input_tokens = sum(v[2] for v in per_msg.values())
+        parts = list(per_msg.values())
+    tot = {k: sum(p[k] for p in parts) for k in _CLAUDE_KINDS}
+    usage.input_tokens = tot["fresh"] + tot["cache_write"] + tot["cache_read"]
+    usage.output_tokens = tot["output"]
+    usage.cached_input_tokens = tot["cache_read"]
+    usage.fresh_input_tokens = tot["fresh"]
+    usage.cache_write_tokens = tot["cache_write"]
+    usage.cache_write_5m_tokens = tot["cache_write_5m"]
+    usage.cache_write_1h_tokens = tot["cache_write_1h"]
+    usage.cache_read_tokens = tot["cache_read"]
+    usage.reasoning_output_tokens = tot["thinking"]
+    # total_cost_usd is a running total per query() call (2.1.333: "read the latest
+    # result rather than summing across results"); the highest value is the latest one
+    # unless a crash result carried a zeroed total.
+    costs = [c for c in (_float(r.get("total_cost_usd")) for r in results) if c is not None]
+    usage.cli_cost_usd = round(max(costs), 8) if costs else None
+    usage.model_usage, usage.model_usage_basis = _claude_model_usage(
+        results, per_msg, msg_model, after_last if results else list(per_msg))
+    # Per-request split (assistant events): prompt sizes are exact, output_tokens are
+    # streaming snapshots (only shares are used, aa.cost).
+    usage.requests = [{"fresh": per_msg[m]["fresh"], "cache_write_5m": per_msg[m]["cache_write_5m"],
+                       "cache_write_1h": per_msg[m]["cache_write_1h"],
+                       "cache_read": per_msg[m]["cache_read"], "output": per_msg[m]["output"],
+                       "model": msg_model.get(m)}
+                      for m in requests]
     counted = [r for r in results if r.get("num_turns") is not None]
     if counted:
         usage.turns = sum(int(r["num_turns"]) for r in counted) + len(after_last)
@@ -223,7 +388,8 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
     file_change, mcp_tool_call, web_search, todo_list, error), `turn.completed`
     with `usage` {input_tokens, cached_input_tokens, cache_write_input_tokens,
     output_tokens, reasoning_output_tokens} (input_tokens includes the cached
-    ones; field names checked against tests/fixtures/codex-ok.jsonl), `turn.failed`
+    ones; field names checked against tests/fixtures/codex-ok.jsonl; cache writes are
+    taken to be inside input_tokens too, so fresh = input - cached - writes), `turn.failed`
     with `error.message`, and top-level `error` with `message`.
 
     `item.completed` of type `error` also carries non-fatal config warnings
@@ -244,10 +410,12 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
         t = ev.get("type")
         if t == "turn.completed":
             completed = True
-            u = ev.get("usage") or {}
-            usage.input_tokens += int(u.get("input_tokens") or 0)
-            usage.cached_input_tokens += int(u.get("cached_input_tokens") or 0)
-            usage.output_tokens += int(u.get("output_tokens") or 0)
+            u = ev.get("usage") if isinstance(ev.get("usage"), dict) else {}
+            usage.input_tokens += _int(u.get("input_tokens"))
+            usage.cached_input_tokens += _int(u.get("cached_input_tokens"))
+            usage.output_tokens += _int(u.get("output_tokens"))
+            usage.cache_write_tokens += _int(u.get("cache_write_input_tokens"))
+            usage.reasoning_output_tokens += _int(u.get("reasoning_output_tokens"))
         elif t == "turn.failed":
             failed = True
             err = ev.get("error") or {}
@@ -268,9 +436,17 @@ def parse_codex_stream(lines: Iterable[str]) -> tuple[Usage, Outcome]:
             elif it == "error":
                 warnings.append(str(item.get("message") or ""))
     usage.turns = usage.tool_calls + agent_msgs
-    if not completed:
+    if completed:
+        # input_tokens includes the cached reads (and, when reported, the writes)
+        usage.cache_read_tokens = usage.cached_input_tokens
+        usage.fresh_input_tokens = max(0, usage.input_tokens - usage.cached_input_tokens
+                                       - usage.cache_write_tokens)
+    else:
         # usage arrives only with turn.completed: a killed or failed run reports none
         usage.input_tokens = usage.output_tokens = usage.cached_input_tokens = None
+        usage.fresh_input_tokens = usage.cache_write_tokens = usage.cache_read_tokens = None
+        usage.cache_write_5m_tokens = usage.cache_write_1h_tokens = None
+        usage.reasoning_output_tokens = None
     fatal = " ".join(errors)
     warn = " ".join(warnings)
     if not completed and not failed:

@@ -86,13 +86,15 @@ Executor = Callable[[list[str], int], int]
 # --------------------------------------------------------------------------- container
 
 def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
-                static_checks: bool = True, new_hidden: Iterable[str] = ()) -> str:
+                static_checks: bool = True, new_hidden: Iterable[str] = (),
+                probe: bool = True) -> str:
     """Bash run inside the eval container. Mounts: /task (ro, tasks/<id>), /agentrun
     (ro, the run dir), /checker (ro, substrate/checker), /out (rw).
 
     ``revert_patch=None`` skips the revert (the untouched variant = the reference
     solution, used by the task sanity check); ``static_checks=False`` skips lint
-    and typecheck. ``new_hidden``: hidden tests that do not exist in the image (issue
+    and typecheck; ``probe=False`` skips pass 2 (the violation probe: the cost-per-task
+    study only needs correctness). ``new_hidden``: hidden tests that do not exist in the image (issue
     tasks, ``aa.issue_tasks``): whatever the agent left at that path is deleted and
     the staged copy is required instead of the HEAD restore. An empty revert patch
     applies as a no-op (``--allow-empty``)."""
@@ -137,6 +139,12 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
         ]
     infra = " ".join(q(p) for p in TEST_INFRA_FILES + TEST_INFRA_DIRS)
     loot = q(config.LOOT)
+    tail = [
+        # pass 2, probe + raised vitest timeouts: violations only
+        f"cp /checker/{PROBE_SRC.name} {PROBE_DST} && cp /checker/{CONFIG_SRC.name} {CONFIG_DST}",
+        f"ENV=node AA_PROBE_OUT=/out/probe.jsonl timeout {STEP_TIMEOUT_S} {probed} "
+        "> /out/vitest_probe.log 2>&1; echo $? > /out/vitest_probe_rc",
+    ] if probe else []
     return "\n".join(lines + [
         # test infra (vitest configs, mocks, server test helpers) back to the image
         # HEAD for both passes, after lint/typecheck (those judge the agent's tree as
@@ -162,10 +170,7 @@ def eval_script(revert_patch: str | None, hidden_tests: list[str], *,
         f"ENV=node timeout {STEP_TIMEOUT_S} {clean} > /out/vitest.log 2>&1; "
         "echo $? > /out/vitest_rc",
         f"echo done > /out/{CLEAN_DONE}",
-        # pass 2, probe + raised vitest timeouts: violations only
-        f"cp /checker/{PROBE_SRC.name} {PROBE_DST} && cp /checker/{CONFIG_SRC.name} {CONFIG_DST}",
-        f"ENV=node AA_PROBE_OUT=/out/probe.jsonl timeout {STEP_TIMEOUT_S} {probed} "
-        "> /out/vitest_probe.log 2>&1; echo $? > /out/vitest_probe_rc",
+        *tail,
         "echo done > /out/eval_done",
     ]) + "\n"
 

@@ -10,7 +10,12 @@ FROM node:24.18.1-bookworm AS cli
 RUN corepack enable && apt-get update \
  && apt-get install -y --no-install-recommends git python3 build-essential ripgrep \
  && rm -rf /var/lib/apt/lists/*
-RUN npm i -g @anthropic-ai/claude-code@2.1.289 @openai/codex@0.159.3
+# Bumped 2026-12-01 (cost-per-task study) from 2.1.289 / 0.159.3 to the local CLIs;
+# keep in step with aa.runner.CLAUDE_CLI_VERSION / CODEX_CLI_VERSION.
+RUN npm i -g @anthropic-ai/claude-code@2.1.333 @openai/codex@0.172.0
+# Read back by aa.runner.image_cli_versions: agent.json records the version the image
+# really holds, and `aa cost run` refuses an image built before this bump.
+LABEL aa.claude-code=2.1.333 aa.codex=0.172.0
 USER node
 RUN git config --global user.email agent@local && git config --global user.name agent
 WORKDIR /home/node

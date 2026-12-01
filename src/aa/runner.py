@@ -72,7 +72,62 @@ def codex_auth_problem(min_hours: float, path: Path | None = None) -> str | None
     return None
 
 
-CLI_VERSIONS = {"claude": "2.1.289", "haiku": "2.1.289", "codex": "0.159.3"}
+# Pinned in substrate/docker/Dockerfile (bumped 2026-12-01 for the cost-per-task study
+# from 2.1.289 / 0.159.3; studies 1-3 ran on the old pins, recorded in their agent.json).
+CLAUDE_CLI_VERSION = "2.1.333"
+CODEX_CLI_VERSION = "0.172.0"
+CLI_VERSIONS = {a: CLAUDE_CLI_VERSION if e == "claude" else CODEX_CLI_VERSION
+                for a, e in config.ENGINE.items()}
+# What an image built before the bump contains (studies 1-3). Images built since carry
+# the versions as labels on the Dockerfile's `cli` stage (inherited by every stage).
+LEGACY_CLI_VERSIONS = {"claude": "2.1.289", "codex": "0.159.3"}  # by engine
+CLI_LABELS = {"claude": "aa.claude-code", "codex": "aa.codex"}  # engine -> image label
+
+
+def image_cli_versions(tag: str) -> dict[str, str] | None:
+    """Engine -> CLI version from the image's labels ({} for an unlabelled image built
+    before 2026-12-01); None when the image (or docker) is not there."""
+    try:
+        r = subprocess.run(["docker", "image", "inspect", "--format", "{{json .Config.Labels}}",
+                            tag], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        labels = json.loads(r.stdout.strip() or "null") or {}
+    except ValueError:
+        labels = {}
+    return {e: str(labels[k]) for e, k in CLI_LABELS.items() if k in labels}
+
+
+def recorded_cli_version(agent: str, cond: str) -> tuple[str | None, str]:
+    """(CLI version the run's image contains, source) for agent.json: the image label;
+    the pre-bump pins for an unlabelled image (built before 2026-12-01, so studies 1-3
+    resumed on their old images keep their real version); the current pin when the
+    image is not built yet (it will be built from the current Dockerfile)."""
+    eng = config.ENGINE.get(agent)
+    got = image_cli_versions(image_tag(cond))
+    if got is None:
+        return CLI_VERSIONS.get(agent), "pin"
+    if eng in got:
+        return got[eng], "image_label"
+    return LEGACY_CLI_VERSIONS.get(str(eng)), "unlabelled_image"
+
+
+def image_cli_problem(cond: str) -> str | None:
+    """Why the run image of ``cond`` must not be used for a run that needs the current
+    pins (the cost study), or None: missing image, or labels absent / different."""
+    tag = image_tag(cond)
+    got = image_cli_versions(tag)
+    if got is None:
+        return f"image {tag} not found; build it with `aa image build {cond}`"
+    want = {"claude": CLAUDE_CLI_VERSION, "codex": CODEX_CLI_VERSION}
+    bad = {e: got.get(e) for e, v in want.items() if got.get(e) != v}
+    if bad:
+        return (f"image {tag} has CLI versions {got or 'unlabelled'}, expected {want}; it "
+                f"predates the Dockerfile pins: rebuild it with `aa image build {cond}`")
+    return None
 CPUS = "2"
 MEMORY = "6g"
 SCHEDULE_SEED = 20261005
@@ -162,7 +217,8 @@ def render_prompt(statement: str) -> str:
 # feature off -- with only web_search=disabled, codex 0.159.3 still searched the web
 # through its codex_apps MCP connector (search_service.web_run; verification run
 # 2026-10-06) -- plus the browser/computer features (the memo probe's switches, shell
-# kept); --strict-config is safe because CODEX_HOME holds only auth.json.
+# kept); --strict-config is safe because CODEX_HOME holds only auth.json. On codex
+# 0.172.0 (`codex features list`, 2026-12-01) every feature named below still exists.
 CLAUDE_NO_WEB = "--disallowedTools WebSearch,WebFetch --strict-mcp-config"
 CODEX_NO_WEB = ("--strict-config -c web_search=disabled --disable apps --disable browser_use "
                 "--disable browser_use_external --disable computer_use --disable in_app_browser "
@@ -240,13 +296,14 @@ def blocked_host_args() -> list[str]:
 
 def docker_argv(agent: str, cond: str, task_id: str, pass_idx: int, prompt_file: Path,
                 out_dir: Path, codex_auth_dir: Path | None = None,
-                wall_limit_s: int = config.WALL_LIMIT_S) -> list[str]:
+                wall_limit_s: int = config.WALL_LIMIT_S, name_prefix: str = "aa") -> list[str]:
     """`docker run -i` argv; the caller pipes the revert patch to stdin.
 
     Only the prompt file is mounted (read-only) besides /out and Codex auth; the
-    upstream hosts are blackholed (``blocked_host_args``).
+    upstream hosts are blackholed (``blocked_host_args``). ``name_prefix`` keeps the
+    container names of another run mode (``aa-cost``) apart from study 1's.
     """
-    name = f"aa-{agent}-{cond}-{task_id}-{pass_idx}"
+    name = f"{name_prefix}-{agent}-{cond}-{task_id}-{pass_idx}"
     argv = ["docker", "run", "--rm", "-i", "--name", name, "--cpus", CPUS, "--memory", MEMORY,
             "-v", f"{prompt_file}:/task/prompt.txt:ro", "-v", f"{out_dir}:/out"]
     argv += blocked_host_args()
@@ -330,16 +387,26 @@ def _write_agent_json(out: Path, record: dict) -> None:
 
 
 def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
-            wall_limit_s: int = config.WALL_LIMIT_S, tasks_root: Path | None = None) -> Path:
-    """Run the agent once; returns the run dir (always contains agent.json)."""
-    out = run_dir(agent, cond, task_id, pass_idx)
+            wall_limit_s: int = config.WALL_LIMIT_S, tasks_root: Path | None = None,
+            out_dir: Path | None = None, name_prefix: str = "aa",
+            extra: dict | None = None) -> Path:
+    """Run the agent once; returns the run dir (always contains agent.json).
+
+    ``out_dir`` (default ``run_dir(...)``), ``name_prefix`` (container name) and
+    ``extra`` (fields merged into agent.json) let another run mode (``aa.cost_run``)
+    reuse this with its own layout."""
+    out = Path(out_dir) if out_dir is not None else run_dir(agent, cond, task_id, pass_idx)
     if out.exists():
         shutil.rmtree(out)
     out.mkdir(parents=True)
+    cli_version, cli_source = recorded_cli_version(agent, cond)
     base = {"agent": agent, "cond": cond, "task": task_id, "pass": pass_idx,
-            "model": config.MODELS.get(agent), "cli_version": CLI_VERSIONS.get(agent)}
+            "model": config.MODELS.get(agent), "cli_version": cli_version,
+            "cli_version_source": cli_source}
+    base |= extra or {}
     try:
-        return _run_one(agent, cond, task_id, pass_idx, wall_limit_s, tasks_root, out, base)
+        return _run_one(agent, cond, task_id, pass_idx, wall_limit_s, tasks_root, out, base,
+                        name_prefix)
     except Exception as e:  # noqa: BLE001 - recorded so the run is never silently lost
         _write_agent_json(out, base | {"status": "harness_error",
                                        "error": f"{type(e).__name__}: {e}"})
@@ -347,7 +414,7 @@ def run_one(agent: str, cond: str, task_id: str, pass_idx: int,
 
 
 def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: int,
-             tasks_root: Path | None, out: Path, base: dict) -> Path:
+             tasks_root: Path | None, out: Path, base: dict, name_prefix: str = "aa") -> Path:
     prompt, patch = task_inputs(task_id, cond, tasks_root)
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="aa-task-") as tmp:
@@ -361,7 +428,8 @@ def _run_one(agent: str, cond: str, task_id: str, pass_idx: int, wall_limit_s: i
             auth_dir = tmp / "codex-auth"
             auth_dir.mkdir()
             shutil.copy(CODEX_AUTH, auth_dir / "auth.json")
-        argv = docker_argv(agent, cond, task_id, pass_idx, prompt_file, out, auth_dir, wall_limit_s)
+        argv = docker_argv(agent, cond, task_id, pass_idx, prompt_file, out, auth_dir, wall_limit_s,
+                           name_prefix)
         started = datetime.now(timezone.utc)
         t0 = time.monotonic()
         # Grace on top of the in-container `timeout` for setup and diff dump.

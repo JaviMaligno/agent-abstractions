@@ -36,12 +36,21 @@ ALL_CONDITIONS = CONDITIONS + CONDITIONS2 + tuple(c for c in CONDITIONS3 if c no
 # pinned in the RL image by substrate/patches/study3/rl.patch
 # (packages/loot-core/bin/dup-check.config.json).
 RATCHET_MIN_TOKENS = 35
+# Agents of studies 1-3. The cost-per-task study's extra agents (opus, terra, sol) are
+# deliberately NOT here: everything that iterates AGENTS (CLI choices, tables, the
+# study-2/3 chain runner) must keep seeing exactly these three.
 AGENTS = ("claude", "codex", "haiku")
-MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna", "haiku": "claude-haiku-5-5"}
+# Cost-per-task study (docs/specs/2026-12-01-cost-per-task-design.md): three models per
+# CLI. claude = Sonnet, codex = gpt-6-luna keep their study-1 names.
+COST_AGENTS = ("haiku", "claude", "opus", "codex", "terra", "sol")
+MODELS = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna", "haiku": "claude-haiku-5-5",
+          "opus": "claude-opus-5-5", "terra": "gpt-6.1-terra", "sol": "gpt-6.1-sol"}
 # CLI that runs each agent. `haiku` (study 2, amendment 12) is Claude Code with a
 # different model and is identical to `claude` in every other respect (flags, no-web,
 # effort, token, parsers, contamination checks); the agent name stays in outputs/paths.
-ENGINE = {"claude": "claude", "haiku": "claude", "codex": "codex"}
+# `opus` is the same for Claude Code, `terra` and `sol` for Codex.
+ENGINE = {"claude": "claude", "haiku": "claude", "opus": "claude",
+          "codex": "codex", "terra": "codex", "sol": "codex"}
 
 
 def engine(agent: str) -> str:

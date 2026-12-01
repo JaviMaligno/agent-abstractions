@@ -451,6 +451,96 @@ def _cmd_run_one(args: argparse.Namespace) -> int:
 
 
 
+# --- cost per solved task (docs/specs/2026-12-01-cost-per-task-design.md) -----------
+
+def _cmd_cost_run(args: argparse.Namespace) -> int:
+    from aa import cost_run, runner
+    try:
+        agents = cost_run.resolve_agents(args.agents)
+        tasks = cost_run.resolve_tasks(args.tasks)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    root = args.runs.resolve() if args.runs else cost_run.RUNS
+    queue = cost_run.build_queue(agents, tasks, args.reps)
+    if args.dry_run:
+        from aa.runner import read_status
+        for j in queue:
+            st = read_status(cost_run.run_dir(j.task, j.agent, j.pass_idx, root))
+            print(f"{j.pass_idx}\t{cost_run.TASK_TIER[j.task]}\t{j.task}\t{j.agent}\t"
+                  f"{st or 'pending'}")
+        return 0
+    # The cost mode reuses study 1's aa-actual:A tag: refuse an image built before the
+    # CLI bump (it would run the old CLIs while agent.json said otherwise).
+    problem = runner.image_cli_problem(cost_run.COND)
+    if problem:
+        print(problem, file=sys.stderr)
+        return 2
+    if any(config.engine(a) == "codex" for a in agents):
+        problem = runner.codex_auth_problem(args.min_codex_auth_hours)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 2
+    results = cost_run.run_all(agents, tasks, args.reps, workers=args.workers, root=root,
+                               wall_limit_s=args.wall_limit_s)
+    for job, status in sorted(results.items(), key=lambda kv: str(kv[0])):
+        print(f"{job}\t{status}")
+    return 0
+
+
+def _cmd_cost_evaluate(args: argparse.Namespace) -> int:
+    from aa import cost_run
+    root = args.runs.resolve() if args.runs else cost_run.RUNS
+    if args.run_dirs:
+        for d in args.run_dirs:
+            r = cost_run.evaluate_run(Path(d))
+            print(f"{d}\tnot final" if r is None else
+                  f"{d}\t{r['status']}\tcorrect={r['correct']}\tcost_usd={r['cost_usd']}")
+        return 0
+    results = cost_run.evaluate_all(root, force=args.force, workers=args.workers)
+    print(f"evaluated {len(results)} run(s)")
+    return 0
+
+
+def _cmd_cost_summary(args: argparse.Namespace) -> int:
+    from aa import cost_run
+    from aa.cost_summary import write_summary
+    root = args.runs.resolve() if args.runs else cost_run.RUNS
+    for p in write_summary(root, args.out, boot=args.bootstrap):
+        print(p)
+    return 0
+
+
+def _add_cost_parsers(sub: argparse._SubParsersAction) -> None:
+    from aa import cost_run
+    cp = sub.add_parser("cost", help="cost per solved task: six agents x 15 phase-1 tasks "
+                        "(cond A)").add_subparsers(dest="cmd", required=True)
+    r = cp.add_parser("run", help="run the cost study (resumable, rep-major order)")
+    r.add_argument("--agents", default="all",
+                   help=f"comma list from {','.join(config.COST_AGENTS)}, or 'all'")
+    r.add_argument("--tasks", default="all",
+                   help="comma list of task ids and/or tiers (easy, medium, hard), or 'all'")
+    r.add_argument("--reps", type=int, default=1, help="repetitions per task x agent cell")
+    r.add_argument("--workers", type=int, default=cost_run.CONCURRENCY)
+    r.add_argument("--wall-limit-s", type=int, default=cost_run.WALL_LIMIT_S)
+    r.add_argument("--min-codex-auth-hours", type=float, default=12.0,
+                   help="codex agents: refuse to start unless the login lasts this long")
+    r.add_argument("--dry-run", action="store_true", help="print the queue and each cell's "
+                   "status; runs nothing")
+    r.set_defaults(func=_cmd_cost_run)
+    e = cp.add_parser("evaluate", help="hidden vitest only -> result.json per run")
+    e.add_argument("run_dirs", nargs="*")
+    e.add_argument("--force", action="store_true")
+    e.add_argument("--workers", type=int, default=cost_run.CONCURRENCY)
+    e.set_defaults(func=_cmd_cost_evaluate)
+    sm = cp.add_parser("summary", help="write out/cost/summary.md and summary.json")
+    sm.add_argument("--out", type=Path, default=config.ROOT / "out" / "cost")
+    sm.add_argument("--bootstrap", type=int, default=2000)
+    sm.set_defaults(func=_cmd_cost_summary)
+    for c in (r, e, sm):
+        c.add_argument("--runs", type=Path, default=None, help="default runs-cost/")
+
+
 # --- studies 2 and 3: chain runner (study-2 plan Task 3, study-3 plan Task 4) -------
 
 def _chain_study(args: argparse.Namespace, conds: list[str] | None) -> tuple[int, list[str]] | None:
@@ -1108,6 +1198,7 @@ def build_parser() -> argparse.ArgumentParser:
                        help="study 3: RC's T0 statements (<dir>/<zone>/T0/statement.md)")
 
     _add_chain_eval_parsers(sub)
+    _add_cost_parsers(sub)
 
     vw = sub.add_parser("view", help="render <run_dir>/view.html")
     vw.add_argument("run_dir")
