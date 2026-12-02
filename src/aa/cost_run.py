@@ -87,9 +87,9 @@ def run_dir(task: str, agent: str, rep: int, root: Path | None = None) -> Path:
 
 
 def build_queue(agents: Iterable[str], tasks: Iterable[str], reps: int,
-                seed: int = SEED) -> list[Any]:
-    """Rep-major queue of :class:`aa.runner.Job` (cond A, ``pass_idx`` = rep): for rep,
-    for task (as given), agents shuffled with a fixed seed."""
+                seed: int = SEED, cond: str = COND) -> list[Any]:
+    """Rep-major queue of :class:`aa.runner.Job` (``cond``: A, or R for the hard arm;
+    ``pass_idx`` = rep): for rep, for task (as given), agents shuffled with a fixed seed."""
     from aa.runner import Job
     agents, tasks = list(agents), list(tasks)
     rng = random.Random(seed)
@@ -98,7 +98,7 @@ def build_queue(agents: Iterable[str], tasks: Iterable[str], reps: int,
         for t in tasks:
             order = agents[:]
             rng.shuffle(order)
-            q += [Job(a, COND, t, rep) for a in order]
+            q += [Job(a, cond, t, rep) for a in order]
     return q
 
 
@@ -115,12 +115,13 @@ def make_scheduler(agents: Iterable[str], tasks: Iterable[str], reps: int, *,
                    workers: int = CONCURRENCY, root: Path | None = None,
                    wall_limit_s: int = WALL_LIMIT_S,
                    run: Callable[[Any], Path] | None = None,
-                   log: Callable[[str], None] = print) -> Any:
-    """Study 1's :class:`aa.runner.Scheduler` over the cost queue and layout."""
+                   log: Callable[[str], None] = print, cond: str = COND) -> Any:
+    """Study 1's :class:`aa.runner.Scheduler` over the cost queue and layout (the hard
+    arm, :mod:`aa.cost_hard`, passes its own ``run``, ``root`` and ``cond``)."""
     from aa.runner import Scheduler, read_status
     root = root or RUNS
     return Scheduler(
-        build_queue(agents, tasks, reps), workers=workers,
+        build_queue(agents, tasks, reps, cond=cond), workers=workers,
         run=run or (lambda j: run_job(j, root, wall_limit_s)),
         status_of=lambda j: read_status(run_dir(j.task, j.agent, j.pass_idx, root)),
         log=log)
@@ -151,8 +152,10 @@ def result_status(agent_status: str | None) -> str:
     return str(agent_status)
 
 
-def assemble_result(meta: dict, hidden: dict | None, eval_error: str | None) -> dict:
-    """Pure: result.json from agent.json, the clean-pass outcome and the eval error."""
+def assemble_result(meta: dict, hidden: dict | None, eval_error: str | None, *,
+                    tier: str | None = None, arm: str = "phase1") -> dict:
+    """Pure: result.json from agent.json, the clean-pass outcome and the eval error.
+    ``tier``: default the phase-1 tier of the task; ``arm``: phase1 or hard."""
     from aa.evaluate import EVALUATED
     usage = meta.get("usage") or {}
     agent, task = meta.get("agent"), meta.get("task")
@@ -171,7 +174,8 @@ def assemble_result(meta: dict, hidden: dict | None, eval_error: str | None) -> 
     evaluated = meta.get("status") in EVALUATED
     hidden_pass = bool(evaluated and hidden and hidden.get("correct") and eval_error is None)
     return {
-        "task": task, "tier": TASK_TIER.get(str(task)), "agent": agent, "model": model,
+        "task": task, "tier": tier or TASK_TIER.get(str(task)), "arm": arm,
+        "agent": agent, "model": model,
         "engine": config.ENGINE.get(str(agent)), "rep": meta.get("pass"),
         "status": status, "status_detail": meta.get("status"),
         # a timeout (wall limit or Claude's turn limit) is a failed attempt even when its
@@ -267,12 +271,17 @@ def pending_runs(root: Path | None = None, force: bool = False) -> list[Path]:
 
 
 def evaluate_all(root: Path | None = None, *, force: bool = False, workers: int = CONCURRENCY,
-                 log: Callable[[str], None] = print, **kw: Any) -> dict[Path, dict | None]:
+                 log: Callable[[str], None] = print,
+                 evaluate: Callable[..., dict | None] | None = None,
+                 **kw: Any) -> dict[Path, dict | None]:
+    """Evaluate every pending run under ``root`` with ``evaluate`` (default
+    :func:`evaluate_run`; the hard arm passes :func:`aa.cost_hard.evaluate_run`)."""
     results: dict[Path, dict | None] = {}
+    evaluate = evaluate or evaluate_run
 
     def one(d: Path) -> None:
         try:
-            r = evaluate_run(d, **kw)
+            r = evaluate(d, **kw)
         except Exception as exc:  # noqa: BLE001 - one run never stops the batch
             log(f"{d}: evaluator crashed: {type(exc).__name__}: {exc}")
             r = None

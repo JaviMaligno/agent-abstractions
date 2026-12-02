@@ -1,7 +1,12 @@
 """`aa cost summary`: cost per solved task by tier and agent (cost-per-task study).
 
 Reads ``runs-cost/<task>/<agent>/<rep>/result.json`` (``aa.cost_run``) and writes
-``out/cost/summary.json`` and ``summary.md``.
+``out/cost/summary.json`` and ``summary.md``; the hard arm (``aa.cost_hard``) reads
+``runs-cost-hard/`` and writes ``out/cost-hard/``; ``--arm both`` pools the two run
+trees into one report (``out/cost-combined/``). The hard arm's steps are their own tier
+(``hard-arm``, apart from phase 1's ``hard`` tier, although their result.json says
+``tier: hard``): tiers are never merged, only ``all`` pools them. Pair bootstraps
+resample tasks within a tier, i.e. chain steps in the hard arm.
 
 Definitions (per tier x agent; ``all`` pools the tiers):
 
@@ -57,12 +62,19 @@ from typing import Any
 
 from aa import config
 from aa.cost import cost_breakdown, load_prices
+from aa.cost_hard import ARM as HARD_ARM
+from aa.cost_hard import START_TREE_MISMATCH
+from aa.cost_hard import STEPS as HARD_STEPS
 from aa.cost_run import RUNS, TASK_TIER, TIERS
 from aa.stats import wilson
 
 COUNTED = ("ok", "timeout")
+# eval errors that void a run (left out of every table): the hard arm's run whose start
+# tree is not the one the evaluator rebuilt (aa.cost_hard.evaluate_run)
+VOIDED_EVAL_ERRORS = (START_TREE_MISMATCH,)
 FAMILIES = {"claude": ("haiku", "claude", "opus"), "codex": ("codex", "terra", "sol")}
-TIER_ORDER = (*TIERS, "all")
+HARD_ARM_TIER = "hard-arm"  # summary label of the hard arm's steps (result.json: hard)
+TIER_ORDER = (*TIERS, HARD_ARM_TIER, "all")
 SCALES = (0.25, 0.5, 1.0, 2.0, 4.0)
 TOKEN_KINDS = ("fresh_input", "cache_write", "cache_read", "output", "reasoning_output")
 BOOTSTRAP = 2000
@@ -77,9 +89,21 @@ def pairs() -> list[tuple[str, str]]:
 
 # --------------------------------------------------------------------------- loading
 
-def load_results(root: Path | None = None) -> list[dict]:
+def tier_of(r: dict) -> str | None:
+    """Summary tier of a result: the hard arm's steps are ``hard-arm`` (never merged
+    with phase 1's ``hard`` tier); phase-1 runs keep their tier."""
+    if r.get("arm") == HARD_ARM or str(r.get("task")) in HARD_STEPS:
+        return HARD_ARM_TIER
+    return r.get("tier") or TASK_TIER.get(str(r.get("task")))
+
+
+def load_results(root: Path | Iterable[Path] | None = None) -> list[dict]:
+    """Every result.json under one runs root or several (``--arm both``)."""
+    roots = [Path(root or RUNS)] if root is None or isinstance(root, (str, Path)) \
+        else [Path(r) for r in root]
+    paths = [p for r in roots for p in sorted(r.glob("*/*/*/result.json"))]
     rows = []
-    for p in sorted(Path(root or RUNS).glob("*/*/*/result.json")):
+    for p in paths:
         try:
             r = json.loads(p.read_text())
         except (OSError, ValueError):
@@ -117,13 +141,13 @@ def prepare(rows: Iterable[dict], prices: dict | None = None) -> list[dict]:
     :func:`impute_missing`), ``_cost_observed``, ``_cost_other`` and ``_tier`` set."""
     out = []
     for r in rows:
-        if r.get("status") not in COUNTED:
+        if r.get("status") not in COUNTED or r.get("eval_error") in VOIDED_EVAL_ERRORS:
             continue
         r = dict(r)
         r["_cost_observed"], r["_cost_other"] = run_cost_parts(r, prices)
         r["_cost"] = r["_cost_observed"]
         r["_cost_imputed"] = None
-        r["_tier"] = r.get("tier") or TASK_TIER.get(str(r.get("task")))
+        r["_tier"] = tier_of(r)
         out.append(r)
     impute_missing(out)
     return out
@@ -368,24 +392,53 @@ def list_price_ratio(small_model: str, big_model: str, prices: dict) -> dict[str
 
 # --------------------------------------------------------------------------- summary
 
+def hard_arm_warnings(rows: Iterable[dict]) -> list[str]:
+    """Harness defects in the hard arm's results: a step whose counted runs started from
+    more than one tree, or runs voided because the evaluator rebuilt another start tree
+    (``tree_check.start`` False). Empty for phase-1 rows."""
+    trees: dict[str, set[str]] = defaultdict(set)
+    voided: dict[str, int] = defaultdict(int)
+    for r in rows:
+        if tier_of(r) != HARD_ARM_TIER or r.get("status") not in COUNTED:
+            continue
+        task = str(r.get("task"))
+        if r.get("eval_error") in VOIDED_EVAL_ERRORS \
+                or (r.get("tree_check") or {}).get("start") is False:
+            voided[task] += 1
+        elif r.get("start_tree"):
+            trees[task].add(str(r["start_tree"]))
+    out = [f"{t}: counted runs started from {len(v)} different trees ({', '.join(sorted(v))})"
+           for t, v in sorted(trees.items()) if len(v) > 1]
+    out += [f"{t}: {n} run(s) left out, start tree differs from the one the evaluator "
+            "rebuilt (tree_check.start False; re-run them)" for t, n in sorted(voided.items())]
+    return out
+
+
 def summarise(rows: Iterable[dict], *, prices: dict | None = None,
               boot: int = BOOTSTRAP) -> dict[str, Any]:
     prices = load_prices() if prices is None else prices
+    rows = list(rows)
+    warnings = hard_arm_warnings(rows)
     runs = prepare(rows, prices)
     agents = [a for a in config.COST_AGENTS if any(r.get("agent") == a for r in runs)]
     by_cell: dict[tuple[str, str], list[dict]] = defaultdict(list)
     for r in runs:
         by_cell[(r["_tier"], r["agent"])].append(r)
         by_cell[("all", r["agent"])].append(r)
+    has_hard_arm = any(r["_tier"] == HARD_ARM_TIER for r in runs)
+    # the hard-arm tier only when it has runs: phase-1 output keeps its shape
+    tiers = [t for t in TIER_ORDER if t != HARD_ARM_TIER or has_hard_arm]
     cells = {tier: {a: cell_stats(by_cell[(tier, a)]) for a in agents if by_cell[(tier, a)]}
-             for tier in TIER_ORDER}
+             for tier in tiers}
+    if [t for t in tiers if t != "all" and cells.get(t)] == [HARD_ARM_TIER]:
+        cells["all"] = {}  # hard-arm report: "all" would repeat its only tier
     comp: dict[str, dict[str, Any]] = {}
     for small, big in pairs():
         key = f"{small}->{big}"
         per_tier = {}
-        for tier in TIER_ORDER:
+        for tier in tiers:
             s, b = by_cell.get((tier, small), []), by_cell.get((tier, big), [])
-            if not s or not b:
+            if not s or not b or not cells.get(tier):
                 continue
             per_tier[tier] = {
                 "compare": compare_pair(s, b, boot=boot),
@@ -397,9 +450,14 @@ def summarise(rows: Iterable[dict], *, prices: dict | None = None,
                          "list_price_ratio": list_price_ratio(config.MODELS[small],
                                                               config.MODELS[big], prices),
                          "tiers": per_tier}
-    return {"agents": agents, "models": {a: config.MODELS[a] for a in agents},
-            "tiers": {t: list(ts) for t, ts in TIERS.items()},
-            "n_runs": len(runs), "cells": cells, "pairs": comp}
+    tier_tasks = {t: list(ts) for t, ts in TIERS.items()}
+    if has_hard_arm:
+        tier_tasks[HARD_ARM_TIER] = list(HARD_STEPS)
+    out = {"agents": agents, "models": {a: config.MODELS[a] for a in agents},
+           "tiers": tier_tasks, "n_runs": len(runs), "cells": cells, "pairs": comp}
+    if warnings:
+        out["warnings"] = warnings  # only when there is one: phase-1 JSON keeps its keys
+    return out
 
 
 def _jsonable(x: Any) -> Any:
@@ -430,11 +488,19 @@ def _ci(ci: list | None, fmt: str = "{:.2f}") -> str:
     return f"[{_f(ci[0], fmt)}, {_f(ci[1], fmt)}]"
 
 
-def render_markdown(s: dict[str, Any]) -> str:
-    out = ["# Cost per solved task", "",
+TITLES = {"phase1": "Cost per solved task",
+          "hard": "Cost per solved task: hard arm (chain steps from the reference tree)",
+          "both": "Cost per solved task: phase 1 and hard arm"}
+
+
+def render_markdown(s: dict[str, Any], title: str = TITLES["phase1"]) -> str:
+    out = [f"# {title}", "",
            f"Runs counted (ok + timeout): {s['n_runs']}. Costs are API list prices "
            "(data/prices.json) applied to each run's token usage; `cli $` is Claude Code's "
            "own total_cost_usd. Definitions: src/aa/cost_summary.py.", ""]
+    if s.get("warnings"):
+        out += ["**Harness warnings** (the hard arm's runs of a step must all start from "
+                "the same tree):", "", *(f"- {w}" for w in s["warnings"]), ""]
     for tier in TIER_ORDER:
         cells = s["cells"].get(tier) or {}
         if not cells:
@@ -475,7 +541,9 @@ def render_markdown(s: dict[str, Any]) -> str:
     if s["pairs"]:
         out += ["## Bigger vs smaller model (same CLI)", "",
                 "Ratio = big / small cost per solved task (< 1: the big model is cheaper per "
-                "solved task). Intervals: bootstrap over tasks.", "",
+                "solved task). Intervals: bootstrap over tasks"
+                + (" (chain steps in the hard-arm tier)" if s["cells"].get(HARD_ARM_TIER)
+                   else "") + ".", "",
                 "Undefined draws (neither model solves the resampled tasks) are left out of "
                 "the interval and counted; `!` marks an interval with more than "
                 f"{UNDEFINED_MAX:.0%} of them.", "",
@@ -516,12 +584,12 @@ def render_markdown(s: dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
-def write_summary(root: Path | None = None, out_dir: Path | None = None,
-                  boot: int = BOOTSTRAP) -> tuple[Path, Path]:
+def write_summary(root: Path | Iterable[Path] | None = None, out_dir: Path | None = None,
+                  boot: int = BOOTSTRAP, title: str = TITLES["phase1"]) -> tuple[Path, Path]:
     out_dir = out_dir or config.ROOT / "out" / "cost"
     out_dir.mkdir(parents=True, exist_ok=True)
     s = summarise(load_results(root), boot=boot)
     j, m = out_dir / "summary.json", out_dir / "summary.md"
     j.write_text(json.dumps(_jsonable(s), indent=2) + "\n")
-    m.write_text(render_markdown(s))
+    m.write_text(render_markdown(s, title))
     return j, m

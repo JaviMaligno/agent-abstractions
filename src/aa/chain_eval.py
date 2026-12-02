@@ -353,7 +353,8 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
                       zone_files: list[str], static_checks: bool = True,
                       zone_dirs: list[str] | None = None, study3: bool = False,
                       t0: bool = False, tests: bool = True,
-                      scope_tests: Iterable[str] = (), behaviour_only: bool = False) -> str:
+                      scope_tests: Iterable[str] = (), behaviour_only: bool = False,
+                      duplication: bool = True) -> str:
     """Bash run inside the eval container. Mounts: /chain (ro, the chain dir: every
     step's diff.patch / tree.tar), /checker (ro, substrate/checker), /out (rw; staged
     hidden tests in /out/hidden_src). ``plan``: :func:`carry_plan`. ``agent_tree``:
@@ -374,7 +375,8 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     hidden tests ran and run on their own (/out/scope_tests.json, /out/scope_rc).
     ``behaviour_only``: only rebuild the post tree and run ``scope_tests`` (the
     behaviour check re-derived on an evaluated step: no jscpd, ratchet, lint, typecheck
-    or hidden tests)."""
+    or hidden tests). ``duplication=False`` skips both jscpd passes (the cost mode's
+    hard arm, :mod:`aa.cost_hard`, checks correctness only)."""
     from aa import chain_eval3 as ce3
     study3 = study3 or t0
     scope_tests = list(scope_tests)
@@ -406,7 +408,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         f"&& git diff --cached --binary HEAD > /out/{PRE_IMAGE}; }} 2>> /out/apply.log "
         "|| { echo pre_image > /out/eval_error; exit 0; }",
         *(ce3.start_commit_lines() if study3 and full else ()),
-        *(_jscpd_lines(zone_files, "jscpd_pre", zone_dirs) if full else ()),
+        *(_jscpd_lines(zone_files, "jscpd_pre", zone_dirs) if full and duplication else ()),
         *(ce3.ratchet_scan_lines("start") if study3 and full else ()),
     ]
     sd = f"/chain/{q(step_id)}"
@@ -423,7 +425,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
         f"&& git diff --cached --binary HEAD > /out/{POST_TREE} "
         f'&& git diff --binary "$(cat /out/start_tree)" "$(cat /out/post_tree)" > /out/{STEP_PATCH} '
         "&& git reset -q; } 2>> /out/apply.log || { echo post_tree > /out/eval_error; exit 0; }",
-        *(_jscpd_lines(zone_files, "jscpd_post", zone_dirs) if full else ()),
+        *(_jscpd_lines(zone_files, "jscpd_post", zone_dirs) if full and duplication else ()),
     ]
     if study3 and full:
         lines += [*ce3.ratchet_scan_lines("post"), *ce3.zone_dump_lines()]

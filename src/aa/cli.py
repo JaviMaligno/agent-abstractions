@@ -453,26 +453,52 @@ def _cmd_run_one(args: argparse.Namespace) -> int:
 
 # --- cost per solved task (docs/specs/2026-12-01-cost-per-task-design.md) -----------
 
+ARMS_COST = ("phase1", "hard")
+
+
+def _cost_arm(arm: str) -> dict:
+    """Per-arm defaults of `aa cost`: module, runs dir, summary dir, wall limit, cond."""
+    from aa import cost_hard, cost_run, cost_summary
+    if arm == "hard":
+        # display tier: the summaries' label (result.json keeps tier "hard")
+        return {"runs": cost_hard.RUNS, "out": cost_hard.OUT, "wall": cost_hard.WALL_LIMIT_S,
+                "cond": cost_hard.COND, "resolve": cost_hard.resolve_steps,
+                "tier": lambda t: cost_summary.HARD_ARM_TIER, "run_dir": cost_hard.run_dir,
+                "build_queue": lambda a, t, r: cost_run.build_queue(a, t, r,
+                                                                    cond=cost_hard.COND),
+                "run_all": cost_hard.run_all, "evaluate_run": cost_hard.evaluate_run,
+                "evaluate_all": cost_hard.evaluate_all}
+    return {"runs": cost_run.RUNS, "out": config.ROOT / "out" / "cost",
+            "wall": cost_run.WALL_LIMIT_S, "cond": cost_run.COND,
+            "resolve": cost_run.resolve_tasks, "tier": lambda t: cost_run.TASK_TIER[t],
+            "run_dir": cost_run.run_dir, "build_queue": cost_run.build_queue,
+            "run_all": cost_run.run_all, "evaluate_run": cost_run.evaluate_run,
+            "evaluate_all": cost_run.evaluate_all}
+
+
 def _cmd_cost_run(args: argparse.Namespace) -> int:
     from aa import cost_run, runner
+    arm = _cost_arm(args.arm)
     try:
         agents = cost_run.resolve_agents(args.agents)
-        tasks = cost_run.resolve_tasks(args.tasks)
+        tasks = arm["resolve"](args.tasks)
     except ValueError as e:
         print(e, file=sys.stderr)
         return 2
-    root = args.runs.resolve() if args.runs else cost_run.RUNS
-    queue = cost_run.build_queue(agents, tasks, args.reps)
+    root = args.runs.resolve() if args.runs else arm["runs"]
+    wall = args.wall_limit_s if args.wall_limit_s is not None else arm["wall"]
+    queue = arm["build_queue"](agents, tasks, args.reps)
     if args.dry_run:
         from aa.runner import read_status
         for j in queue:
-            st = read_status(cost_run.run_dir(j.task, j.agent, j.pass_idx, root))
-            print(f"{j.pass_idx}\t{cost_run.TASK_TIER[j.task]}\t{j.task}\t{j.agent}\t"
+            st = read_status(arm["run_dir"](j.task, j.agent, j.pass_idx, root))
+            print(f"{j.pass_idx}\t{arm['tier'](j.task)}\t{j.task}\t{j.agent}\t"
                   f"{st or 'pending'}")
         return 0
-    # The cost mode reuses study 1's aa-actual:A tag: refuse an image built before the
-    # CLI bump (it would run the old CLIs while agent.json said otherwise).
-    problem = runner.image_cli_problem(cost_run.COND)
+    # The cost mode reuses study 1's aa-actual:A tag (the hard arm study 2's
+    # aa-actual:R): refuse an image built before the CLI bump (it would run the old
+    # CLIs while agent.json said otherwise).
+    problem = runner.image_cli_problem(arm["cond"])
     if problem:
         print(problem, file=sys.stderr)
         return 2
@@ -481,64 +507,116 @@ def _cmd_cost_run(args: argparse.Namespace) -> int:
         if problem:
             print(problem, file=sys.stderr)
             return 2
-    results = cost_run.run_all(agents, tasks, args.reps, workers=args.workers, root=root,
-                               wall_limit_s=args.wall_limit_s)
+    results = arm["run_all"](agents, tasks, args.reps, workers=args.workers, root=root,
+                             wall_limit_s=wall)
     for job, status in sorted(results.items(), key=lambda kv: str(kv[0])):
         print(f"{job}\t{status}")
     return 0
 
 
 def _cmd_cost_evaluate(args: argparse.Namespace) -> int:
-    from aa import cost_run
-    root = args.runs.resolve() if args.runs else cost_run.RUNS
+    arm = _cost_arm(args.arm)
+    root = args.runs.resolve() if args.runs else arm["runs"]
     if args.run_dirs:
         for d in args.run_dirs:
-            r = cost_run.evaluate_run(Path(d))
+            r = arm["evaluate_run"](Path(d))
             print(f"{d}\tnot final" if r is None else
                   f"{d}\t{r['status']}\tcorrect={r['correct']}\tcost_usd={r['cost_usd']}")
         return 0
-    results = cost_run.evaluate_all(root, force=args.force, workers=args.workers)
+    results = arm["evaluate_all"](root, force=args.force, workers=args.workers)
     print(f"evaluated {len(results)} run(s)")
+    if args.arm == "hard":
+        _warn_hard_start_trees(root)
     return 0
 
 
+def _warn_hard_start_trees(root: Path) -> list[str]:
+    """Warn on stderr when a hard-arm step's runs recorded more than one start tree."""
+    from aa import cost_hard
+    bad = [f"{step}: {len(trees)} start trees ({', '.join(trees)})"
+           for step, trees in cost_hard.start_tree_consistency(root).items() if len(trees) > 1]
+    for w in bad:
+        print(f"WARNING hard arm, runs of a step started from different trees: {w}",
+              file=sys.stderr)
+    return bad
+
+
+def cost_summary_inputs(args: argparse.Namespace) -> tuple[list[Path], Path, str]:
+    """(runs roots, output dir, title) of `aa cost summary --arm phase1|hard|both`."""
+    from aa.cost_summary import TITLES
+    if args.arm == "both":
+        p1, hard = _cost_arm("phase1"), _cost_arm("hard")
+        roots = [args.runs.resolve() if args.runs else p1["runs"],
+                 args.runs_hard.resolve() if args.runs_hard else hard["runs"]]
+        out = args.out or config.ROOT / "out" / "cost-combined"
+    else:
+        arm = _cost_arm(args.arm)
+        roots = [args.runs.resolve() if args.runs else arm["runs"]]
+        out = args.out or arm["out"]
+    return roots, out, TITLES[args.arm]
+
+
 def _cmd_cost_summary(args: argparse.Namespace) -> int:
-    from aa import cost_run
     from aa.cost_summary import write_summary
-    root = args.runs.resolve() if args.runs else cost_run.RUNS
-    for p in write_summary(root, args.out, boot=args.bootstrap):
+    if args.runs_hard is not None and args.arm != "both":
+        hint = " (with --arm hard, pass the runs dir as --runs)" if args.arm == "hard" else ""
+        print(f"--runs-hard only applies to --arm both{hint}", file=sys.stderr)
+        return 2
+    roots, out, title = cost_summary_inputs(args)
+    if args.arm in ("hard", "both"):
+        _warn_hard_start_trees(roots[-1])
+    paths = write_summary(roots, out, boot=args.bootstrap, title=title)
+    for p in paths:
         print(p)
+    warnings = json.loads(paths[0].read_text()).get("warnings") or []
+    for w in warnings:
+        print(f"WARNING {w}", file=sys.stderr)
     return 0
 
 
 def _add_cost_parsers(sub: argparse._SubParsersAction) -> None:
     from aa import cost_run
     cp = sub.add_parser("cost", help="cost per solved task: six agents x 15 phase-1 tasks "
-                        "(cond A)").add_subparsers(dest="cmd", required=True)
+                        "(cond A), or the hard arm (4 chain steps, cond R)"
+                        ).add_subparsers(dest="cmd", required=True)
     r = cp.add_parser("run", help="run the cost study (resumable, rep-major order)")
     r.add_argument("--agents", default="all",
                    help=f"comma list from {','.join(config.COST_AGENTS)}, or 'all'")
     r.add_argument("--tasks", default="all",
-                   help="comma list of task ids and/or tiers (easy, medium, hard), or 'all'")
+                   help="phase1: comma list of task ids and/or tiers (easy, medium, hard); "
+                   "hard arm: step ids (Z2-T3, Z2-T4, Z4-T1, Z4-T3); or 'all'")
     r.add_argument("--reps", type=int, default=1, help="repetitions per task x agent cell")
     r.add_argument("--workers", type=int, default=cost_run.CONCURRENCY)
-    r.add_argument("--wall-limit-s", type=int, default=cost_run.WALL_LIMIT_S)
+    r.add_argument("--wall-limit-s", type=int, default=None,
+                   help="default 900 (phase1) / 1500 (hard)")
     r.add_argument("--min-codex-auth-hours", type=float, default=12.0,
                    help="codex agents: refuse to start unless the login lasts this long")
     r.add_argument("--dry-run", action="store_true", help="print the queue and each cell's "
                    "status; runs nothing")
     r.set_defaults(func=_cmd_cost_run)
-    e = cp.add_parser("evaluate", help="hidden vitest only -> result.json per run")
+    e = cp.add_parser("evaluate", help="hidden tests only -> result.json per run")
     e.add_argument("run_dirs", nargs="*")
     e.add_argument("--force", action="store_true")
     e.add_argument("--workers", type=int, default=cost_run.CONCURRENCY)
     e.set_defaults(func=_cmd_cost_evaluate)
-    sm = cp.add_parser("summary", help="write out/cost/summary.md and summary.json")
-    sm.add_argument("--out", type=Path, default=config.ROOT / "out" / "cost")
+    sm = cp.add_parser("summary", help="write out/cost[-hard|-combined]/summary.md and "
+                       "summary.json")
+    sm.add_argument("--out", type=Path, default=None,
+                    help="default out/cost (phase1), out/cost-hard (hard), "
+                    "out/cost-combined (both)")
     sm.add_argument("--bootstrap", type=int, default=2000)
+    sm.add_argument("--runs-hard", type=Path, default=None,
+                    help="--arm both: the hard arm's runs dir (default runs-cost-hard/)")
     sm.set_defaults(func=_cmd_cost_summary)
+    for c in (r, e):
+        c.add_argument("--arm", choices=ARMS_COST, default="phase1",
+                       help="phase1 (15 tasks, cond A) or hard (4 chain steps, cond R)")
+    sm.add_argument("--arm", choices=(*ARMS_COST, "both"), default="phase1",
+                    help="phase1, hard, or both (pooled report, tiers kept apart)")
     for c in (r, e, sm):
-        c.add_argument("--runs", type=Path, default=None, help="default runs-cost/")
+        c.add_argument("--runs", type=Path, default=None,
+                       help="default runs-cost/ (phase1) or runs-cost-hard/ (hard); "
+                       "--arm both: the phase-1 runs dir")
 
 
 # --- studies 2 and 3: chain runner (study-2 plan Task 3, study-3 plan Task 4) -------

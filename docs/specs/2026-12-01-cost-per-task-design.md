@@ -169,3 +169,75 @@ price table; exact figures need the transcripts on the other laptop.
   take the CLI's running total once).
 - The parser fixtures were recorded with Claude Code 2.1.289 and codex 0.159.3; they
   stay until the smoke run records new ones.
+
+## Amendment 2026-12-02: hard arm
+
+**Pilot result (phase 1, 15 tasks x 6 agents x 1 rep = 90 runs, `out/cost/summary.md`).**
+The bigger model was never cheaper per solved task, in any tier or family. Pooled
+success: Haiku 67 %, Sonnet 93 %, Opus 93 %, luna 73 %, terra 87 %, sol 93 %. Big /
+small cost per solved task, pooled over the 15 tasks: Haiku -> Sonnet 3.27 [2.19,
+4.59], Haiku -> Opus 11.6, Sonnet -> Opus 3.54, luna -> terra 4.31, luna -> sol 10.9,
+terra -> sol 2.52; per tier every point estimate is above 2 (lowest: terra -> sol easy
+2.12). The break-even price multiplier (the big model's price at which it would match
+the small one per solved task) is 0.05-0.47 everywhere. The phase-1 "hard" tier does
+not discriminate enough: the small models fail too rarely (Haiku 3/5, luna 2/5 solved
+on it) for fewer failures to pay for a 10-40x price ratio, and the Claude family is at
+the ceiling (the main risk named above). As planned under "Bench", the next step is the
+chain steps where small models collapse.
+
+**Hard arm design.** Four study-2 chain steps, Z2-T3, Z2-T4, Z4-T1 and Z4-T3 (Sonnet
+56-88 %, luna 0-10 % in study 2), each run as a **standalone** task in condition R
+(image `aa-actual:R`), `src/aa/cost_hard.py`:
+
+- Starting tree: the R variant plus `reference.R.patch` of every earlier step of the
+  zone, applied in chain order (Z2-T3: T1, T2; Z2-T4: T1-T3; Z4-T1: none; Z4-T3: T1,
+  T2). Every run of a step starts from the same correct tree, independent of any agent.
+  The tree is built by the chain runner's own container script: the reference patches
+  are the start bundle a chain with perfect earlier steps would carry
+  (`patches/NN-T<i>.patch`, `git apply --3way`), committed into a fresh repository.
+  agent.json records the patch list, their sha256 and the start tree id. Enforced:
+  the first run of a step that records a start tree pins it
+  (`runs-cost-hard/<step>/expected_start_tree`, first writer wins); a later run of that
+  step with another start tree is a `setup_error` (the chain runner's rule for a carry
+  mismatch). At evaluation, a run whose start tree differs from the one the evaluator
+  rebuilt (`tree_check.start` false: the image changed since the run) gets
+  `eval_error = start_tree_mismatch`, `correct = null`, and is left out of the
+  summary tables; `image_digest` (run) and `eval_image_digest` are both recorded.
+  `aa cost evaluate --arm hard` and `aa cost summary --arm hard|both` warn when a step's
+  runs recorded more than one start tree (`cost_hard.start_tree_consistency`) or runs
+  were voided; the summary lists the warnings at the top.
+- Prompt: the one the chain runner gives that step in condition R
+  (`runner.render_prompt(step.statement())`), tested to be identical.
+- Correctness: the chain evaluator's check for that step (`chain_eval.step_outcome`):
+  one seeded clean vitest pass over the hidden tests of steps 1..k with the test infra
+  restored from the image; correct = every hidden file of step k in the report, >= 1
+  pass, no failure, every `consumers.json` test of step k passing. No lint, typecheck,
+  duplication (jscpd) or ratchet. The earlier steps' tests are reported
+  (`hidden.carried_detail`) but do not count. A timeout is never correct (as in phase 1;
+  `hidden_pass_despite_timeout` flags a passing partial diff).
+- Limits and agents: the same six agents at effort medium, Claude turn limit 60, wall
+  limit **25 min** (1,500 s; study 2's step limit), 2 containers in parallel, the same
+  rep-major interleaved resumable queue (steps interleaved across zones, agents
+  shuffled per step with the phase-1 seed).
+- Layout and schema: `runs-cost-hard/<step>/<agent>/<rep>/`, the same `result.json`
+  schema as phase 1 with `task` = the step id (e.g. `Z2-T3`), `tier` = `hard`,
+  `arm` = `hard` (phase-1 results now carry `arm` = `phase1`; older ones without it are
+  phase 1).
+- CLI: `aa cost run | evaluate | summary --arm phase1|hard` (default `phase1`: the
+  pilot's commands, runs dir and output are unchanged). Hard arm defaults:
+  `runs-cost-hard/`, `out/cost-hard/`, `--wall-limit-s 1500`; `aa cost run --arm hard`
+  refuses an `aa-actual:R` image without the current CLI pins; its `--dry-run` labels
+  the steps `hard-arm`, as the summaries do. `--runs-hard` is only accepted with
+  `--arm both` (with `--arm hard` the runs dir is `--runs`).
+- Summary: the same tables (per agent; big / small pairs with bootstrap over steps;
+  escalation; price sensitivity). `aa cost summary --arm both` pools both run trees
+  into `out/cost-combined/`, keeping tiers apart: the hard arm's steps are the tier
+  `hard-arm` in every summary (never merged with phase 1's `hard`); only `all` pools
+  them. The `hard-arm` tier appears in summary.json only when there are hard-arm runs,
+  and the `all` rows are dropped only in a report whose single tier is `hard-arm`:
+  phase-1 output (full or partial) is unchanged.
+- Planned: **3 reps**, 4 steps x 6 agents x 3 = **72 runs**.
+
+Caveats: four steps from two zones only, so the bootstrap over steps has few units;
+the steps are standalone here, not chained, so they are not comparable to study 2's
+chain success rates (no carried defects, the start tree is always the reference).
