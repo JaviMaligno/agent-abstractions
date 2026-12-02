@@ -308,7 +308,7 @@ def eval_script(plan_patches: list[str], hidden_tests: list[str], *, agent_tree:
     return ce.chain_eval_script("run", {"from": "image", "patches": plan_patches},
                                 agent_tree=agent_tree, hidden_tests=hidden_tests,
                                 zone_files=[], zone_dirs=[], static_checks=False,
-                                duplication=False)
+                                duplication=False, case_sensitive_git=True)
 
 
 def eval_docker_argv(rd: Path, eval_dir: Path, script: str, checker_dir: Path) -> list[str]:

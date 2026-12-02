@@ -354,8 +354,11 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
                       zone_dirs: list[str] | None = None, study3: bool = False,
                       t0: bool = False, tests: bool = True,
                       scope_tests: Iterable[str] = (), behaviour_only: bool = False,
-                      duplication: bool = True) -> str:
-    """Bash run inside the eval container. Mounts: /chain (ro, the chain dir: every
+                      duplication: bool = True, case_sensitive_git: bool = False) -> str:
+    """Bash run inside the eval container. ``case_sensitive_git`` (cost hard arm): set
+    ``core.ignorecase=false`` before ``evalbase``, as in the runner's fresh ``git init``
+    on Linux; the image repo (built on macOS) has it true, so ``.gitignore``'s
+    ``Actual-*`` would hide 30 ``actual-*`` files and the trees would differ. Mounts: /chain (ro, the chain dir: every
     step's diff.patch / tree.tar), /checker (ro, substrate/checker), /out (rw; staged
     hidden tests in /out/hidden_src). ``plan``: :func:`carry_plan`. ``agent_tree``:
     ``diff`` (apply ``<step>/diff.patch``) or ``tar`` (``<step>/tree.tar``, the
@@ -393,6 +396,7 @@ def chain_eval_script(step_id: str, plan: dict, *, agent_tree: str, hidden_tests
     lines = [
         "set -u",
         "cd /work/actual",
+        *(("git config core.ignorecase false",) if case_sensitive_git else ()),
         # the image tree (variant + install changes) is the origin of every chain
         f"{{ git add -A && {commit} --allow-empty -m evalbase; }} > /out/apply.log 2>&1 "
         "|| { echo evalbase > /out/eval_error; exit 0; }",
