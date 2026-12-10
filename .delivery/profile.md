@@ -1,10 +1,10 @@
 # Delivery profile
 
 ## vcs
-- host: local-only; no origin
+- host: GitHub JaviMaligno/agent-abstractions
 - integration-branch: main
 - production-branch: none
-Source: Git metadata · checked 2026-10-23
+Source: `git remote -v` · checked 2026-12-10
 
 ## tracker
 - kind: none
@@ -16,6 +16,4 @@ Source: no deployed environment in this source-maintenance task · checked 2026-
 
 ## deploy
 - kind: none
-Rules:
-- [invariant no-experiments] No model calls, experiment runs, image builds, publishing, or existing virtualenv mutation in this task.
-Source: security-only local source changes · checked 2026-10-23
+Source: no deployed environment; this repo is an experiment harness · checked 2026-12-10
